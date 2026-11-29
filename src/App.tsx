@@ -84,6 +84,8 @@ function App() {
 
   const handlePauseResume = async () => {
     if (isBusy || !isRecording) return;
+    setIsBusy(true);
+    setError(null);
     try {
       if (isPaused) {
         await resumeRecording();
@@ -94,6 +96,8 @@ function App() {
       }
     } catch (err) {
       setError(String(err));
+    } finally {
+      setIsBusy(false);
     }
   };
 
