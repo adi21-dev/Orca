@@ -123,7 +123,14 @@ pub(crate) fn run_pipeline(
 
     let (tx, rx) = mpsc::channel::<AudioMessage>();
 
-    let transcribe_thread = transcription::spawn(app, rx, paused.clone(), running.clone());
+    let transcription_failed = Arc::new(AtomicBool::new(false));
+    let transcribe_thread = transcription::spawn(
+        app,
+        rx,
+        paused.clone(),
+        running.clone(),
+        transcription_failed.clone(),
+    );
 
     // --------------------------------------------------
     // 5. STREAM STATES
@@ -399,6 +406,13 @@ pub(crate) fn run_pipeline(
     let mic_finalize_result = mic_writer.finalize();
     let sys_finalize_result = sys_writer.finalize();
 
+    if let Err(error) = &mic_finalize_result {
+        tracing::error!(path = %mic_path.display(), error = %error, "microphone WAV finalization failed; partial file preserved");
+    }
+    if let Err(error) = &sys_finalize_result {
+        tracing::error!(path = %sys_path.display(), error = %error, "system WAV finalization failed; partial file preserved");
+    }
+
     // --------------------------------------------------
     // 12. STOP TRANSCRIPTION THREAD
     // --------------------------------------------------
@@ -407,9 +421,10 @@ pub(crate) fn run_pipeline(
 
     tracing::debug!("waiting for transcription worker");
 
-    let worker_result = transcribe_thread
-        .join()
-        .map_err(|_| anyhow::anyhow!("Transcription thread panicked"));
+    let worker_result = transcribe_thread.join().map_err(|_| {
+        tracing::error!("transcription thread panicked; partial WAV files preserved");
+        anyhow::anyhow!("Transcription thread panicked")
+    });
 
     // --------------------------------------------------
     // 13. CHECK CLEANUP RESULTS
@@ -419,10 +434,20 @@ pub(crate) fn run_pipeline(
     mic_flush_result?;
     sys_flush_result?;
 
-    mic_finalize_result?;
-    sys_finalize_result?;
+    mic_finalize_result.map_err(|error| {
+        tracing::error!(error = %error, "microphone WAV finalization failed");
+        error
+    })?;
+    sys_finalize_result.map_err(|error| {
+        tracing::error!(error = %error, "system WAV finalization failed");
+        error
+    })?;
 
     worker_result?;
+
+    if transcription_failed.load(Ordering::SeqCst) {
+        anyhow::bail!("Transcription worker failed to start");
+    }
 
     // --------------------------------------------------
     // 14. UPDATE MEETING METADATA

@@ -13,24 +13,56 @@ pub(crate) fn spawn(
     rx: mpsc::Receiver<AudioMessage>,
     paused: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         tracing::info!("loading Whisper model");
 
-        let model = match Model::load(MODEL_PATH) {
-            Ok(model) => model,
-            Err(e) => {
-                tracing::error!(error = ?e, "failed to load Whisper model");
-                return;
-            }
+        let model = (0..=crate::errors::MAX_SAFE_RETRIES)
+            .find_map(|attempt| match Model::load(MODEL_PATH) {
+                Ok(model) => Some(model),
+                Err(error) if crate::errors::should_retry(crate::errors::RetryOperation::ModelLoading, attempt) => {
+                    tracing::warn!(attempt = attempt + 1, error = ?error, "retrying Whisper model load");
+                    thread::sleep(Duration::from_millis(100));
+                    None
+                }
+                Err(error) => {
+                    tracing::error!(error = ?error, "failed to load Whisper model");
+                    None
+                }
+            });
+
+        let Some(model) = model else {
+            failed.store(true, Ordering::SeqCst);
+            running.store(false, Ordering::SeqCst);
+            return;
         };
 
         tracing::info!("Whisper model loaded");
 
-        let mut session = match model.session() {
-            Ok(session) => session,
-            Err(e) => {
-                tracing::error!(error = ?e, "failed to create model session");
+        let mut session = match (0..=crate::errors::MAX_SAFE_RETRIES).find_map(|attempt| {
+            match model.session() {
+                    Ok(session) => Some(session),
+                    Err(error)
+                        if crate::errors::should_retry(
+                            crate::errors::RetryOperation::WorkerStartup,
+                            attempt,
+                        ) =>
+                    {
+                        tracing::warn!(attempt = attempt + 1, error = ?error, "retrying transcription worker startup");
+                        thread::sleep(Duration::from_millis(100));
+                        None
+                    }
+                    Err(error) => {
+                        tracing::error!(error = ?error, "failed to create model session");
+                        None
+                    }
+            }
+        }) {
+            Some(session) => session,
+            None => {
+                    failed.store(true, Ordering::SeqCst);
+                running.store(false, Ordering::SeqCst);
                 return;
             }
         };

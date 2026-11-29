@@ -1,5 +1,27 @@
 use serde::Serialize;
 
+pub(crate) const AUTOMATIC_RETRY: bool = true;
+pub(crate) const MAX_SAFE_RETRIES: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryOperation {
+    ModelLoading,
+    WorkerStartup,
+    #[allow(dead_code)]
+    WavFinalization,
+    #[allow(dead_code)]
+    ThreadPanic,
+}
+
+pub(crate) fn should_retry(operation: RetryOperation, attempt: usize) -> bool {
+    AUTOMATIC_RETRY
+        && matches!(
+            operation,
+            RetryOperation::ModelLoading | RetryOperation::WorkerStartup
+        )
+        && attempt < MAX_SAFE_RETRIES
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ErrorCode {
     AudioDevices,
@@ -44,7 +66,17 @@ impl CommandError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommandError, ErrorCode};
+    use super::{CommandError, ErrorCode, RetryOperation, should_retry};
+
+    #[allow(dead_code)]
+    #[test]
+    fn retries_only_bounded_startup_failures() {
+        assert!(should_retry(RetryOperation::ModelLoading, 0));
+        assert!(should_retry(RetryOperation::WorkerStartup, 1));
+        assert!(!should_retry(RetryOperation::ModelLoading, 2));
+        assert!(!should_retry(RetryOperation::WavFinalization, 0));
+        assert!(!should_retry(RetryOperation::ThreadPanic, 0));
+    }
 
     #[test]
     fn maps_error_to_stable_user_safe_response() {
