@@ -2,6 +2,7 @@ mod commands;
 mod models;
 mod pipeline;
 mod state;
+mod transcription;
 
 use commands::{
     get_audio_devices, pause_recording, resume_recording, start_recording, stop_recording,

@@ -1,5 +1,6 @@
 use crate::commands::update_meeting_status;
-use crate::models::{AudioMessage, MeetingMetadata, StreamState, TranscriptEvent};
+use crate::models::{AudioMessage, MeetingMetadata, StreamState};
+use crate::transcription;
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use hound::{SampleFormat, WavSpec, WavWriter};
@@ -11,14 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
-use tauri::Emitter;
-use transcribe_cpp::{Model, RunOptions};
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat, initialize_mta};
 
 const TARGET_SAMPLE_RATE: f64 = 16000.0;
 const RESAMPLE_CHUNK: usize = 1024;
 const TRANSCRIBE_CHUNK: usize = 16000 * 5;
-const MODEL_PATH: &str = "models/whisper-base.en-Q5_K_M.gguf";
 // MAIN AUDIO PIPELINE
 // --------------------------------------------------
 
@@ -148,108 +146,7 @@ pub(crate) fn run_pipeline(
 
     let (tx, rx) = mpsc::channel::<AudioMessage>();
 
-    let transcribe_app = app.clone();
-    let worker_paused = paused.clone();
-    let worker_running = running.clone();
-
-    let transcribe_thread = thread::spawn(move || {
-        println!("[Worker] Loading Whisper model...");
-
-        let model = match Model::load(MODEL_PATH) {
-            Ok(model) => model,
-            Err(e) => {
-                eprintln!("[Worker] Failed to load Whisper model: {:?}", e);
-                return;
-            }
-        };
-
-        println!("[Worker] Whisper model loaded.");
-
-        let mut session = match model.session() {
-            Ok(session) => session,
-            Err(e) => {
-                eprintln!("[Worker] Failed to create model session: {:?}", e);
-                return;
-            }
-        };
-
-        let options = RunOptions::default();
-
-        loop {
-            // Do not process queued transcription while paused.
-            while worker_paused.load(Ordering::SeqCst) && worker_running.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(50));
-            }
-
-            let message = match rx.recv() {
-                Ok(message) => message,
-                Err(_) => break,
-            };
-
-            match message {
-                AudioMessage::Chunk {
-                    source,
-                    speaker,
-                    time_ms,
-                    samples,
-                } => {
-                    if samples.is_empty() {
-                        continue;
-                    }
-
-                    let sum_sq: f32 = samples.iter().map(|x| x * x).sum();
-
-                    let rms = (sum_sq / samples.len() as f32).sqrt();
-
-                    println!(
-                        "[Worker] Received {}s chunk from {}. RMS: {:.4}",
-                        time_ms / 1000,
-                        source,
-                        rms
-                    );
-
-                    if rms < 0.001 {
-                        println!("[Worker] Skipping silent chunk.");
-                        continue;
-                    }
-
-                    println!("[Worker] Running Whisper inference...");
-
-                    match session.run(&samples, &options) {
-                        Ok(result) => {
-                            let text = result.text.replace('\n', " ").trim().to_string();
-
-                            if !text.is_empty() && text != "[BLANK_AUDIO]" && text != "(silence)" {
-                                println!("[Worker] {} ({}): {}", speaker, source, text);
-
-                                let event = TranscriptEvent {
-                                    time_ms,
-                                    source: source.to_string(),
-                                    speaker: speaker.to_string(),
-                                    text,
-                                };
-
-                                if let Err(e) = transcribe_app.emit("transcript", event) {
-                                    eprintln!("[Worker] Failed to emit transcript: {:?}", e);
-                                }
-                            }
-                        }
-
-                        Err(e) => {
-                            eprintln!("[Worker] Transcription error: {:?}", e);
-                        }
-                    }
-                }
-
-                AudioMessage::Stop => {
-                    println!("[Worker] Stop signal received.");
-                    break;
-                }
-            }
-        }
-
-        println!("[Worker] Transcription thread stopped.");
-    });
+    let transcribe_thread = transcription::spawn(app, rx, paused.clone(), running.clone());
 
     // --------------------------------------------------
     // 5. STREAM STATES
