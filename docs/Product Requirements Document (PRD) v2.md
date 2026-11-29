@@ -1,0 +1,471 @@
+# Product Requirements Document (PRD) v2
+
+## Orca: Local Meeting Recorder & Transcription System
+
+**Version:** 2.0 | **Platform:** Windows 11 (cross-platform-ready architecture) | **Stack:** Tauri 2, React + TypeScript, Rust, transcribe.cpp (transcribe-cpp crate, GGUF models), SQLite | **Processing model:** Local-first, fully offline | **Status:** Draft for review
+
+## 1. Overview
+
+### 1.1 Where V1 stands
+
+V1 delivers reliable, application-agnostic capture of microphone and system audio on Windows (WASAPI shared mode and loopback), with start, pause, resume and stop controls, device selection and a basic transcript display. It proved the core engineering bet: meetings can be recorded without virtual audio cables, platform integrations or cloud services.
+
+The current limitations are: a basic UI, a fixed storage location, no search, no real metadata, no way to correct transcripts, and speaker attribution limited to You versus Remote.
+
+### 1.2 V2 vision
+
+Turn the recorder into a complete, private meeting-transcript workspace: capture a meeting, read a live preview while it happens, get a high-quality final transcript with identified speakers afterward, then organize, search, correct and export it, all on the user's own machine.
+
+### 1.3 V2 goals
+
+1. **Two-tier transcription:** an instant live preview during recording (copyable at any moment) plus a separate, higher-quality final transcript produced afterward.
+2. **Speaker diarization:** separate multiple remote speakers using a local model, with renameable and reassignable speaker labels.
+3. **Rich metadata:** titles, tags, projects, notes, bookmarks, participants and automatic technical metadata.
+4. **Fast full-text search** (SQLite FTS5) within a transcript and across every meeting.
+5. **Library management:** filters, sorting, grouping, bulk actions.
+6. **User-controlled storage:** configurable data folder with safe migration.
+7. **Transcript editing** with synchronized audio playback.
+8. **A redesigned, polished UI** with a proper information architecture.
+9. **Stronger reliability:** crash recovery, a resumable job queue, device hot-swapping.
+
+### 1.3.1 Non-goals for V2
+
+- AI summaries, action items, meeting chat or any LLM feature (deferred to a later version).
+- Cloud sync, accounts, collaboration or sharing.
+- Calendar integration, automatic meeting detection, browser extensions.
+- Identifying real people automatically by voice across the internet (speaker names are always user-assigned).
+- Mobile apps. macOS and Linux delivery (architecture stays ready, delivery is not in scope).
+
+### 1.4 Assumptions
+
+- **Engine: transcribe.cpp**, replacing the whisper.cpp named in V1. [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) is an MIT-licensed, ggml-based speech-to-text library that runs 16 model families (including Parakeet, Moonshine Streaming, Whisper and a Sortformer speaker diarizer) from GGUF files, used from Rust through the [transcribe-cpp crate](https://docs.rs/transcribe-cpp). It is a separate project from whisper.cpp, and Whisper is one of the model families it can run. Section 8.7 lists which of the research claims behind this choice were verified and which need a benchmark in M0.
+- The product name is **Orca**.
+- Baseline hardware remains: Intel Core i5 12th gen, 8 GB RAM, RTX 3050 Ti Laptop GPU with 4 GB VRAM. Everything in V2 must be usable on this machine.
+- Existing V1 recordings must remain readable and be migrated automatically.
+- Language scope is assumed to be English-first until the language question in section 13 is answered. The available models cover different language sets.
+
+## 2. Users and Key Scenarios
+
+| Scenario | What the user needs |
+| --- | --- |
+| Mid-meeting reference | Glance at or copy the last few minutes of live text instantly, without stopping the recording |
+| After the meeting | A clean, speaker-labeled, searchable transcript with the right title and tags |
+| Weeks later | Find the meeting where a specific decision or term came up, then jump to that moment in the audio |
+| Clean-up | Fix misheard words, rename Remote 1 to a real name, merge duplicate speakers |
+| Housekeeping | Move all data to a bigger drive, delete old meetings, see disk usage |
+| Sharing | Export a transcript as TXT, Markdown, JSON, SRT, VTT or DOCX |
+
+## 3. Feature Overview
+
+| Area | V1 | V2 |
+| --- | --- | --- |
+| Capture | Mic + loopback, pause/resume | Adds level meters, device hot-swap, crash recovery, markers |
+| Transcription | Basic output | Live preview tab + final transcript tab, background job queue, model manager |
+| Speakers | You / Remote | Local diarization, renameable labels, merge/split/reassign |
+| Metadata | Title, times, devices | Tags, projects, notes, bookmarks, participants, language, model info |
+| Search | None | FTS5 in-transcript and global search with filters and snippets |
+| Library | Simple list | Filters, sorting, grouping, bulk actions, status badges |
+| Editing | None | Text edit, version history, audio-synced playback |
+| Storage | Fixed folder | Configurable folder, safe migration, disk usage, retention rules |
+| Export | TXT, MD, JSON | Adds SRT, VTT, DOCX, selective export |
+| UI | Single basic screen | Sidebar navigation, themes, shortcuts, tray controls |
+
+## 4. Functional Requirements
+
+### 4.1 Capture (carried over and hardened)
+
+All V1 capture requirements (FR-01 to FR-05, NFR-01) remain in force: shared-mode WASAPI only, no exclusive access, no default-device changes, no mic gain changes, separate WAV files per source on a common timeline.
+
+V2 additions:
+
+- **FR-C1 Live level meters** for microphone and system audio, so users can see both streams are alive.
+- **FR-C2 Device hot-swap:** if the microphone or output device disconnects or changes, capture reconnects automatically (or on the new default if the user chose Follow default), inserts silence for the gap, logs the event in the recording metadata and shows a non-blocking notification.
+- **FR-C3 Crash-safe recording:** WAV headers are updated periodically (or audio is written in chunk files) so a crash leaves a recoverable recording. On next launch the app offers Recover unfinished recording.
+- **FR-C4 Disk-space guard:** warn at a configurable threshold, stop gracefully before the disk fills, and never corrupt existing files.
+- **FR-C5 Markers:** during recording the user can press a hotkey or button to drop a timestamped bookmark, optionally with a short note.
+- **FR-C6 Global hotkeys** for start, stop, pause/resume and add marker (user-configurable, with conflict detection).
+- **FR-C7 Tray icon** showing recording state, with quick controls. A clear, always-visible recording indicator is mandatory.
+- **FR-C8 Silence and clipping detection** surfaced as warnings (for example, no system audio detected for 30 seconds).
+
+### 4.2 Two-tier transcription
+
+Transcription has two distinct products with different purposes, shown in separate tabs inside every meeting.
+
+#### 4.2.1 Live Preview (during recording)
+
+- **FR-T1** Show rolling text within a few seconds of speech, for both microphone and system sources, labeled You and Remote. Live labels are source-based only; no diarization runs during recording.
+- **FR-T2** A Copy button copies the visible live text (Copy all, Copy last N minutes, Copy selection) at any moment, without interrupting recording.
+- **FR-T3** Live preview is explicitly marked as a draft. It may contain errors and is not the permanent record.
+- **FR-T4** Live preview must never affect capture. If the system is under load, preview degrades (slower updates or paused) rather than capture dropping samples. The UI shows a Preview lagging indicator.
+- **FR-T5** Live preview uses transcribe.cpp's streaming API with a small streaming-capable model (candidates: Moonshine Streaming tiny or small, a Parakeet streaming variant, Nemotron Speech Streaming) and Silero VAD to skip silence. If the chosen model has no usable native streaming mode, fall back to fixed 5-second chunks gated by VAD. The model is chosen from the M0 latency and memory benchmark. Live preview can be toggled off in settings and per recording.
+- **FR-T6** The live text is kept with the meeting as a draft transcript (viewable after the meeting) until the final transcript replaces it as the default view.
+- **FR-T6a** Implementation constraint: an active ASR stream holds a lease on its model, and other runs on that model return a Busy error. The microphone and system live streams therefore each need their own model instance, or must take turns on one instance.
+
+#### 4.2.2 Final Transcript (after recording)
+
+- **FR-T7** When recording stops, a job is automatically queued (configurable: automatic, manual, or when idle or plugged in) to produce the final transcript from the original WAV files.
+- **FR-T8** The final pass uses Silero VAD to find natural pauses in each saved source. Each speech region (split at the quietest point if it exceeds the model's input limit) is transcribed in batch, with punctuation and inverse text normalization enabled where the model supports them. The user picks the model (candidates: Parakeet TDT 0.6B, English-only v2 or multilingual v3, or the Whisper family for broader language coverage; coverage per model card).
+- **FR-T9** Final transcript segments carry: start/end time, source, speaker ID, text, token or word timestamps when the model provides them, detected language, and the model, quantization and settings used.
+- **FR-T10** Microphone and system streams are transcribed separately, then aligned with diarization and merged chronologically with correct handling of overlapping speech.
+- **FR-T11** Re-run transcription at any time with a different model, language or settings. Previous versions are retained until the user deletes them, and a transcript never overwrites the original audio.
+- **FR-T12** Progress, ETA, queue position and failure reasons are visible per meeting. Failed jobs can be retried. Jobs resume after an app restart.
+- **FR-T13** Hallucination on silence and timestamp drift are mitigated by design: VAD gating keeps silence away from the model, and regions are bounded by natural pauses, so there are no overlapping chunks to de-duplicate.
+
+#### 4.2.3 Model manager
+
+- **FR-T14 Model catalog:** a settings page lists models with family, role (ASR, VAD, diarization), languages, quantization, size, expected speed and memory, drawn from transcribe.cpp's published catalog and the handy-computer repositories on Hugging Face. Downloads are user-initiated, resumable and verified by SHA-256. Users can import a local GGUF file and delete models.
+- **FR-T15** Separate model selection for live preview, final transcript, VAD and diarization, with presets (Fast, Balanced, Accurate) whose defaults for the baseline hardware are set in M0.
+- **FR-T16 Backend and device:** CPU, Vulkan (the documented Windows GPU path) and CUDA only if M0 proves it works on Windows. The app uses exact device selection so the RTX 3050 Ti is chosen rather than the integrated Intel GPU, falls back to CPU automatically, and shows the active backend, device and real-time speed.
+- **FR-T17 Audio preparation:** the engine takes 16 kHz mono PCM. The recorder keeps native-quality WAV originals, and a resample and downmix stage produces engine input for both live and final passes.
+
+### 4.3 Speaker diarization
+
+- **FR-D1** Source-based attribution remains the foundation: all microphone audio defaults to the label You, and all system audio is processed for diarization. Live preview stays source-based only.
+- **FR-D2** The system-audio stream is diarized after recording with a local model from the transcribe.cpp catalog. The default candidate is Streaming Sortformer (4 speakers), compared in M0 with Multitalker Parakeet Streaming and Granite Speech, which also list diarization. Speakers appear as Remote 1, Remote 2 and so on. The user may set an expected speaker count before re-running.
+- **FR-D3** The Sortformer model is limited to 4 simultaneous speakers. For meetings with more remote speakers the app must say so on the Speakers tab and let the user correct labels manually.
+- **FR-D4** Diarization only answers who spoke when. An alignment stage assigns each transcript segment (or token, when timestamps exist) to the speaker with the greatest time overlap, and splits a segment where the speaker changes.
+- **FR-D5** Microphone paragraphing: a silence gap in the microphone stream (default 1.5 seconds, configurable) starts a new paragraph. This is formatting only and never creates a new speaker. Optional diarization of the microphone stream, for several people sharing one room microphone, is off by default.
+- **FR-D6** **Speaker management panel** per meeting: rename a speaker (applies to every segment), assign a color and note, merge two speakers, reassign a segment or range, and split a segment and assign each part.
+- **FR-D7** Each speaker shows talk time, segment count and a play sample button so the user can identify who it is by listening.
+- **FR-D8** Diarization runs as its own background job, can be re-run independently of transcription, and can be turned off per meeting.
+- **FR-D9** The app never claims to know real identities. Labels are generic or user-provided.
+- **FR-D10** The data model supports many speakers per source and keeps diarization results independent of transcript text so either can be regenerated.
+- **FR-D11 (stretch, may move to V2.1)** A local speaker library that suggests names across meetings. This needs a speaker-embedding model, and the transcribe.cpp catalog lists no standalone one, so it is included only if M0 finds a suitable model. Suggestions are never applied without user confirmation.
+
+### 4.4 Metadata
+
+Each meeting stores two kinds of metadata.
+
+**User-editable:**
+
+- Title (editable at any time, with an auto-suggested default such as Meeting, 29 Nov 2026, 10:30).
+- Description or notes (free text, searchable).
+- Tags (multiple, with autocomplete and color).
+- Project or folder (single, user-defined).
+- Participants (free text list, optionally linked to speakers).
+- Starred or pinned flag.
+- Markers and bookmarks with notes.
+
+**Automatic:**
+
+- Meeting ID, created, started and ended timestamps, duration, active (unpaused) duration.
+- Microphone and output device names and format details.
+- Pause history and capture events (device changes, gaps, errors).
+- Audio file paths, sizes, sample rates and checksums.
+- Detected language, transcription models and settings used, word count, speaker count.
+- Recording, transcription and diarization status.
+- Application version used.
+
+### 4.5 Search (FTS5)
+
+- **FR-S1 Global search** across all meetings: transcript text, titles, notes, tags, speaker names and markers.
+- **FR-S2 In-transcript search** with highlighted matches, match counter and next/previous navigation.
+- **FR-S3** Results show a snippet with highlighted terms, meeting title, date, speaker and timestamp. Clicking a result opens the meeting at that moment and seeks the audio.
+- **FR-S4** Query syntax: plain words, quoted phrases, prefix matching, AND/OR/NOT, and a field scope (for example speaker:Alice). Typo-tolerant suggestions are a stretch goal.
+- **FR-S5 Search filters** combinable with text queries: date range, duration, tags, project, speaker, source (You/Remote), language, status, starred.
+- **FR-S6** Results can be ranked by relevance (bm25) or sorted by date.
+- **FR-S7** Search index updates incrementally when transcripts are edited, speakers renamed or metadata changed, and can be rebuilt from settings.
+- **FR-S8** Recent searches and saved searches (stretch).
+- **FR-S9** Performance target: results in under 200 ms for a library of 1,000 meetings (about 1,000 hours).
+
+### 4.6 Library: filters, sorting and organization
+
+- **FR-L1 Views:** list and card/grid view, adjustable columns, compact mode.
+- **FR-L2 Sorting** by date, title, duration, last modified, word count, speaker count and status, ascending or descending, remembered between sessions.
+- **FR-L3 Filtering** by date range (with presets such as Today, This week, This month), tags, project, status (recording, queued, processing, done, failed), duration range, speaker, language, starred and has notes.
+- **FR-L4 Grouping** by date (Today, Yesterday, This week, Month), project or tag.
+- **FR-L5 Projects and tags:** create, rename, recolor, merge and delete, with counts shown.
+- **FR-L6 Bulk actions:** multi-select to tag, move to project, export, re-transcribe, delete.
+- **FR-L7 Status badges** per meeting: Recorded, Live draft only, Transcribing (with percent), Diarizing, Ready, Failed (with retry).
+- **FR-L8 Safe deletion:** delete moves to a Trash for a configurable period (default 30 days) before permanent removal, with options to delete audio only (keeping the transcript) or the whole meeting. Permanent deletion securely removes files and index entries.
+
+### 4.7 Transcript viewer and editor
+
+- **FR-V1** Chronological view with timestamps, speaker names, colors and source icons, plus a toggle between Segments view and a Flowing (paragraph) view.
+- **FR-V2 Audio playback synchronized with text:** play, pause, seek, playback speed (0.5x to 2x), the current segment highlighted, and click any segment to jump to it. Choice of playing the microphone, the system audio or a mixed preview (mixing is for playback only, the originals are untouched).
+- **FR-V3 Waveform timeline** showing both sources, speaker regions, markers and search hits.
+- **FR-V4 Text editing:** edit any segment inline with undo/redo. Edits are stored as a layer over the original machine transcript, so the original is always recoverable (Revert segment, Revert all).
+- **FR-V5 Version history:** each re-transcription and each editing session creates a labeled version that can be compared or restored.
+- **FR-V6** Find and replace within a transcript (useful for correcting a repeatedly misheard name or term).
+- **FR-V7** Custom vocabulary: a user-managed list of names and terms that is passed to the engine through its vocabulary option. Only models that report vocabulary or context-prompt support honor it (probed per model), so the UI shows whether the active model supports it and otherwise offers find-and-replace corrections.
+- **FR-V8** Copy segment, selection or whole transcript, with options (include or omit timestamps and speaker labels).
+- **FR-V9** Tabs inside a meeting: **Live Draft**, **Final Transcript**, **Speakers**, **Details (metadata)**, **Audio and Files**.
+
+### 4.8 Export and import
+
+- **FR-E1 Formats:** TXT, Markdown, JSON (full fidelity including speakers, versions, markers and metadata), SRT and VTT (subtitle formats), DOCX.
+- **FR-E2 Options:** include timestamps, speaker names, source labels, markers, notes and metadata header, plus choice between original and edited text.
+- **FR-E3** Export a single meeting, a selection, or the current search results. Batch export to a chosen folder.
+- **FR-E4** Export audio: original streams, a mixed WAV, or compressed (FLAC or MP3) copies. Compressed copies are optional and never replace the originals unless the user opts in.
+- **FR-E5 Full backup:** export a meeting (or the whole library) as a portable archive (audio, transcripts, metadata) and import it on another machine.
+
+### 4.9 Storage and data management
+
+- **FR-M1 Configurable data folder:** users can choose where recordings, transcripts, database and models are stored. Separate overrides for models and recordings are allowed (for example recordings on an external drive).
+- **FR-M2 Safe migration:** changing the folder offers Move existing data, Copy, or Start fresh. Migration is verified by checksums, resumable, atomic from the user's point of view, and never deletes the source until verified and confirmed.
+- **FR-M3** The app validates the new location: it exists, is writable and has enough free space, and warns about network or removable drives (and handles them being unavailable gracefully).
+- **FR-M4 Storage dashboard:** total usage, usage per meeting, by file type, largest meetings, free space and a cleanup assistant.
+- **FR-M5 Retention rules (optional):** automatically delete or compress audio after N days while keeping transcripts, with explicit user opt-in and a preview before anything is removed.
+- **FR-M6** Database integrity: automatic schema migrations with a pre-migration backup, a Check and repair tool, and a Rebuild library from disk function that reconstructs the database from the files and metadata JSON.
+- **FR-M7** Every meeting folder stays self-describing (a metadata JSON file next to the audio) so data is recoverable even without the database.
+
+### 4.10 Settings
+
+Organized into: General (language, startup behavior, tray), Audio (default devices, follow-default behavior, sample format), Recording (hotkeys, auto-markers, silence warnings), Transcription (models, live preview on/off, VAD, language, custom vocabulary, queue policy), Speakers (diarization model, default behavior, speaker library), Storage (folders, retention, trash), Appearance (theme, density, font size), Export defaults, Privacy, and About/Diagnostics.
+
+## 5. User Interface Requirements
+
+### 5.1 Information architecture
+
+A persistent left sidebar with: **Record**, **Library**, **Search**, **Speakers**, **Settings**. Project and tag shortcuts sit under Library. A slim status bar shows the recording state, the active job queue and storage warnings across all screens.
+
+### 5.2 Screens
+
+| Screen | Contents |
+| --- | --- |
+| Record | Large start/stop control, pause/resume, timer, mic and system level meters, device pickers, live preview panel with copy actions, marker button, title field (editable during recording), tags quick-add |
+| Library | Filter bar, sort control, view toggle, grouped meeting list with status badges, bulk-action bar, trash access |
+| Meeting detail | Header (title, date, tags, project, star), audio player with waveform, tabs: Live Draft, Final Transcript, Speakers, Details, Files. Side panel for search-in-transcript and markers |
+| Global search | Search box with filter chips, result list with snippets and jump-to-timestamp |
+| Speakers | Speaker library (opt-in) with names, sample clips and usage across meetings |
+| Settings | Sections listed in 4.10 |
+| Job queue | Active, queued and completed transcription/diarization jobs with progress, pause, cancel and retry |
+
+### 5.3 UX requirements
+
+- Light, dark and system themes. Adjustable density and font size.
+- Full keyboard navigation and shortcuts (a shortcut cheat sheet is available in-app).
+- Responsive layout down to a small window size, remembered window position and size.
+- Virtualized lists so long transcripts (several hours) and large libraries scroll smoothly.
+- Empty states, skeleton loaders, clear error messages with a next action, and non-blocking toasts.
+- Accessibility: semantic markup, visible focus, sufficient contrast, screen-reader labels, and respect for reduced-motion settings.
+- The recording indicator must always be unmistakable (color, icon, tray state and window title).
+- First-run onboarding: choose the data folder, test microphone and system audio, download or select a model, explain privacy.
+
+## 6. Non-Functional Requirements
+
+- **NFR-1 Non-invasive capture** (unchanged from V1): shared mode only, no routing or default-device changes.
+- **NFR-2 Capture isolation:** capture threads run independently of transcription, diarization, database and UI work. Zero tolerance for capture dropouts caused by processing load.
+- **NFR-3 Responsiveness:** UI interactions under 100 ms, with no main-thread blocking. Meeting open under 500 ms for a 2-hour meeting.
+- **NFR-4 Resource budget on the baseline machine:** idle recording CPU below 10 percent without live preview. Live preview must not push total memory beyond what 8 GB RAM can comfortably handle alongside a meeting app and browser (target: app under 2 GB RAM while recording with live preview, to be confirmed in M0; two live model instances plus a VAD model must fit inside this, which limits the live model to a small streaming model or a heavier quantization).
+- **NFR-5 Privacy:** no telemetry by default, no network access required for any core function, no audio or text ever leaves the device. Any optional network use (such as model download) is initiated by the user and clearly shown.
+- **NFR-6 Reliability:** survive crashes, power loss, device changes and full disks without destroying original audio. All long operations are resumable.
+- **NFR-7 Data integrity:** checksums for audio files, transactional database writes, schema versioning and migrations with backups.
+- **NFR-8 Scalability:** library of 1,000+ meetings and individual meetings of 4+ hours.
+- **NFR-9 Maintainability:** modular crates and clear interfaces (see section 8), automated tests for storage, search, merge and migration logic.
+- **NFR-10 Security:** least-privilege Tauri capabilities and a strict content security policy. Sanitized file paths, and no arbitrary command execution from the frontend.
+
+## 7. Processing Pipeline
+
+```
+Capture (mic + loopback, native format) --> crash-safe WAV writer (originals)
+        |
+        +--> resample to 16 kHz mono --> Silero VAD --> live streaming model
+             (one instance per source) --> Live Draft (UI events)
+
+Recording stopped
+        |
+        v
+Job queue (persistent) --> resample --> Silero VAD regions --> final ASR (per source)
+        |
+        v
+Diarization of system audio (Sortformer) --> speaker intervals
+        |
+        v
+Alignment + merge (mic = You, paragraphs by silence gap) --> Transcript version v1
+        |
+        v
+SQLite + FTS5 index update --> Meeting status: Ready
+```
+
+Key rules: live preview and final transcription are independent products. The final job always reads the original WAVs, never the live text. Each stage writes its result atomically and records its model, settings and version.
+
+## 8. Technical Architecture
+
+### 8.1 Module boundaries (Rust)
+
+| Module | Responsibility |
+| --- | --- |
+| audio-capture (platform adapters) | WASAPI mic and loopback today, trait-based so macOS and Linux backends can be added |
+| recorder | Timeline sync, chunked writers, pause/resume, device events, crash recovery |
+| audio-prep | Resample and downmix native audio to 16 kHz mono f32 for the engine |
+| live-asr | Silero VAD gating, streaming sessions per source, one model instance per concurrent stream, event emission |
+| asr-engine (trait) | Engine abstraction with a transcribe-cpp implementation: model and session lifecycle, backend and device selection, VAD sessions, run options (punctuation, vocabulary) |
+| diarization | Sortformer streaming diarization on system audio, alignment with ASR segments, speaker-level post-processing |
+| pipeline / job-queue | Persistent job queue, concurrency limits, retries, resource scheduling |
+| transcript-core | Segment model, merge logic, versions, edit layers |
+| storage | SQLite access, migrations, FTS5, file layout, folder migration, trash, model registry |
+| export | TXT, MD, JSON, SRT, VTT, DOCX writers |
+| app-api (Tauri commands/events) | Thin, typed boundary to the frontend |
+
+### 8.2 Frontend
+
+- React + TypeScript with a typed API layer generated from Rust types (for example specta or ts-rs) to avoid drift.
+- State: a server-state cache (TanStack Query) for library and transcript data, a light store (Zustand) for UI state, and Tauri events for live preview and job progress.
+- Component library with a design system (tokens for color, spacing and typography) and virtualized lists (TanStack Virtual).
+- Waveform rendering from precomputed peak files so long recordings do not decode in the UI.
+
+### 8.3 Diarization approach (recommended)
+
+Use transcribe.cpp's own diarization models, so no second inference framework such as ONNX is needed. The default candidate is Streaming Sortformer (diar\_streaming\_sortformer\_4spk-v2.1), fed the whole saved system-audio WAV after final transcription, using the most accurate of the crate's operating presets (the presets trade latency against accuracy). M0 compares it on real meeting audio with the Multitalker Parakeet and Granite Speech models, which also list diarization. Sortformer outputs speaker intervals only, so the alignment stage in FR-D4 attaches them to transcript text. Because the microphone and system streams are already separate, diarization only has to resolve the remote side.
+
+### 8.4 Resource scheduling on the baseline machine
+
+- During recording: live preview runs on CPU, with one small streaming model instance per source plus the Silero VAD model, so the GPU stays free for the meeting app and video. The upstream Windows guide lists Parakeet TDT 0.6B v3 Q8\_0 at about 705 MB, so two instances of a 0.6B model would use about 1.4 GB. A smaller streaming model, a heavier quantization (the project's quantize tool offers Q8\_0 down to Q4\_K\_M), or one instance serving both sources in turn keeps the app within the memory budget.
+- After recording: final transcription runs on the GPU (Vulkan, or CUDA if proven) with CPU fallback, one source after another on a single instance, followed by diarization. Keep the model and session warm: the first GPU run pays a one-time shader compile and weight upload.
+- Upstream reference, not a promise: Parakeet TDT 0.6B v3 Q8\_0 on an 11-second clip ran at about 6.8x real time on CPU and 12.5x on Vulkan (Intel Iris Xe laptop, warm). M0 must re-measure on the baseline machine.
+- Heavy jobs wait while recording is active (configurable) and can pause when the system is under load or on battery power.
+
+### 8.5 Database schema (outline)
+
+| Table | Key fields |
+| --- | --- |
+| meetings | id, title, notes, project\_id, started\_at, ended\_at, duration\_ms, active\_duration\_ms, status, starred, deleted\_at, app\_version |
+| recording\_sources | meeting\_id, source (mic/system), device\_name, file\_path, sample\_rate, channels, size\_bytes, checksum |
+| capture\_events | meeting\_id, time\_ms, type (pause, resume, device\_change, gap, error), detail |
+| transcript\_versions | id, meeting\_id, kind (live, final, edited), engine, model, settings\_json, language, created\_at, is\_current |
+| segments | id, version\_id, source, speaker\_id, start\_ms, end\_ms, text, original\_text, confidence, is\_edited |
+| speakers | id, meeting\_id, label, display\_name, color, library\_speaker\_id, talk\_time\_ms |
+| speaker\_library | id, name, embedding blob, created\_at (opt-in) |
+| tags, meeting\_tags | id, name, color / meeting\_id, tag\_id |
+| projects | id, name, color |
+| markers | id, meeting\_id, time\_ms, note |
+| jobs | id, meeting\_id, type, status, progress, error, attempts, created\_at |
+| segments\_fts (FTS5) | text, speaker, title, notes, tags, with triggers keeping it in sync |
+| settings | key, value |
+
+The database stays rebuildable from per-meeting metadata and transcript JSON files on disk.
+
+### 8.6 Suggested directory layout
+
+```
+<DataRoot>/
+|-- database/meetings.db
+|-- recordings/<meeting_id>/ (microphone.wav, system.wav, peaks, metadata.json)
+|-- transcripts/<meeting_id>/ (versions as JSON, exports)
+|-- models/ (whisper/, diarization/)
+|-- trash/
+`-- backups/
+```
+
+### 8.7 Engine research: what was verified
+
+The engine decision rests on a research brief and a check of the [transcribe.cpp repository](https://github.com/handy-computer/transcribe.cpp) and the [transcribe-cpp crate docs](https://docs.rs/transcribe-cpp). The table lists each claim, what the sources show, and what changed in this PRD.
+
+| Claim in the brief | Finding | Effect on this PRD |
+| --- | --- | --- |
+| transcribe.cpp runs many model families from GGUF on ggml | Verified: 16 families including Parakeet, Moonshine Streaming, Whisper and a Sortformer diarizer; MIT license | Engine confirmed |
+| It replaces whisper.cpp | Partly: it is a separate project, and Whisper is one family it runs | whisper.cpp dropped from the stack, Whisper models stay selectable |
+| Rust bindings exist | Verified: transcribe-cpp 0.4.x over transcribe-cpp-sys, with cargo features for metal, vulkan, cuda, rocm, openmp | Pin versions, wrap behind a trait |
+| Native Silero VAD | Verified with a caveat: Silero VAD is loaded as its own model file and used through a VAD session, it is not built in without one | VAD model added to the model catalog |
+| One pipeline, no ONNX | Verified for ASR, VAD and Sortformer diarization; no standalone speaker-embedding model is listed | Speaker library moved to stretch |
+| Streaming and accurate models in one place | Verified, but an active stream holds a model lease and other runs on that model return Busy; parallel work needs one model instance per worker | FR-T6a, memory budget in 8.4 |
+| Live pane with fixed 5-second chunks | Works as a fallback; native streaming APIs exist and avoid cutting words at chunk edges | FR-T5 prefers native streaming |
+| Live model: Moonshine Streaming or parakeet-tdt-0.6b | Moonshine Streaming is listed with streaming; the Parakeet family lists streaming modes, but how well each specific variant streams is untested | M0 benchmark |
+| Final pass re-transcribes VAD-bounded regions | Supported by the VAD session and batch run APIs; punctuation and number formatting are run options on supporting models | FR-T8 |
+| GPU acceleration on the RTX 3050 Ti | The Windows build guide covers CPU and Vulkan; its CUDA instructions are for Linux, although the crate has a cuda feature; Vulkan may pick the integrated GPU unless a device is chosen | FR-T16, M0 benchmark |
+| Sortformer later, on the microphone stream | Changed: the multi-person problem is on the system stream, the model supports 4 speakers, and diarization was chosen as a V2 feature | FR-D2, D3 |
+| A silence gap over 1.5 seconds in the mic stream means a new speaker | Changed: a pause is not a speaker change; the microphone is already labeled You | Used for paragraphing only (FR-D5) |
+
+Other facts from the sources: the engine requires 16 kHz mono input, and custom vocabulary works only on models that support it (FR-V7). Claims about specific language coverage were not verified and are in the open questions.
+
+## 9. Performance and Quality Targets
+
+### 9.1 Targets on the baseline machine
+
+| Metric | Target |
+| --- | --- |
+| Live preview latency | Under 5 seconds from speech to text |
+| Final transcription speed | At least 2x real-time with the default model on GPU (a 1-hour meeting in under 30 minutes), CPU fallback documented |
+| Diarization speed | At least 3x real-time on CPU |
+| Capture dropouts | 0 during a 2-hour recording with live preview enabled |
+| Global search | Under 200 ms for 1,000 meetings |
+| Folder migration | Resumable, verified, with progress for libraries over 50 GB |
+
+### 9.2 Quality targets
+
+- Diarization: correct speaker count in at least 80 percent of test meetings with 2 to 4 remote speakers, measured against a small internal test set.
+- Final transcript accuracy: measured as word error rate on a fixed internal sample set to compare models and prevent regressions.
+
+These targets are starting hypotheses and should be validated in the spikes before they become hard acceptance criteria.
+
+## 10. Acceptance Criteria
+
+| ID | Criterion |
+| --- | --- |
+| V2-01 | Live preview text appears during recording and can be copied (all, last N minutes, selection) without interrupting capture |
+| V2-02 | A final transcript is generated automatically after stop and appears in its own tab, separate from the live draft |
+| V2-03 | Remote speakers are separated into at least two distinct labels in a multi-speaker test meeting |
+| V2-04 | Speakers can be renamed, merged and reassigned, and changes persist and update search results |
+| V2-05 | Data folder can be changed with migration, verified by checksum, with no data loss |
+| V2-06 | Global search returns correct snippets and opens the meeting at the matching timestamp |
+| V2-07 | Library can be filtered by date, tag, project, status and speaker, and sorted by at least five fields |
+| V2-08 | Meetings carry user metadata (title, tags, project, notes, markers) and automatic metadata (devices, models, language, duration) |
+| V2-09 | Transcript edits are non-destructive, with revert and version history |
+| V2-10 | Clicking a segment plays the corresponding audio, and the playing segment is highlighted |
+| V2-11 | Export works for TXT, Markdown, JSON, SRT, VTT and DOCX |
+| V2-12 | A simulated crash during recording yields a recoverable recording on next launch |
+| V2-13 | Unplugging the microphone during a recording does not stop the recording, and the gap is logged |
+| V2-14 | All V1 acceptance criteria (AC-01 to AC-15) still pass, including microphone use in Meet and Teams |
+| V2-15 | No network access is required for recording, transcription, diarization or search |
+
+### Essential end-to-end test
+
+1. Join a Google Meet call with at least two remote participants.
+2. Start recording, add a title and a tag, and drop a marker during the call.
+3. Watch the live preview and copy the last 2 minutes of text.
+4. Unplug and replug a headset mid-call and confirm recording continues.
+5. Stop the recording, then confirm the final-transcript job starts automatically.
+6. Open the meeting: check the Final Transcript tab, the distinct remote speakers and the synchronized audio.
+7. Rename Remote 1 and Remote 2, correct a misheard word, and confirm the edit is versioned.
+8. Search for a phrase from the meeting in the global search, and jump to the right moment.
+9. Change the data folder, migrate, and confirm everything still opens.
+10. Export as Markdown, SRT and JSON. Repeat with Microsoft Teams.
+
+## 11. Milestones
+
+| Milestone | Scope | Outcome |
+| --- | --- | --- |
+| M0: Spikes | Benchmark transcribe.cpp on the baseline machine: live latency and memory (Moonshine Streaming vs Parakeet), final-pass speed and accuracy, Vulkan vs CUDA vs CPU and exact GPU selection, Sortformer vs multitalker Parakeet and Granite Speech diarization on real meeting audio, Silero VAD tuning, language coverage | Validated technology choices and targets |
+| M1: Foundation | New storage layer, schema, migrations, V1 data migration, configurable data folder, typed Tauri API | Stable data backbone |
+| M2: Capture hardening | Crash-safe writers, hot-swap, markers, level meters, disk guard, hotkeys, tray | Reliable recording |
+| M3: Transcription pipeline | Job queue, model manager, final transcription with VAD, versions, retry/resume | Final transcripts |
+| M4: Live preview | Rolling live ASR, Live Draft panel, copy actions, load-shedding behavior | Instant preview |
+| M5: Diarization | Diarization job, speaker panel, rename/merge/reassign, speaker library (opt-in) | Labeled speakers |
+| M6: Search and library | FTS5 index, global and in-transcript search, filters, sorting, grouping, tags, projects, trash | Findable meetings |
+| M7: Viewer and editor | Audio-synced playback, waveform, editing, find and replace, custom vocabulary | Correctable transcripts |
+| M8: UI redesign | Design system, navigation, themes, onboarding, accessibility, empty/error states | Polished experience |
+| M9: Export and hardening | All export formats, backup/import, storage dashboard, performance tuning, end-to-end tests | V2 release candidate |
+
+M0 and M1 should come first. M2 to M4 can overlap with the UI work in M8 once the API boundary is stable.
+
+## 12. Risks and Mitigations
+
+| Risk | Impact | Mitigation |
+| --- | --- | --- |
+| 4 GB VRAM and 8 GB RAM limit concurrent models | Live preview and meeting apps compete for resources | Small streaming model on CPU, heavier quantization, one instance per stream budgeted up front, heavy jobs deferred, early benchmarks in M0 |
+| transcribe.cpp is young and moving fast (the Rust crate is at 0.4.x after a 0.2 migration) | API or model-format changes break the build | Pin exact crate and model versions, wrap the engine behind the asr-engine trait, keep Whisper-family models as a fallback |
+| Windows GPU path unproven for CUDA, and Vulkan may select the integrated GPU | Slow final transcription | Exact device selection, CPU fallback, M0 benchmark of Vulkan vs CUDA vs CPU |
+| Sortformer supports 4 speakers | Wrong or merged labels in larger meetings | Warn in the UI, manual correction tools, compare alternative diarization models in M0 |
+| Diarization accuracy with overlapping or similar voices | Wrong speaker labels | Manual correction tools, expected-speaker count hint, re-run option, clear Auto-detected labeling |
+| Live and final transcripts differ noticeably | User confusion | Clear Draft labeling, final transcript as the default view after processing |
+| Active stream holds a model lease (other runs return Busy) | Live preview stalls or fails | One model instance per stream, tested concurrency in the engine wrapper |
+| Language coverage differs by model | Poor transcripts outside the supported languages | Language question in section 13, per-model language labels in the catalog |
+| Data folder migration failure | Data loss | Copy-verify-confirm flow, resumable, never auto-delete the source |
+| Schema changes break V1 data | Lost recordings | Pre-migration backup, tested migration path, rebuild-from-disk tool |
+| Scope size | Delayed release | Milestone ordering, stretch goals (saved searches, typo tolerance, retention rules, speaker library) cut first |
+
+## 13. Open Questions
+
+1. Which languages must Orca support in V2: English only, or others (for example Hindi or mixed-language speech)? This decides between English-only streaming models, multilingual Parakeet and the Whisper family.
+2. Is the Sortformer 4-speaker limit acceptable for your meetings, or should larger meetings use a different, slower diarization model?
+3. Which Windows GPU backend ships, Vulkan or CUDA? M0 decides.
+4. Is the cross-meeting speaker library worth keeping in V2 if it needs an extra embedding model, or should it move to V2.1?
+5. Should the app bundle the VAD model and a default ASR model, or download them on first run (user-initiated)?
+6. Should audio compression (FLAC) be offered as a default storage option to reduce disk use?
+7. Is DOCX export required in V2, or are TXT, Markdown, JSON, SRT and VTT sufficient?
+8. Is an installer plus auto-update in scope for V2, or only a portable build?
+
+## 14. Deferred to Later Versions
+
+Local AI features (summaries, action items, chat over meetings), calendar integration, automatic meeting detection, macOS and Linux releases, cloud sync, collaboration, and per-application audio capture.
