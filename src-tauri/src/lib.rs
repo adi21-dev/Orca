@@ -1,23 +1,19 @@
-
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use hound::{SampleFormat, WavSpec, WavWriter};
 use rubato::{
-    Resampler, SincFixedIn, SincInterpolationParameters,
-    SincInterpolationType, WindowFunction,
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 use serde::{Deserialize, Serialize};
+use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 use tauri::Emitter;
 use transcribe_cpp::{Model, RunOptions};
 use uuid::Uuid;
-use wasapi::{
-    initialize_mta, DeviceEnumerator, Direction, SampleType, StreamMode,
-    WaveFormat,
-};
+use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat, initialize_mta};
 
 // --------------------------------------------------
 // CONFIGURATION
@@ -110,82 +106,71 @@ struct StreamState {
 // --------------------------------------------------
 
 #[tauri::command]
-fn get_audio_devices(
-) -> std::result::Result<(Vec<AudioDevice>, Vec<AudioDevice>), String> {
+fn get_audio_devices() -> std::result::Result<(Vec<AudioDevice>, Vec<AudioDevice>), String> {
+    thread::spawn(
+        || -> std::result::Result<(Vec<AudioDevice>, Vec<AudioDevice>), String> {
+            // Initialize COM on this dedicated thread.
+            let hr = initialize_mta();
 
-    thread::spawn(|| -> std::result::Result<
-        (Vec<AudioDevice>, Vec<AudioDevice>),
-        String,
-    > {
-
-        // Initialize COM on this dedicated thread.
-        let hr = initialize_mta();
-
-        if hr.is_err() {
-            return Err(format!(
-                "COM initialization failed: {:?}",
-                hr
-            ));
-        }
-
-        let enumerator = DeviceEnumerator::new()
-            .map_err(|e| format!("Device enumeration failed: {:?}", e))?;
-
-        let default_mic_id = enumerator
-            .get_default_device(Direction::Capture)
-            .ok()
-            .and_then(|d| d.get_id().ok());
-
-        let default_sys_id = enumerator
-            .get_default_device(Direction::Render)
-            .ok()
-            .and_then(|d| d.get_id().ok());
-
-        let enumerate = |
-            direction: Direction,
-            default_id: &Option<String>,
-        | -> std::result::Result<Vec<AudioDevice>, String> {
-
-            let collection = enumerator
-                .get_device_collection(direction)
-                .map_err(|e| format!("Failed to get devices: {:?}", e))?;
-
-            let count = collection
-                .get_nbr_devices()
-                .map_err(|e| format!("Failed to get device count: {:?}", e))?;
-
-            let mut devices = Vec::new();
-
-            for i in 0..count {
-
-                let device = collection
-                    .get_device_at_index(i)
-                    .map_err(|e| format!("Failed to get device: {:?}", e))?;
-
-                let id = device
-                    .get_id()
-                    .map_err(|e| format!("Failed to get device ID: {:?}", e))?;
-
-                let name = device
-                    .get_friendlyname()
-                    .map_err(|e| format!("Failed to get device name: {:?}", e))?;
-
-                devices.push(AudioDevice {
-                    is_default: default_id.as_ref() == Some(&id),
-                    id,
-                    name,
-                });
+            if hr.is_err() {
+                return Err(format!("COM initialization failed: {:?}", hr));
             }
 
-            Ok(devices)
-        };
+            let enumerator = DeviceEnumerator::new()
+                .map_err(|e| format!("Device enumeration failed: {:?}", e))?;
 
-        let mics = enumerate(Direction::Capture, &default_mic_id)?;
-        let systems = enumerate(Direction::Render, &default_sys_id)?;
+            let default_mic_id = enumerator
+                .get_default_device(Direction::Capture)
+                .ok()
+                .and_then(|d| d.get_id().ok());
 
-        Ok((mics, systems))
+            let default_sys_id = enumerator
+                .get_default_device(Direction::Render)
+                .ok()
+                .and_then(|d| d.get_id().ok());
 
-    })
+            let enumerate = |direction: Direction,
+                             default_id: &Option<String>|
+             -> std::result::Result<Vec<AudioDevice>, String> {
+                let collection = enumerator
+                    .get_device_collection(direction)
+                    .map_err(|e| format!("Failed to get devices: {:?}", e))?;
+
+                let count = collection
+                    .get_nbr_devices()
+                    .map_err(|e| format!("Failed to get device count: {:?}", e))?;
+
+                let mut devices = Vec::new();
+
+                for i in 0..count {
+                    let device = collection
+                        .get_device_at_index(i)
+                        .map_err(|e| format!("Failed to get device: {:?}", e))?;
+
+                    let id = device
+                        .get_id()
+                        .map_err(|e| format!("Failed to get device ID: {:?}", e))?;
+
+                    let name = device
+                        .get_friendlyname()
+                        .map_err(|e| format!("Failed to get device name: {:?}", e))?;
+
+                    devices.push(AudioDevice {
+                        is_default: default_id.as_ref() == Some(&id),
+                        id,
+                        name,
+                    });
+                }
+
+                Ok(devices)
+            };
+
+            let mics = enumerate(Direction::Capture, &default_mic_id)?;
+            let systems = enumerate(Direction::Render, &default_sys_id)?;
+
+            Ok((mics, systems))
+        },
+    )
     .join()
     .map_err(|_| "Audio device enumeration thread panicked".to_string())?
 }
@@ -201,7 +186,6 @@ fn start_recording(
     mic_id: String,
     sys_id: String,
 ) -> std::result::Result<String, String> {
-
     if state.is_running.load(Ordering::SeqCst) {
         return Ok("Already recording".to_string());
     }
@@ -209,10 +193,7 @@ fn start_recording(
     let meeting_id = Uuid::new_v4().to_string();
 
     {
-        let mut current = state
-            .current_meeting_id
-            .lock()
-            .map_err(|e| e.to_string())?;
+        let mut current = state.current_meeting_id.lock().map_err(|e| e.to_string())?;
 
         *current = Some(meeting_id.clone());
     }
@@ -227,10 +208,7 @@ fn start_recording(
     let thread_paused = paused.clone();
 
     thread::spawn(move || {
-        println!(
-            "[Recorder] Starting pipeline for meeting: {}",
-            meeting_id
-        );
+        println!("[Recorder] Starting pipeline for meeting: {}", meeting_id);
 
         if let Err(e) = run_pipeline(
             app,
@@ -259,10 +237,7 @@ fn start_recording(
 // --------------------------------------------------
 
 #[tauri::command]
-fn stop_recording(
-    state: tauri::State<'_, RecorderState>,
-) -> std::result::Result<String, String> {
-
+fn stop_recording(state: tauri::State<'_, RecorderState>) -> std::result::Result<String, String> {
     if !state.is_running.load(Ordering::SeqCst) {
         return Ok("Not recording".to_string());
     }
@@ -277,10 +252,7 @@ fn stop_recording(
 // --------------------------------------------------
 
 #[tauri::command]
-fn pause_recording(
-    state: tauri::State<'_, RecorderState>,
-) -> std::result::Result<String, String> {
-
+fn pause_recording(state: tauri::State<'_, RecorderState>) -> std::result::Result<String, String> {
     if state.is_running.load(Ordering::SeqCst) {
         state.is_paused.store(true, Ordering::SeqCst);
         Ok("Paused".to_string())
@@ -294,10 +266,7 @@ fn pause_recording(
 // --------------------------------------------------
 
 #[tauri::command]
-fn resume_recording(
-    state: tauri::State<'_, RecorderState>,
-) -> std::result::Result<String, String> {
-
+fn resume_recording(state: tauri::State<'_, RecorderState>) -> std::result::Result<String, String> {
     if state.is_running.load(Ordering::SeqCst) {
         state.is_paused.store(false, Ordering::SeqCst);
         Ok("Resumed".to_string())
@@ -310,14 +279,8 @@ fn resume_recording(
 // UPDATE MEETING STATUS
 // --------------------------------------------------
 
-fn update_meeting_status(
-    meeting_id: &str,
-    status: &str,
-    duration_ms: Option<u64>,
-) {
-    let Some(proj_dirs) =
-        ProjectDirs::from("com", "orca", "LocalMeetingRecorder")
-    else {
+fn update_meeting_status(meeting_id: &str, status: &str, duration_ms: Option<u64>) {
+    let Some(proj_dirs) = ProjectDirs::from("com", "orca", "LocalMeetingRecorder") else {
         return;
     };
 
@@ -331,9 +294,7 @@ fn update_meeting_status(
         return;
     };
 
-    let Ok(mut metadata) =
-        serde_json::from_str::<MeetingMetadata>(&contents)
-    else {
+    let Ok(mut metadata) = serde_json::from_str::<MeetingMetadata>(&contents) else {
         return;
     };
 
@@ -360,30 +321,21 @@ fn run_pipeline(
     running: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
 ) -> Result<()> {
-
     // --------------------------------------------------
     // 1. STORAGE DIRECTORY
     // --------------------------------------------------
 
-    let proj_dirs = ProjectDirs::from(
-        "com",
-        "orca",
-        "LocalMeetingRecorder",
-    )
-    .context("Failed to get application directories")?;
+    let proj_dirs = ProjectDirs::from("com", "orca", "LocalMeetingRecorder")
+        .context("Failed to get application directories")?;
 
-    let recordings_dir = proj_dirs
-        .data_dir()
-        .join("recordings")
-        .join(&meeting_id);
+    let recordings_dir = proj_dirs.data_dir().join("recordings").join(&meeting_id);
 
     std::fs::create_dir_all(&recordings_dir)?;
 
     let mic_path = recordings_dir.join("microphone.wav");
     let sys_path = recordings_dir.join("system.wav");
 
-    let metadata_path =
-        recordings_dir.join("recording_metadata.json");
+    let metadata_path = recordings_dir.join("recording_metadata.json");
 
     let start_time_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -399,28 +351,19 @@ fn run_pipeline(
         status: "recording".to_string(),
     };
 
-    std::fs::write(
-        &metadata_path,
-        serde_json::to_string_pretty(&metadata)?,
-    )?;
+    std::fs::write(&metadata_path, serde_json::to_string_pretty(&metadata)?)?;
 
     // --------------------------------------------------
     // 2. INITIALIZE COM AND DEVICES
     // --------------------------------------------------
 
-    initialize_mta()
-        .ok()
-        .context("Failed to initialize COM")?;
+    initialize_mta().ok().context("Failed to initialize COM")?;
 
     println!("[Recorder] COM initialized.");
 
     let enumerator = DeviceEnumerator::new()?;
 
-    let setup_device = |
-        device_id: &str,
-        dir: Direction,
-    | -> Result<_> {
-
+    let setup_device = |device_id: &str, dir: Direction| -> Result<_> {
         let device = enumerator.get_device(device_id)?;
 
         println!(
@@ -440,26 +383,19 @@ fn run_pipeline(
             buffer_duration_hns: def_time,
         };
 
-        client.initialize_client(
-            &format,
-            Direction::Capture,
-            mode,
-            None,
-        )?;
+        client.initialize_client(&format, Direction::Capture, mode, None)?;
 
         let capture_client = client.get_audiocaptureclient()?;
 
         let block_align = format.get_blockalign() as usize;
 
-        let device_rate =
-            format.get_samplespersec() as f64;
+        let device_rate = format.get_samplespersec() as f64;
 
         if device_rate <= 0.0 {
             anyhow::bail!("Invalid audio sample rate");
         }
 
-        let resample_ratio =
-            TARGET_SAMPLE_RATE / device_rate;
+        let resample_ratio = TARGET_SAMPLE_RATE / device_rate;
 
         let params = SincInterpolationParameters {
             sinc_len: 256,
@@ -469,40 +405,18 @@ fn run_pipeline(
             window: WindowFunction::BlackmanHarris2,
         };
 
-        let resampler = SincFixedIn::<f32>::new(
-            resample_ratio,
-            2.0,
-            params,
-            RESAMPLE_CHUNK,
-            1,
-        )?;
+        let resampler = SincFixedIn::<f32>::new(resample_ratio, 2.0, params, RESAMPLE_CHUNK, 1)?;
 
-        Ok((
-            client,
-            capture_client,
-            format,
-            block_align,
-            resampler,
-        ))
+        Ok((client, capture_client, format, block_align, resampler))
     };
 
     // Microphone.
-    let (
-        mic_client,
-        mic_capture,
-        mic_fmt,
-        mic_align,
-        mut mic_resampler,
-    ) = setup_device(&mic_id, Direction::Capture)?;
+    let (mic_client, mic_capture, mic_fmt, mic_align, mut mic_resampler) =
+        setup_device(&mic_id, Direction::Capture)?;
 
     // System audio loopback.
-    let (
-        sys_client,
-        sys_capture,
-        sys_fmt,
-        sys_align,
-        mut sys_resampler,
-    ) = setup_device(&sys_id, Direction::Render)?;
+    let (sys_client, sys_capture, sys_fmt, sys_align, mut sys_resampler) =
+        setup_device(&sys_id, Direction::Render)?;
 
     // --------------------------------------------------
     // 3. WAV FILES
@@ -515,11 +429,9 @@ fn run_pipeline(
         sample_format: SampleFormat::Int,
     };
 
-    let mut mic_writer =
-        WavWriter::create(&mic_path, wav_spec)?;
+    let mut mic_writer = WavWriter::create(&mic_path, wav_spec)?;
 
-    let mut sys_writer =
-        WavWriter::create(&sys_path, wav_spec)?;
+    let mut sys_writer = WavWriter::create(&sys_path, wav_spec)?;
 
     // --------------------------------------------------
     // 4. TRANSCRIPTION CHANNEL
@@ -532,16 +444,12 @@ fn run_pipeline(
     let worker_running = running.clone();
 
     let transcribe_thread = thread::spawn(move || {
-
         println!("[Worker] Loading Whisper model...");
 
         let model = match Model::load(MODEL_PATH) {
             Ok(model) => model,
             Err(e) => {
-                eprintln!(
-                    "[Worker] Failed to load Whisper model: {:?}",
-                    e
-                );
+                eprintln!("[Worker] Failed to load Whisper model: {:?}", e);
                 return;
             }
         };
@@ -551,10 +459,7 @@ fn run_pipeline(
         let mut session = match model.session() {
             Ok(session) => session,
             Err(e) => {
-                eprintln!(
-                    "[Worker] Failed to create model session: {:?}",
-                    e
-                );
+                eprintln!("[Worker] Failed to create model session: {:?}", e);
                 return;
             }
         };
@@ -562,11 +467,8 @@ fn run_pipeline(
         let options = RunOptions::default();
 
         loop {
-
             // Do not process queued transcription while paused.
-            while worker_paused.load(Ordering::SeqCst)
-                && worker_running.load(Ordering::SeqCst)
-            {
+            while worker_paused.load(Ordering::SeqCst) && worker_running.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(50));
             }
 
@@ -576,25 +478,19 @@ fn run_pipeline(
             };
 
             match message {
-
                 AudioMessage::Chunk {
                     source,
                     speaker,
                     time_ms,
                     samples,
                 } => {
-
                     if samples.is_empty() {
                         continue;
                     }
 
-                    let sum_sq: f32 = samples
-                        .iter()
-                        .map(|x| x * x)
-                        .sum();
+                    let sum_sq: f32 = samples.iter().map(|x| x * x).sum();
 
-                    let rms =
-                        (sum_sq / samples.len() as f32).sqrt();
+                    let rms = (sum_sq / samples.len() as f32).sqrt();
 
                     println!(
                         "[Worker] Received {}s chunk from {}. RMS: {:.4}",
@@ -611,26 +507,11 @@ fn run_pipeline(
                     println!("[Worker] Running Whisper inference...");
 
                     match session.run(&samples, &options) {
-
                         Ok(result) => {
+                            let text = result.text.replace('\n', " ").trim().to_string();
 
-                            let text = result
-                                .text
-                                .replace('\n', " ")
-                                .trim()
-                                .to_string();
-
-                            if !text.is_empty()
-                                && text != "[BLANK_AUDIO]"
-                                && text != "(silence)"
-                            {
-
-                                println!(
-                                    "[Worker] {} ({}): {}",
-                                    speaker,
-                                    source,
-                                    text
-                                );
+                            if !text.is_empty() && text != "[BLANK_AUDIO]" && text != "(silence)" {
+                                println!("[Worker] {} ({}): {}", speaker, source, text);
 
                                 let event = TranscriptEvent {
                                     time_ms,
@@ -639,22 +520,14 @@ fn run_pipeline(
                                     text,
                                 };
 
-                                if let Err(e) =
-                                    transcribe_app.emit("transcript", event)
-                                {
-                                    eprintln!(
-                                        "[Worker] Failed to emit transcript: {:?}",
-                                        e
-                                    );
+                                if let Err(e) = transcribe_app.emit("transcript", event) {
+                                    eprintln!("[Worker] Failed to emit transcript: {:?}", e);
                                 }
                             }
                         }
 
                         Err(e) => {
-                            eprintln!(
-                                "[Worker] Transcription error: {:?}",
-                                e
-                            );
+                            eprintln!("[Worker] Transcription error: {:?}", e);
                         }
                     }
                 }
@@ -693,15 +566,13 @@ fn run_pipeline(
     // 6. AUDIO PROCESSING
     // --------------------------------------------------
 
-    let process =
-        |buf: &[u8],
-         fmt: &WaveFormat,
-         state: &mut StreamState,
-         resampler: &mut SincFixedIn<f32>,
-         writer: &mut WavWriter<_>,
-         tx: &mpsc::Sender<AudioMessage>|
-         -> Result<()> {
-
+    let process = |buf: &[u8],
+                   fmt: &WaveFormat,
+                   state: &mut StreamState,
+                   resampler: &mut SincFixedIn<f32>,
+                   writer: &mut WavWriter<_>,
+                   tx: &mpsc::Sender<AudioMessage>|
+     -> Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
@@ -717,89 +588,67 @@ fn run_pipeline(
         // Convert to float and downmix to mono.
 
         match (bits, sample_type) {
-
             (32, SampleType::Float) => {
-
                 let samples: Vec<f32> = buf
-                    .chunks_exact(4)
-                    .map(|b| {
-                        f32::from_ne_bytes([
-                            b[0], b[1], b[2], b[3],
-                        ])
-                    })
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_ne_bytes(*b))
                     .collect();
 
                 for chunk in samples.chunks(channels) {
-                    let mono = chunk.iter().sum::<f32>()
-                        / chunk.len() as f32;
+                    let mono = chunk.iter().sum::<f32>() / chunk.len() as f32;
 
                     state.accum.push(mono);
                 }
             }
 
             (16, SampleType::Int) => {
-
                 let samples: Vec<f32> = buf
-                    .chunks_exact(2)
-                    .map(|b| {
-                        i16::from_ne_bytes([b[0], b[1]]) as f32
-                            / 32768.0
-                    })
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_ne_bytes(*b) as f32 / 32768.0)
                     .collect();
 
                 for chunk in samples.chunks(channels) {
-                    let mono = chunk.iter().sum::<f32>()
-                        / chunk.len() as f32;
+                    let mono = chunk.iter().sum::<f32>() / chunk.len() as f32;
 
                     state.accum.push(mono);
                 }
             }
 
             (32, SampleType::Int) => {
-
                 let samples: Vec<f32> = buf
-                    .chunks_exact(4)
-                    .map(|b| {
-                        i32::from_ne_bytes([
-                            b[0], b[1], b[2], b[3],
-                        ]) as f32 / 2147483648.0
-                    })
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| i32::from_ne_bytes(*b) as f32 / 2147483648.0)
                     .collect();
 
                 for chunk in samples.chunks(channels) {
-                    let mono = chunk.iter().sum::<f32>()
-                        / chunk.len() as f32;
+                    let mono = chunk.iter().sum::<f32>() / chunk.len() as f32;
 
                     state.accum.push(mono);
                 }
             }
 
             _ => {
-                anyhow::bail!(
-                    "Unsupported audio format: {} bits, {:?}",
-                    bits,
-                    sample_type
-                );
+                anyhow::bail!("Unsupported audio format: {} bits, {:?}", bits, sample_type);
             }
         }
 
         // Resample to 16 kHz.
 
         while state.accum.len() >= RESAMPLE_CHUNK {
+            let input_chunk: Vec<f32> = state.accum.drain(..RESAMPLE_CHUNK).collect();
 
-            let input_chunk: Vec<f32> =
-                state.accum.drain(..RESAMPLE_CHUNK).collect();
-
-            let waves_out =
-                resampler.process(&[input_chunk], None)?;
+            let waves_out = resampler.process(&[input_chunk], None)?;
 
             for &sample in &waves_out[0] {
-
                 let clamped = sample.clamp(-1.0, 1.0);
 
-                writer.write_sample(
-                    (clamped * 32767.0) as i16
-                )?;
+                writer.write_sample((clamped * 32767.0) as i16)?;
 
                 state.transcribe_buf.push(clamped);
             }
@@ -808,11 +657,7 @@ fn run_pipeline(
         // Send 5-second chunks to transcription.
 
         while state.transcribe_buf.len() >= TRANSCRIBE_CHUNK {
-
-            let chunk_samples: Vec<f32> = state
-                .transcribe_buf
-                .drain(..TRANSCRIBE_CHUNK)
-                .collect();
+            let chunk_samples: Vec<f32> = state.transcribe_buf.drain(..TRANSCRIBE_CHUNK).collect();
 
             tx.send(AudioMessage::Chunk {
                 source: state.source_name,
@@ -844,9 +689,7 @@ fn run_pipeline(
     // --------------------------------------------------
 
     let capture_result: Result<()> = (|| {
-
         while running.load(Ordering::SeqCst) {
-
             // Pause capture and time advancement.
             if paused.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(50));
@@ -855,64 +698,50 @@ fn run_pipeline(
 
             // Microphone capture.
 
-            if let Ok(Some(frames)) =
-                mic_capture.get_next_packet_size()
+            if let Ok(Some(frames)) = mic_capture.get_next_packet_size()
+                && frames > 0
             {
-                if frames > 0 {
+                let mut buf = vec![0u8; frames as usize * mic_align];
 
-                    let mut buf =
-                        vec![0u8; frames as usize * mic_align];
+                if let Ok((frames_read, _)) = mic_capture.read_from_device(&mut buf) {
+                    let valid_bytes = (frames_read as usize)
+                        .saturating_mul(mic_align)
+                        .min(buf.len());
 
-                    if let Ok((frames_read, _)) =
-                        mic_capture.read_from_device(&mut buf)
-                    {
-                        let valid_bytes = (frames_read as usize)
-                            .saturating_mul(mic_align)
-                            .min(buf.len());
-
-                        if valid_bytes > 0 {
-
-                            process(
-                                &buf[..valid_bytes],
-                                &mic_fmt,
-                                &mut mic_state,
-                                &mut mic_resampler,
-                                &mut mic_writer,
-                                &tx,
-                            )?;
-                        }
+                    if valid_bytes > 0 {
+                        process(
+                            &buf[..valid_bytes],
+                            &mic_fmt,
+                            &mut mic_state,
+                            &mut mic_resampler,
+                            &mut mic_writer,
+                            &tx,
+                        )?;
                     }
                 }
             }
 
             // System audio capture.
 
-            if let Ok(Some(frames)) =
-                sys_capture.get_next_packet_size()
+            if let Ok(Some(frames)) = sys_capture.get_next_packet_size()
+                && frames > 0
             {
-                if frames > 0 {
+                let mut buf = vec![0u8; frames as usize * sys_align];
 
-                    let mut buf =
-                        vec![0u8; frames as usize * sys_align];
+                if let Ok((frames_read, _)) = sys_capture.read_from_device(&mut buf) {
+                    let valid_bytes = (frames_read as usize)
+                        .saturating_mul(sys_align)
+                        .min(buf.len());
 
-                    if let Ok((frames_read, _)) =
-                        sys_capture.read_from_device(&mut buf)
-                    {
-                        let valid_bytes = (frames_read as usize)
-                            .saturating_mul(sys_align)
-                            .min(buf.len());
-
-                        if valid_bytes > 0 {
-
-                            process(
-                                &buf[..valid_bytes],
-                                &sys_fmt,
-                                &mut sys_state,
-                                &mut sys_resampler,
-                                &mut sys_writer,
-                                &tx,
-                            )?;
-                        }
+                    if valid_bytes > 0 {
+                        process(
+                            &buf[..valid_bytes],
+                            &sys_fmt,
+                            &mut sys_state,
+                            &mut sys_resampler,
+                            &mut sys_writer,
+                            &tx,
+                        )?;
                     }
                 }
             }
@@ -936,30 +765,22 @@ fn run_pipeline(
     // 10. FLUSH REMAINING AUDIO
     // --------------------------------------------------
 
-    let flush_stream =
-        |state: &mut StreamState,
-         resampler: &mut SincFixedIn<f32>,
-         writer: &mut WavWriter<_>,
-         tx: &mpsc::Sender<AudioMessage>|
-         -> Result<()> {
-
+    let flush_stream = |state: &mut StreamState,
+                        resampler: &mut SincFixedIn<f32>,
+                        writer: &mut WavWriter<_>,
+                        tx: &mpsc::Sender<AudioMessage>|
+     -> Result<()> {
         if !state.accum.is_empty() {
-
             state.accum.resize(RESAMPLE_CHUNK, 0.0);
 
-            let input_chunk: Vec<f32> =
-                state.accum.drain(..).collect();
+            let input_chunk = mem::take(&mut state.accum);
 
-            let waves_out =
-                resampler.process(&[input_chunk], None)?;
+            let waves_out = resampler.process(&[input_chunk], None)?;
 
             for &sample in &waves_out[0] {
-
                 let clamped = sample.clamp(-1.0, 1.0);
 
-                writer.write_sample(
-                    (clamped * 32767.0) as i16
-                )?;
+                writer.write_sample((clamped * 32767.0) as i16)?;
 
                 state.transcribe_buf.push(clamped);
             }
@@ -968,9 +789,7 @@ fn run_pipeline(
         // Send remaining transcription samples.
 
         if !state.transcribe_buf.is_empty() {
-
-            let chunk_samples: Vec<f32> =
-                state.transcribe_buf.drain(..).collect();
+            let chunk_samples = mem::take(&mut state.transcribe_buf);
 
             tx.send(AudioMessage::Chunk {
                 source: state.source_name,
@@ -984,19 +803,9 @@ fn run_pipeline(
         Ok(())
     };
 
-    let mic_flush_result = flush_stream(
-        &mut mic_state,
-        &mut mic_resampler,
-        &mut mic_writer,
-        &tx,
-    );
+    let mic_flush_result = flush_stream(&mut mic_state, &mut mic_resampler, &mut mic_writer, &tx);
 
-    let sys_flush_result = flush_stream(
-        &mut sys_state,
-        &mut sys_resampler,
-        &mut sys_writer,
-        &tx,
-    );
+    let sys_flush_result = flush_stream(&mut sys_state, &mut sys_resampler, &mut sys_writer, &tx);
 
     // --------------------------------------------------
     // 11. FINALIZE WAV FILES
@@ -1038,11 +847,7 @@ fn run_pipeline(
 
     let duration_ms = mic_state.time_ms.max(sys_state.time_ms);
 
-    update_meeting_status(
-        &meeting_id,
-        "completed",
-        Some(duration_ms),
-    );
+    update_meeting_status(&meeting_id, "completed", Some(duration_ms));
 
     println!("[Recorder] Recording completed.");
 
@@ -1055,22 +860,15 @@ fn run_pipeline(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-
     tauri::Builder::default()
-
         .manage(RecorderState::new())
-
-        .invoke_handler(
-            tauri::generate_handler![
-                get_audio_devices,
-                start_recording,
-                stop_recording,
-                pause_recording,
-                resume_recording
-            ]
-        )
-
+        .invoke_handler(tauri::generate_handler![
+            get_audio_devices,
+            start_recording,
+            stop_recording,
+            pause_recording,
+            resume_recording
+        ])
         .run(tauri::generate_context!())
-
         .expect("error while running Tauri application");
 }

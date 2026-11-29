@@ -88,21 +88,19 @@ function App() {
   const handleExport = (format: "json" | "txt") => {
     if (transcripts.length === 0) return;
     
-    let content = "";
-    let mimeType = "";
-    let extension = "";
-
-    if (format === "json") {
-      content = JSON.stringify(transcripts, null, 2);
-      mimeType = "application/json";
-      extension = "json";
-    } else {
-      content = transcripts.map(t => 
-        `[${formatTime(t.time_ms)}] ${t.speaker} (${t.source}):\n${t.text}\n`
-      ).join("\n");
-      mimeType = "text/plain";
-      extension = "txt";
-    }
+    const { content, mimeType, extension } = format === "json"
+      ? {
+          content: JSON.stringify(transcripts, null, 2),
+          mimeType: "application/json",
+          extension: "json",
+        }
+      : {
+          content: transcripts.map(t =>
+            `[${formatTime(t.time_ms)}] ${t.speaker} (${t.source}):\n${t.text}\n`
+          ).join("\n"),
+          mimeType: "text/plain",
+          extension: "txt",
+        };
 
     const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
@@ -205,8 +203,8 @@ function App() {
             <p>Transcript will appear here...</p>
           </div>
         ) : (
-          transcripts.map((t, i) => (
-            <div key={i} style={{ marginBottom: "16px", padding: "12px", backgroundColor: t.source === "microphone" ? "#ebf8ff" : "#fffff0", borderRadius: "6px", borderLeft: `4px solid ${t.source === "microphone" ? "#3182ce" : "#d69e2e"}` }}>
+          transcripts.map((t) => (
+            <div key={`${t.time_ms}-${t.source}-${t.speaker}`} style={{ marginBottom: "16px", padding: "12px", backgroundColor: t.source === "microphone" ? "#ebf8ff" : "#fffff0", borderRadius: "6px", borderLeft: `4px solid ${t.source === "microphone" ? "#3182ce" : "#d69e2e"}` }}>
               <div style={{ fontSize: "12px", fontWeight: "700", color: t.source === "microphone" ? "#2b6cb0" : "#975a16", marginBottom: "4px" }}>
                 [{formatTime(t.time_ms)}] {t.speaker} ({t.source === "microphone" ? "Microphone" : "System Audio"})
               </div>
