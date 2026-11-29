@@ -9,7 +9,7 @@ pub(crate) fn initialize(
     mic_device: &str,
     sys_device: &str,
 ) -> Result<()> {
-    let recordings_dir = meeting_recording_paths(data_dir, meeting_id).directory;
+    let recordings_dir = meeting_recording_paths(data_dir, meeting_id)?.directory;
     std::fs::create_dir_all(&recordings_dir)?;
 
     let metadata = MeetingMetadata {
@@ -37,9 +37,12 @@ pub(crate) fn update_status(
     status: &str,
     duration_ms: Option<u64>,
 ) {
-    let metadata_path = meeting_recording_paths(data_dir, meeting_id)
-        .directory
-        .join("recording_metadata.json");
+    let Ok(metadata_path) = meeting_recording_paths(data_dir, meeting_id)
+        .map(|paths| paths.directory.join("recording_metadata.json"))
+    else {
+        tracing::warn!("refusing to update metadata for an invalid meeting identifier");
+        return;
+    };
 
     let Ok(contents) = std::fs::read_to_string(&metadata_path) else {
         return;

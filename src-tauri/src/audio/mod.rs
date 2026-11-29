@@ -83,7 +83,7 @@ pub(crate) fn run_pipeline(
         .path()
         .app_data_dir()
         .context("failed to resolve application data directory")?;
-    let paths = meeting_recording_paths(&data_dir, &meeting_id);
+    let paths = meeting_recording_paths(&data_dir, &meeting_id)?;
     std::fs::create_dir_all(&paths.directory)?;
     let free_space = available_space(&paths.directory)?;
     if !has_sufficient_space(free_space) {

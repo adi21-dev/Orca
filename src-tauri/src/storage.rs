@@ -13,13 +13,33 @@ pub(crate) struct MeetingRecordingPaths {
     pub(crate) system: PathBuf,
 }
 
-pub(crate) fn meeting_recording_paths(data_dir: &Path, meeting_id: &str) -> MeetingRecordingPaths {
-    let directory = data_dir.join("recordings").join(meeting_id);
-    MeetingRecordingPaths {
+pub(crate) fn meeting_recording_paths(
+    data_dir: &Path,
+    meeting_id: &str,
+) -> anyhow::Result<MeetingRecordingPaths> {
+    validate_meeting_id(meeting_id)?;
+    let recordings_dir = data_dir.join("recordings");
+    let directory = recordings_dir.join(meeting_id);
+    if !directory.starts_with(&recordings_dir) {
+        anyhow::bail!("meeting path is outside the recordings directory");
+    }
+    Ok(MeetingRecordingPaths {
         microphone: directory.join(format!("microphone-{meeting_id}.wav")),
         system: directory.join(format!("system-{meeting_id}.wav")),
         directory,
+    })
+}
+
+fn validate_meeting_id(meeting_id: &str) -> anyhow::Result<()> {
+    if meeting_id.is_empty()
+        || meeting_id == "."
+        || meeting_id == ".."
+        || meeting_id.contains(['/', '\\'])
+        || meeting_id.chars().any(char::is_control)
+    {
+        anyhow::bail!("invalid meeting identifier");
     }
+    Ok(())
 }
 
 pub(crate) fn resolve_model_path(app: &tauri::AppHandle) -> Result<PathBuf> {
@@ -81,8 +101,18 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn rejects_meeting_ids_that_escape_recordings_directory() {
+        for meeting_id in ["..", "../outside", "..\\outside", "meeting/123", ""] {
+            assert!(meeting_recording_paths(Path::new("C:\\data"), meeting_id).is_err());
+        }
+    }
+
+    #[test]
     fn meeting_paths_are_scoped_and_meeting_specific() {
-        let paths = meeting_recording_paths(Path::new("C:\\data"), "meeting-123");
+        let paths = match meeting_recording_paths(Path::new("C:\\data"), "meeting-123") {
+            Ok(paths) => paths,
+            Err(error) => panic!("valid meeting ID should resolve: {error}"),
+        };
         assert_eq!(
             paths.directory,
             Path::new("C:\\data\\recordings\\meeting-123")
