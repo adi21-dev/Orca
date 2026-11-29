@@ -28,7 +28,8 @@ hound = "3.5.1"
 anyhow = "1.0"
 rubato = "0.15.0"
 transcribe-cpp = "0.5"
-
+uuid = { version = "1.10", features = ["v4"] }
+directories = "5.0"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
