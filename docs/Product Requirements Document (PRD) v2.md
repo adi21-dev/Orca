@@ -2,7 +2,7 @@
 
 ## Orca: Local Meeting Recorder & Transcription System
 
-**Version:** 2.0 | **Platform:** Windows 11 (cross-platform-ready architecture) | **Stack:** Tauri 2, React + TypeScript, Rust, transcribe.cpp (transcribe-cpp crate, GGUF models), SQLite | **Processing model:** Local-first, fully offline | **Status:** Draft for review
+**Version:** 2.0 | **Platform:** Windows 10/11 (cross-platform-ready architecture) | **Stack:** Tauri 2, React + TypeScript, Rust, transcribe.cpp (transcribe-cpp crate, GGUF models), SQLite | **Processing model:** Local-first, fully offline | **Hardware policy:** CPU-first and hardware-agnostic; optional GPU acceleration with automatic fallback | **Status:** Draft for review
 
 ## 1. Overview
 
@@ -38,9 +38,9 @@ Turn the recorder into a complete, private meeting-transcript workspace: capture
 
 ### 1.4 Assumptions
 
-- **Engine: transcribe.cpp**, replacing the whisper.cpp named in V1. [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) is an MIT-licensed, ggml-based speech-to-text library that runs 16 model families (including Parakeet, Moonshine Streaming, Whisper and a Sortformer speaker diarizer) from GGUF files, used from Rust through the [transcribe-cpp crate](https://docs.rs/transcribe-cpp). It is a separate project from whisper.cpp, and Whisper is one of the model families it can run. Section 8.7 lists which of the research claims behind this choice were verified and which need a benchmark in M0.
+- **Engine: transcribe.cpp** [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) is an MIT-licensed, ggml-based speech-to-text library that runs 16 model families (including Parakeet, Moonshine Streaming, Whisper and a Sortformer speaker diarizer) from GGUF files, used from Rust through the [transcribe-cpp crate](https://docs.rs/transcribe-cpp). It is a separate project from whisper.cpp, and Whisper is one of the model families it can run. Section 8.7 lists which of the research claims behind this choice were verified and which need a benchmark in M0.
+- Orca must run on CPU-only systems, including machines without a discrete GPU. GPU acceleration is optional, must be detected at runtime, and must always fall back to a supported CPU path without reducing core recording or transcription functionality.
 - The product name is **Orca**.
-- Baseline hardware remains: Intel Core i5 12th gen, 8 GB RAM, RTX 3050 Ti Laptop GPU with 4 GB VRAM. Everything in V2 must be usable on this machine.
 - Existing V1 recordings must remain readable and be migrated automatically.
 - Language scope is assumed to be English-first until the language question in section 13 is answered. The available models cover different language sets.
 
@@ -115,7 +115,7 @@ Transcription has two distinct products with different purposes, shown in separa
 
 - **FR-T14 Model catalog:** a settings page lists models with family, role (ASR, VAD, diarization), languages, quantization, size, expected speed and memory, drawn from transcribe.cpp's published catalog and the handy-computer repositories on Hugging Face. Downloads are user-initiated, resumable and verified by SHA-256. Users can import a local GGUF file and delete models.
 - **FR-T15** Separate model selection for live preview, final transcript, VAD and diarization, with presets (Fast, Balanced, Accurate) whose defaults for the baseline hardware are set in M0.
-- **FR-T16 Backend and device:** CPU, Vulkan (the documented Windows GPU path) and CUDA only if M0 proves it works on Windows. The app uses exact device selection so the RTX 3050 Ti is chosen rather than the integrated Intel GPU, falls back to CPU automatically, and shows the active backend, device and real-time speed.
+- **FR-T16 Backend and device:** CPU is the required baseline backend. Optional Vulkan or CUDA acceleration may be used only when detected and validated on the current system. The app must not require, assume, or name a specific GPU model, must select only an available compatible device, fall back to CPU automatically, and show the active backend and real-time speed.
 - **FR-T17 Audio preparation:** the engine takes 16 kHz mono PCM. The recorder keeps native-quality WAV originals, and a resample and downmix stage produces engine input for both live and final passes.
 
 ### 4.3 Speaker diarization
@@ -247,7 +247,7 @@ A persistent left sidebar with: **Record**, **Library**, **Search**, **Speakers*
 - **NFR-1 Non-invasive capture** (unchanged from V1): shared mode only, no routing or default-device changes.
 - **NFR-2 Capture isolation:** capture threads run independently of transcription, diarization, database and UI work. Zero tolerance for capture dropouts caused by processing load.
 - **NFR-3 Responsiveness:** UI interactions under 100 ms, with no main-thread blocking. Meeting open under 500 ms for a 2-hour meeting.
-- **NFR-4 Resource budget on the baseline machine:** idle recording CPU below 10 percent without live preview. Live preview must not push total memory beyond what 8 GB RAM can comfortably handle alongside a meeting app and browser (target: app under 2 GB RAM while recording with live preview, to be confirmed in M0; two live model instances plus a VAD model must fit inside this, which limits the live model to a small streaming model or a heavier quantization).
+- **NFR-4 Resource budget:** Orca must adapt to the available CPU cores, system memory, storage, and optional accelerator. It must provide a conservative CPU-only mode for lower-spec systems, avoid assuming a fixed RAM or VRAM capacity, and expose model/resource presets so users can trade speed, memory, and quality. Live preview must degrade or pause before capture is affected.
 - **NFR-5 Privacy:** no telemetry by default, no network access required for any core function, no audio or text ever leaves the device. Any optional network use (such as model download) is initiated by the user and clearly shown.
 - **NFR-6 Reliability:** survive crashes, power loss, device changes and full disks without destroying original audio. All long operations are resumable.
 - **NFR-7 Data integrity:** checksums for audio files, transactional database writes, schema versioning and migrations with backups.
@@ -309,11 +309,11 @@ Key rules: live preview and final transcription are independent products. The fi
 
 Use transcribe.cpp's own diarization models, so no second inference framework such as ONNX is needed. The default candidate is Streaming Sortformer (diar\_streaming\_sortformer\_4spk-v2.1), fed the whole saved system-audio WAV after final transcription, using the most accurate of the crate's operating presets (the presets trade latency against accuracy). M0 compares it on real meeting audio with the Multitalker Parakeet and Granite Speech models, which also list diarization. Sortformer outputs speaker intervals only, so the alignment stage in FR-D4 attaches them to transcript text. Because the microphone and system streams are already separate, diarization only has to resolve the remote side.
 
-### 8.4 Resource scheduling on the baseline machine
+### 8.4 Adaptive resource scheduling
 
-- During recording: live preview runs on CPU, with one small streaming model instance per source plus the Silero VAD model, so the GPU stays free for the meeting app and video. The upstream Windows guide lists Parakeet TDT 0.6B v3 Q8\_0 at about 705 MB, so two instances of a 0.6B model would use about 1.4 GB. A smaller streaming model, a heavier quantization (the project's quantize tool offers Q8\_0 down to Q4\_K\_M), or one instance serving both sources in turn keeps the app within the memory budget.
-- After recording: final transcription runs on the GPU (Vulkan, or CUDA if proven) with CPU fallback, one source after another on a single instance, followed by diarization. Keep the model and session warm: the first GPU run pays a one-time shader compile and weight upload.
-- Upstream reference, not a promise: Parakeet TDT 0.6B v3 Q8\_0 on an 11-second clip ran at about 6.8x real time on CPU and 12.5x on Vulkan (Intel Iris Xe laptop, warm). M0 must re-measure on the baseline machine.
+- During recording: live preview uses an adaptive CPU-first schedule and only enables an accelerator when it is available and does not interfere with capture. Model size, quantization, concurrency, and VAD usage must adapt to the system's measured resources. On low-memory systems, use one shared model instance, smaller models, lower quantization, or disable live preview while keeping capture active.
+- After recording: final transcription uses the best supported backend available on the current system, with CPU as the required fallback. Jobs run sequentially or with bounded concurrency based on measured resources; no discrete GPU, CUDA device, or fixed VRAM amount is required.
+- Performance and memory targets must be measured across representative CPU-only, integrated-graphics, and discrete-GPU systems in M0 rather than tied to one baseline machine.
 - Heavy jobs wait while recording is active (configurable) and can pause when the system is under load or on battery power.
 
 ### 8.5 Database schema (outline)
@@ -363,7 +363,7 @@ The engine decision rests on a research brief and a check of the [transcribe.cpp
 | Live pane with fixed 5-second chunks | Works as a fallback; native streaming APIs exist and avoid cutting words at chunk edges | FR-T5 prefers native streaming |
 | Live model: Moonshine Streaming or parakeet-tdt-0.6b | Moonshine Streaming is listed with streaming; the Parakeet family lists streaming modes, but how well each specific variant streams is untested | M0 benchmark |
 | Final pass re-transcribes VAD-bounded regions | Supported by the VAD session and batch run APIs; punctuation and number formatting are run options on supporting models | FR-T8 |
-| GPU acceleration on the RTX 3050 Ti | The Windows build guide covers CPU and Vulkan; its CUDA instructions are for Linux, although the crate has a cuda feature; Vulkan may pick the integrated GPU unless a device is chosen | FR-T16, M0 benchmark |
+| Optional GPU acceleration | CPU is the required baseline; Vulkan/CUDA support and device selection are optional capabilities validated per system, with automatic CPU fallback | FR-T16, M0 benchmark |
 | Sortformer later, on the microphone stream | Changed: the multi-person problem is on the system stream, the model supports 4 speakers, and diarization was chosen as a V2 feature | FR-D2, D3 |
 | A silence gap over 1.5 seconds in the mic stream means a new speaker | Changed: a pause is not a speaker change; the microphone is already labeled You | Used for paragraphing only (FR-D5) |
 
@@ -371,12 +371,12 @@ Other facts from the sources: the engine requires 16 kHz mono input, and custom 
 
 ## 9. Performance and Quality Targets
 
-### 9.1 Targets on the baseline machine
+### 9.1 Hardware-tier targets
 
 | Metric | Target |
 | --- | --- |
 | Live preview latency | Under 5 seconds from speech to text |
-| Final transcription speed | At least 2x real-time with the default model on GPU (a 1-hour meeting in under 30 minutes), CPU fallback documented |
+| Final transcription speed | A usable CPU-only path is required; performance targets are measured by hardware tier and model preset in M0 rather than requiring a GPU |
 | Diarization speed | At least 3x real-time on CPU |
 | Capture dropouts | 0 during a 2-hour recording with live preview enabled |
 | Global search | Under 200 ms for 1,000 meetings |
@@ -426,7 +426,7 @@ These targets are starting hypotheses and should be validated in the spikes befo
 
 | Milestone | Scope | Outcome |
 | --- | --- | --- |
-| M0: Spikes | Benchmark transcribe.cpp on the baseline machine: live latency and memory (Moonshine Streaming vs Parakeet), final-pass speed and accuracy, Vulkan vs CUDA vs CPU and exact GPU selection, Sortformer vs multitalker Parakeet and Granite Speech diarization on real meeting audio, Silero VAD tuning, language coverage | Validated technology choices and targets |
+| M0: Spikes | Benchmark transcribe.cpp across representative CPU-only, integrated-graphics, and discrete-GPU hardware tiers: live latency, memory, final-pass speed and accuracy, optional backend support, model presets, diarization, VAD tuning, and language coverage | Validated technology choices, adaptive presets, and hardware-tier targets |
 | M1: Foundation | New storage layer, schema, migrations, V1 data migration, configurable data folder, typed Tauri API | Stable data backbone |
 | M2: Capture hardening | Crash-safe writers, hot-swap, markers, level meters, disk guard, hotkeys, tray | Reliable recording |
 | M3: Transcription pipeline | Job queue, model manager, final transcription with VAD, versions, retry/resume | Final transcripts |
@@ -443,9 +443,9 @@ M0 and M1 should come first. M2 to M4 can overlap with the UI work in M8 once th
 
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
-| 4 GB VRAM and 8 GB RAM limit concurrent models | Live preview and meeting apps compete for resources | Small streaming model on CPU, heavier quantization, one instance per stream budgeted up front, heavy jobs deferred, early benchmarks in M0 |
+| Limited system resources | Live preview and meeting apps compete for CPU, memory, storage, and optional accelerator resources | Hardware-aware presets, CPU-only mode, bounded concurrency, smaller models, graceful preview degradation, and early benchmarks across hardware tiers |
 | transcribe.cpp is young and moving fast (the Rust crate is at 0.4.x after a 0.2 migration) | API or model-format changes break the build | Pin exact crate and model versions, wrap the engine behind the asr-engine trait, keep Whisper-family models as a fallback |
-| Windows GPU path unproven for CUDA, and Vulkan may select the integrated GPU | Slow final transcription | Exact device selection, CPU fallback, M0 benchmark of Vulkan vs CUDA vs CPU |
+| Optional Windows accelerator support varies by machine | Inconsistent acceleration or slow final transcription | Treat CPU as required, detect capabilities at runtime, use only validated optional backends, and benchmark CPU-only, integrated-graphics, and discrete-GPU tiers in M0 |
 | Sortformer supports 4 speakers | Wrong or merged labels in larger meetings | Warn in the UI, manual correction tools, compare alternative diarization models in M0 |
 | Diarization accuracy with overlapping or similar voices | Wrong speaker labels | Manual correction tools, expected-speaker count hint, re-run option, clear Auto-detected labeling |
 | Live and final transcripts differ noticeably | User confusion | Clear Draft labeling, final transcript as the default view after processing |
@@ -459,7 +459,7 @@ M0 and M1 should come first. M2 to M4 can overlap with the UI work in M8 once th
 
 1. Which languages must Orca support in V2: English only, or others (for example Hindi or mixed-language speech)? This decides between English-only streaming models, multilingual Parakeet and the Whisper family.
 2. Is the Sortformer 4-speaker limit acceptable for your meetings, or should larger meetings use a different, slower diarization model?
-3. Which Windows GPU backend ships, Vulkan or CUDA? M0 decides.
+3. Which optional Windows accelerator backends should be enabled after CPU-only behavior is validated? M0 decides per hardware tier; no GPU backend is required for core functionality.
 4. Is the cross-meeting speaker library worth keeping in V2 if it needs an extra embedding model, or should it move to V2.1?
 5. Should the app bundle the VAD model and a default ASR model, or download them on first run (user-initiated)?
 6. Should audio compression (FLAC) be offered as a default storage option to reduce disk use?
