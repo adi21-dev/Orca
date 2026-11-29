@@ -1,8 +1,10 @@
 use crate::meetings;
 use crate::models::{AudioMessage, StreamState};
+use crate::storage::{
+    MIN_FREE_SPACE_BYTES, available_space, has_sufficient_space, meeting_recording_paths,
+};
 use crate::transcription;
 use anyhow::{Context, Result};
-use directories::ProjectDirs;
 use hound::{SampleFormat, WavSpec, WavWriter};
 use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
@@ -12,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
+use tauri::Manager;
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat, initialize_mta};
 
 const TARGET_SAMPLE_RATE: f64 = 16000.0;
@@ -32,14 +35,22 @@ pub(crate) fn run_pipeline(
     // 1. STORAGE DIRECTORY
     // --------------------------------------------------
 
-    let proj_dirs = ProjectDirs::from("com", "orca", "LocalMeetingRecorder")
-        .context("Failed to get application directories")?;
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .context("failed to resolve application data directory")?;
+    let paths = meeting_recording_paths(&data_dir, &meeting_id);
+    std::fs::create_dir_all(&paths.directory)?;
+    let free_space = available_space(&paths.directory)?;
+    if !has_sufficient_space(free_space) {
+        anyhow::bail!(
+            "insufficient storage: {free_space} bytes available, {MIN_FREE_SPACE_BYTES} required"
+        );
+    }
 
-    meetings::initialize(&meeting_id, &mic_id, &sys_id)?;
-    let recordings_dir = proj_dirs.data_dir().join("recordings").join(&meeting_id);
-
-    let mic_path = recordings_dir.join("microphone.wav");
-    let sys_path = recordings_dir.join("system.wav");
+    meetings::initialize(&data_dir, &meeting_id, &mic_id, &sys_id)?;
+    let mic_path = paths.microphone;
+    let sys_path = paths.system;
 
     // --------------------------------------------------
     // 2. INITIALIZE COM AND DEVICES
@@ -455,7 +466,7 @@ pub(crate) fn run_pipeline(
 
     let duration_ms = mic_state.time_ms.max(sys_state.time_ms);
 
-    meetings::update_status(&meeting_id, "completed", Some(duration_ms));
+    meetings::update_status(&data_dir, &meeting_id, "completed", Some(duration_ms));
 
     tracing::info!("recording completed");
 

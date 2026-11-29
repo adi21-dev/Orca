@@ -1,11 +1,15 @@
 use crate::models::MeetingMetadata;
-use anyhow::{Context, Result};
-use directories::ProjectDirs;
+use crate::storage::meeting_recording_paths;
+use anyhow::Result;
+use std::path::Path;
 
-pub(crate) fn initialize(meeting_id: &str, mic_device: &str, sys_device: &str) -> Result<()> {
-    let proj_dirs = ProjectDirs::from("com", "orca", "LocalMeetingRecorder")
-        .context("Failed to get application directories")?;
-    let recordings_dir = proj_dirs.data_dir().join("recordings").join(meeting_id);
+pub(crate) fn initialize(
+    data_dir: &Path,
+    meeting_id: &str,
+    mic_device: &str,
+    sys_device: &str,
+) -> Result<()> {
+    let recordings_dir = meeting_recording_paths(data_dir, meeting_id).directory;
     std::fs::create_dir_all(&recordings_dir)?;
 
     let metadata = MeetingMetadata {
@@ -27,15 +31,14 @@ pub(crate) fn initialize(meeting_id: &str, mic_device: &str, sys_device: &str) -
     Ok(())
 }
 
-pub(crate) fn update_status(meeting_id: &str, status: &str, duration_ms: Option<u64>) {
-    let Some(proj_dirs) = ProjectDirs::from("com", "orca", "LocalMeetingRecorder") else {
-        return;
-    };
-
-    let metadata_path = proj_dirs
-        .data_dir()
-        .join("recordings")
-        .join(meeting_id)
+pub(crate) fn update_status(
+    data_dir: &Path,
+    meeting_id: &str,
+    status: &str,
+    duration_ms: Option<u64>,
+) {
+    let metadata_path = meeting_recording_paths(data_dir, meeting_id)
+        .directory
         .join("recording_metadata.json");
 
     let Ok(contents) = std::fs::read_to_string(&metadata_path) else {

@@ -5,6 +5,7 @@ use crate::pipeline::run_pipeline;
 use crate::state::RecorderState;
 use std::sync::atomic::Ordering;
 use std::thread;
+use tauri::Manager;
 use uuid::Uuid;
 use wasapi::{DeviceEnumerator, Direction, initialize_mta};
 // AUDIO DEVICE ENUMERATION
@@ -128,7 +129,7 @@ pub(crate) fn start_recording(
         tracing::info!("recording pipeline started");
 
         if let Err(e) = run_pipeline(
-            app,
+            app.clone(),
             meeting_id.clone(),
             mic_id,
             sys_id,
@@ -136,8 +137,9 @@ pub(crate) fn start_recording(
             thread_paused.clone(),
         ) {
             tracing::error!(error = %e, "recording pipeline failed");
-
-            meetings::update_status(&meeting_id, "failed", None);
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                meetings::update_status(&data_dir, &meeting_id, "failed", None);
+            }
         }
 
         thread_running.store(false, Ordering::SeqCst);

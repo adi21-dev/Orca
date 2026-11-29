@@ -5,6 +5,7 @@ mod meetings;
 mod models;
 mod pipeline;
 mod state;
+mod storage;
 mod transcription;
 
 use commands::{

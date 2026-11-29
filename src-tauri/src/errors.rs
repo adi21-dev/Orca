@@ -26,6 +26,16 @@ pub(crate) fn should_retry(operation: RetryOperation, attempt: usize) -> bool {
 pub(crate) enum ErrorCode {
     AudioDevices,
     Recording,
+    #[allow(dead_code)]
+    ModelMissing,
+    #[allow(dead_code)]
+    ModelCorrupt,
+    #[allow(dead_code)]
+    ModelIncompatible,
+    #[allow(dead_code)]
+    InsufficientStorage,
+    #[allow(dead_code)]
+    Storage,
 }
 
 impl ErrorCode {
@@ -33,6 +43,11 @@ impl ErrorCode {
         match self {
             Self::AudioDevices => "audio_devices",
             Self::Recording => "recording",
+            Self::ModelMissing => "model_missing",
+            Self::ModelCorrupt => "model_corrupt",
+            Self::ModelIncompatible => "model_incompatible",
+            Self::InsufficientStorage => "insufficient_storage",
+            Self::Storage => "storage",
         }
     }
 
@@ -40,6 +55,13 @@ impl ErrorCode {
         match self {
             Self::AudioDevices => "Unable to access audio devices.",
             Self::Recording => "Unable to complete the recording.",
+            Self::ModelMissing => {
+                "The Whisper model is missing. Reinstall the application or add the model resource."
+            }
+            Self::ModelCorrupt => "The Whisper model is corrupt or unreadable.",
+            Self::ModelIncompatible => "The Whisper model is incompatible with this application.",
+            Self::InsufficientStorage => "Not enough free storage is available for recording.",
+            Self::Storage => "Unable to access application storage.",
         }
     }
 }

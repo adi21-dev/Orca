@@ -6,8 +6,6 @@ use std::time::Duration;
 use tauri::Emitter;
 use transcribe_cpp::{Model, RunOptions};
 
-const MODEL_PATH: &str = "models/whisper-base.en-Q5_K_M.gguf";
-
 pub(crate) fn spawn(
     app: tauri::AppHandle,
     rx: mpsc::Receiver<AudioMessage>,
@@ -18,8 +16,18 @@ pub(crate) fn spawn(
     thread::spawn(move || {
         tracing::info!("loading Whisper model");
 
+        let model_path = match crate::storage::resolve_model_path(&app) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::error!(error = %error, "failed to resolve Whisper model");
+                failed.store(true, Ordering::SeqCst);
+                running.store(false, Ordering::SeqCst);
+                return;
+            }
+        };
+
         let model = (0..=crate::errors::MAX_SAFE_RETRIES)
-            .find_map(|attempt| match Model::load(MODEL_PATH) {
+            .find_map(|attempt| match Model::load(&model_path) {
                 Ok(model) => Some(model),
                 Err(error) if crate::errors::should_retry(crate::errors::RetryOperation::ModelLoading, attempt) => {
                     tracing::warn!(attempt = attempt + 1, error = ?error, "retrying Whisper model load");

@@ -2457,6 +2457,7 @@ dependencies = [
  "transcribe-cpp",
  "uuid",
  "wasapi",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
