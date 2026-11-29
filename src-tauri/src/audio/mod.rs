@@ -47,18 +47,14 @@ pub(crate) fn run_pipeline(
 
     initialize_mta().ok().context("Failed to initialize COM")?;
 
-    println!("[Recorder] COM initialized.");
+    tracing::debug!("COM initialized");
 
     let enumerator = DeviceEnumerator::new()?;
 
     let setup_device = |device_id: &str, dir: Direction| -> Result<_> {
         let device = enumerator.get_device(device_id)?;
 
-        println!(
-            "[Recorder] Device ({:?}): {:?}",
-            dir,
-            device.get_friendlyname()?
-        );
+        tracing::debug!(direction = ?dir, "audio device initialized");
 
         let mut client = device.get_iaudioclient()?;
 
@@ -264,12 +260,12 @@ pub(crate) fn run_pipeline(
     // 7. START AUDIO STREAMS
     // --------------------------------------------------
 
-    println!("[Recorder] Starting audio streams...");
+    tracing::info!("audio streams starting");
 
     mic_client.start_stream()?;
     sys_client.start_stream()?;
 
-    println!("[Recorder] Recording started.");
+    tracing::info!("recording started");
 
     // --------------------------------------------------
     // 8. CAPTURE LOOP
@@ -343,7 +339,7 @@ pub(crate) fn run_pipeline(
     // 9. STOP AUDIO STREAMS
     // --------------------------------------------------
 
-    println!("[Recorder] Stopping audio streams...");
+    tracing::info!("audio streams stopping");
 
     let _ = mic_client.stop_stream();
     let _ = sys_client.stop_stream();
@@ -398,7 +394,7 @@ pub(crate) fn run_pipeline(
     // 11. FINALIZE WAV FILES
     // --------------------------------------------------
 
-    println!("[Recorder] Finalizing WAV files...");
+    tracing::debug!("finalizing WAV files");
 
     let mic_finalize_result = mic_writer.finalize();
     let sys_finalize_result = sys_writer.finalize();
@@ -409,7 +405,7 @@ pub(crate) fn run_pipeline(
 
     let _ = tx.send(AudioMessage::Stop);
 
-    println!("[Recorder] Waiting for transcription worker...");
+    tracing::debug!("waiting for transcription worker");
 
     let worker_result = transcribe_thread
         .join()
@@ -436,7 +432,7 @@ pub(crate) fn run_pipeline(
 
     meetings::update_status(&meeting_id, "completed", Some(duration_ms));
 
-    println!("[Recorder] Recording completed.");
+    tracing::info!("recording completed");
 
     Ok(())
 }

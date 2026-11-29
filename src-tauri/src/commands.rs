@@ -1,3 +1,4 @@
+use crate::errors::{CommandError, ErrorCode};
 use crate::meetings;
 use crate::models::AudioDevice;
 use crate::pipeline::run_pipeline;
@@ -11,7 +12,7 @@ use wasapi::{DeviceEnumerator, Direction, initialize_mta};
 
 #[tauri::command]
 pub(crate) fn get_audio_devices()
--> std::result::Result<(Vec<AudioDevice>, Vec<AudioDevice>), String> {
+-> std::result::Result<(Vec<AudioDevice>, Vec<AudioDevice>), CommandError> {
     thread::spawn(
         || -> std::result::Result<(Vec<AudioDevice>, Vec<AudioDevice>), String> {
             // Initialize COM on this dedicated thread.
@@ -77,7 +78,16 @@ pub(crate) fn get_audio_devices()
         },
     )
     .join()
-    .map_err(|_| "Audio device enumeration thread panicked".to_string())?
+    .map_err(|_| {
+        CommandError::from_error(
+            ErrorCode::AudioDevices,
+            "enumerate_audio_devices",
+            "worker thread panicked",
+        )
+    })?
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::AudioDevices, "enumerate_audio_devices", error)
+    })
 }
 
 // --------------------------------------------------
@@ -90,7 +100,7 @@ pub(crate) fn start_recording(
     state: tauri::State<'_, RecorderState>,
     mic_id: String,
     sys_id: String,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, CommandError> {
     if state.is_running.load(Ordering::SeqCst) {
         return Ok("Already recording".to_string());
     }
@@ -98,7 +108,9 @@ pub(crate) fn start_recording(
     let meeting_id = Uuid::new_v4().to_string();
 
     {
-        let mut current = state.current_meeting_id.lock().map_err(|e| e.to_string())?;
+        let mut current = state.current_meeting_id.lock().map_err(|error| {
+            CommandError::from_error(ErrorCode::Recording, "start_recording", error)
+        })?;
 
         *current = Some(meeting_id.clone());
     }
@@ -113,7 +125,7 @@ pub(crate) fn start_recording(
     let thread_paused = paused.clone();
 
     thread::spawn(move || {
-        println!("[Recorder] Starting pipeline for meeting: {}", meeting_id);
+        tracing::info!("recording pipeline started");
 
         if let Err(e) = run_pipeline(
             app,
@@ -123,7 +135,7 @@ pub(crate) fn start_recording(
             thread_running.clone(),
             thread_paused.clone(),
         ) {
-            eprintln!("[Recorder] Pipeline error: {:#}", e);
+            tracing::error!(error = %e, "recording pipeline failed");
 
             meetings::update_status(&meeting_id, "failed", None);
         }
@@ -131,7 +143,7 @@ pub(crate) fn start_recording(
         thread_running.store(false, Ordering::SeqCst);
         thread_paused.store(false, Ordering::SeqCst);
 
-        println!("[Recorder] Pipeline stopped.");
+        tracing::info!("recording pipeline stopped");
     });
 
     Ok("Recording started".to_string())
@@ -144,7 +156,7 @@ pub(crate) fn start_recording(
 #[tauri::command]
 pub(crate) fn stop_recording(
     state: tauri::State<'_, RecorderState>,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, CommandError> {
     if !state.is_running.load(Ordering::SeqCst) {
         return Ok("Not recording".to_string());
     }
@@ -161,7 +173,7 @@ pub(crate) fn stop_recording(
 #[tauri::command]
 pub(crate) fn pause_recording(
     state: tauri::State<'_, RecorderState>,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, CommandError> {
     if state.is_running.load(Ordering::SeqCst) {
         state.is_paused.store(true, Ordering::SeqCst);
         Ok("Paused".to_string())
@@ -177,7 +189,7 @@ pub(crate) fn pause_recording(
 #[tauri::command]
 pub(crate) fn resume_recording(
     state: tauri::State<'_, RecorderState>,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, CommandError> {
     if state.is_running.load(Ordering::SeqCst) {
         state.is_paused.store(false, Ordering::SeqCst);
         Ok("Resumed".to_string())

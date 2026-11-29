@@ -15,22 +15,22 @@ pub(crate) fn spawn(
     running: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        println!("[Worker] Loading Whisper model...");
+        tracing::info!("loading Whisper model");
 
         let model = match Model::load(MODEL_PATH) {
             Ok(model) => model,
             Err(e) => {
-                eprintln!("[Worker] Failed to load Whisper model: {:?}", e);
+                tracing::error!(error = ?e, "failed to load Whisper model");
                 return;
             }
         };
 
-        println!("[Worker] Whisper model loaded.");
+        tracing::info!("Whisper model loaded");
 
         let mut session = match model.session() {
             Ok(session) => session,
             Err(e) => {
-                eprintln!("[Worker] Failed to create model session: {:?}", e);
+                tracing::error!(error = ?e, "failed to create model session");
                 return;
             }
         };
@@ -61,26 +61,26 @@ pub(crate) fn spawn(
                     let sum_sq: f32 = samples.iter().map(|x| x * x).sum();
                     let rms = (sum_sq / samples.len() as f32).sqrt();
 
-                    println!(
-                        "[Worker] Received {}s chunk from {}. RMS: {:.4}",
-                        time_ms / 1000,
+                    tracing::debug!(
+                        duration_seconds = time_ms / 1000,
                         source,
-                        rms
+                        rms,
+                        "audio chunk received"
                     );
 
                     if rms < 0.001 {
-                        println!("[Worker] Skipping silent chunk.");
+                        tracing::debug!("skipping silent audio chunk");
                         continue;
                     }
 
-                    println!("[Worker] Running Whisper inference...");
+                    tracing::debug!("running Whisper inference");
 
                     match session.run(&samples, &options) {
                         Ok(result) => {
                             let text = result.text.replace('\n', " ").trim().to_string();
 
                             if !text.is_empty() && text != "[BLANK_AUDIO]" && text != "(silence)" {
-                                println!("[Worker] {} ({}): {}", speaker, source, text);
+                                tracing::debug!(speaker, source, "transcript event produced");
 
                                 let event = TranscriptEvent {
                                     time_ms,
@@ -90,20 +90,20 @@ pub(crate) fn spawn(
                                 };
 
                                 if let Err(e) = app.emit("transcript", event) {
-                                    eprintln!("[Worker] Failed to emit transcript: {:?}", e);
+                                    tracing::error!(error = ?e, "failed to emit transcript event");
                                 }
                             }
                         }
-                        Err(e) => eprintln!("[Worker] Transcription error: {:?}", e),
+                        Err(e) => tracing::error!(error = ?e, "transcription failed"),
                     }
                 }
                 AudioMessage::Stop => {
-                    println!("[Worker] Stop signal received.");
+                    tracing::debug!("transcription stop signal received");
                     break;
                 }
             }
         }
 
-        println!("[Worker] Transcription thread stopped.");
+        tracing::info!("transcription thread stopped");
     })
 }

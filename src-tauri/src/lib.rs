@@ -1,5 +1,6 @@
 mod audio;
 mod commands;
+mod errors;
 mod meetings;
 mod models;
 mod pipeline;
@@ -15,6 +16,8 @@ use state::RecorderState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _ = tracing_subscriber::fmt().with_target(true).try_init();
+
     let result = tauri::Builder::default()
         .manage(RecorderState::new())
         .invoke_handler(tauri::generate_handler![
@@ -27,7 +30,7 @@ pub fn run() {
         .run(tauri::generate_context!());
 
     if let Err(error) = result {
-        eprintln!("error while running Tauri application: {error}");
+        tracing::error!(error = %error, "error while running Tauri application");
         std::process::exit(1);
     }
 }
