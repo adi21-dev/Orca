@@ -1,19 +1,14 @@
 import { useState, useEffect } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-
-interface TranscriptEvent {
-  time_ms: number;
-  source: string;
-  speaker: string;
-  text: string;
-}
-
-interface AudioDevice {
-  id: string;
-  name: string;
-  is_default: boolean;
-}
+import {
+  getAudioDevices,
+  pauseRecording,
+  resumeRecording,
+  startRecording,
+  stopRecording,
+  subscribeToTranscripts,
+  type AudioDevice,
+  type TranscriptEvent,
+} from "./api/recorder";
 
 function App() {
   const [isRecording, setIsRecording] = useState(false);
@@ -21,6 +16,8 @@ function App() {
   const [isBusy, setIsBusy] = useState(false);
   const [transcripts, setTranscripts] = useState<TranscriptEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [isLoadingDevices, setIsLoadingDevices] = useState(true);
+  const [deviceError, setDeviceError] = useState<string | null>(null);
   
   // Device Selection
   const [micDevices, setMicDevices] = useState<AudioDevice[]>([]);
@@ -28,24 +25,39 @@ function App() {
   const [selectedMic, setSelectedMic] = useState<string>("");
   const [selectedSys, setSelectedSys] = useState<string>("");
 
-  useEffect(() => {
-    // Load devices
-    invoke<[AudioDevice[], AudioDevice[]]>("get_audio_devices")
-      .then(([mics, systems]) => {
+  const loadDevices = () => {
+    setIsLoadingDevices(true);
+    setDeviceError(null);
+    getAudioDevices()
+      .then(({ microphones: mics, systems }) => {
         setMicDevices(mics);
         setSysDevices(systems);
         if (mics.length > 0) setSelectedMic(mics.find(d => d.is_default)?.id || mics[0].id);
         if (systems.length > 0) setSelectedSys(systems.find(d => d.is_default)?.id || systems[0].id);
       })
-      .catch((err) => setError(`Failed to load devices: ${String(err)}`));
+      .catch((err) => setDeviceError(`Failed to load devices: ${String(err)}`))
+      .finally(() => setIsLoadingDevices(false));
+  };
+
+  useEffect(() => {
+    loadDevices();
 
     // Listen for live transcription
     let unlisten: (() => void) | undefined;
-    listen<TranscriptEvent>("transcript", (event) => {
-      setTranscripts((prev) => [...prev, event.payload]);
-    }).then((stopListening) => { unlisten = stopListening; });
+    let isUnmounted = false;
+    subscribeToTranscripts((event) => {
+      setTranscripts((prev) => [...prev, event]);
+    }).then((stopListening) => {
+      if (isUnmounted) stopListening();
+      else unlisten = stopListening;
+    }).catch((err) => {
+      if (!isUnmounted) setError(`Failed to listen for transcripts: ${String(err)}`);
+    });
 
-    return () => { unlisten?.(); };
+    return () => {
+      isUnmounted = true;
+      unlisten?.();
+    };
   }, []);
 
   const handleToggleRecording = async () => {
@@ -55,12 +67,12 @@ function App() {
 
     try {
       if (isRecording) {
-        await invoke<string>("stop_recording");
+        await stopRecording();
         setIsRecording(false);
         setIsPaused(false);
       } else {
         setTranscripts([]);
-        await invoke<string>("start_recording", { micId: selectedMic, sysId: selectedSys });
+        await startRecording(selectedMic, selectedSys);
         setIsRecording(true);
       }
     } catch (err) {
@@ -74,10 +86,10 @@ function App() {
     if (isBusy || !isRecording) return;
     try {
       if (isPaused) {
-        await invoke<string>("resume_recording");
+        await resumeRecording();
         setIsPaused(false);
       } else {
-        await invoke<string>("pause_recording");
+        await pauseRecording();
         setIsPaused(true);
       }
     } catch (err) {
@@ -135,7 +147,15 @@ function App() {
       </header>
 
       {/* Device Selection */}
-      {!isRecording && (
+      {!isRecording && isLoadingDevices && <p>Loading audio devices...</p>}
+      {!isRecording && deviceError && (
+        <div style={{ padding: "12px", marginBottom: "16px", backgroundColor: "#fed7d7", color: "#9b2c2c", borderRadius: "6px", border: "1px solid #fc8181" }}>
+          <span>{deviceError}</span>
+          <button onClick={loadDevices} style={{ marginLeft: "12px" }}>Retry device loading</button>
+        </div>
+      )}
+      {!isRecording && !isLoadingDevices && !deviceError && micDevices.length === 0 && sysDevices.length === 0 && <p>No audio devices available.</p>}
+      {!isRecording && !isLoadingDevices && !deviceError && (micDevices.length > 0 || sysDevices.length > 0) && (
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px", marginBottom: "24px", padding: "16px", backgroundColor: "#f7fafc", borderRadius: "8px" }}>
           <div>
             <label style={{ display: "block", fontSize: "14px", fontWeight: "600", marginBottom: "4px" }}>Microphone Input</label>
@@ -156,7 +176,7 @@ function App() {
       <div style={{ display: "flex", gap: "12px", marginBottom: "24px" }}>
         <button
           onClick={handleToggleRecording}
-          disabled={isBusy || (!selectedMic || !selectedSys)}
+          disabled={isBusy || isLoadingDevices || (!selectedMic || !selectedSys)}
           style={{
             padding: "12px 24px", fontSize: "16px", fontWeight: "600",
             backgroundColor: isRecording ? "#e53e3e" : "#38a169", color: "white",
@@ -200,7 +220,7 @@ function App() {
         {transcripts.length === 0 ? (
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "100%", color: "#a0aec0" }}>
             <span style={{ fontSize: "24px", marginBottom: "8px" }}>📝</span>
-            <p>Transcript will appear here...</p>
+            <p>No transcript yet.</p>
           </div>
         ) : (
           transcripts.map((t) => (
