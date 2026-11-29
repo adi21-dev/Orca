@@ -289,8 +289,13 @@ pub(crate) fn run_pipeline(
 
     let capture_result: Result<()> = (|| {
         let mut last_tick = std::time::Instant::now();
+        let mut last_heartbeat = std::time::Instant::now();
         while running.load(Ordering::SeqCst) {
             let now = std::time::Instant::now();
+            if now.duration_since(last_heartbeat) >= Duration::from_secs(5) {
+                meetings::heartbeat(&data_dir, &meeting_id);
+                last_heartbeat = now;
+            }
             if sleep_gap_detected(last_tick, now) {
                 anyhow::bail!("system sleep or device interruption detected during recording");
             }

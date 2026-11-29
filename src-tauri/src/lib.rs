@@ -35,6 +35,13 @@ pub fn run() {
             error
         })
         .map(|app| {
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                if let Ok(database) = storage::Database::open(&data_dir) {
+                    if let Err(error) = database.recover_interrupted() {
+                        tracing::warn!(error = %error, "failed to recover interrupted recordings");
+                    }
+                }
+            }
             app.run(|app_handle, event| {
                 if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
                     let state = app_handle.state::<RecorderState>();

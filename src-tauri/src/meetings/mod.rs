@@ -1,5 +1,5 @@
 use crate::models::MeetingMetadata;
-use crate::storage::meeting_recording_paths;
+use crate::storage::{Database, meeting_recording_paths};
 use anyhow::Result;
 use std::path::Path;
 
@@ -28,7 +28,22 @@ pub(crate) fn initialize(
         recordings_dir.join("recording_metadata.json"),
         serde_json::to_string_pretty(&metadata)?,
     )?;
+    Database::open(data_dir)?.upsert_meeting(&metadata)?;
     Ok(())
+}
+
+fn data_dir_db(data_dir: &Path) -> anyhow::Result<Database> {
+    Database::open(data_dir)
+}
+
+pub(crate) fn heartbeat(data_dir: &Path, meeting_id: &str) {
+    let timestamp_ms = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_millis() as i64,
+        Err(_) => return,
+    };
+    if let Ok(db) = data_dir_db(data_dir) {
+        let _ = db.heartbeat(meeting_id, timestamp_ms);
+    }
 }
 
 pub(crate) fn update_status(
@@ -53,6 +68,9 @@ pub(crate) fn update_status(
     };
 
     let metadata = with_status(metadata, status, duration_ms);
+    if let Ok(db) = data_dir_db(data_dir) {
+        let _ = db.upsert_meeting(&metadata);
+    }
 
     if let Ok(json) = serde_json::to_string_pretty(&metadata) {
         let _ = std::fs::write(metadata_path, json);
