@@ -1,6 +1,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone)]
 pub(crate) struct RecorderState {
     pub is_running: Arc<AtomicBool>,
     pub is_paused: Arc<AtomicBool>,
@@ -14,5 +15,92 @@ impl RecorderState {
             is_paused: Arc::new(AtomicBool::new(false)),
             current_meeting_id: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn try_start(&self, meeting_id: String) -> bool {
+        if self
+            .is_running
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return false;
+        }
+
+        self.is_paused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut current) = self.current_meeting_id.lock() {
+            *current = Some(meeting_id);
+            true
+        } else {
+            self.is_running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            false
+        }
+    }
+
+    pub(crate) fn stop_for_lifecycle(&self) -> Option<String> {
+        let Ok(mut current) = self.current_meeting_id.lock() else {
+            return None;
+        };
+        let meeting_id = current.take()?;
+        self.is_running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.is_paused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        Some(meeting_id)
+    }
+
+    pub(crate) fn finish(&self, meeting_id: &str) {
+        let Ok(mut current) = self.current_meeting_id.lock() else {
+            return;
+        };
+        if current.as_deref() != Some(meeting_id) {
+            return;
+        }
+        self.is_running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.is_paused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        *current = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RecorderState;
+
+    #[test]
+    fn duplicate_starts_are_rejected_until_finished() {
+        let state = RecorderState::new();
+        assert!(state.try_start("one".into()));
+        assert!(!state.try_start("two".into()));
+        state.finish("one");
+        assert!(state.try_start("two".into()));
+    }
+
+    #[test]
+    fn lifecycle_stop_returns_active_meeting_and_is_idempotent() {
+        let state = RecorderState::new();
+        assert!(state.try_start("one".into()));
+        assert_eq!(state.stop_for_lifecycle().as_deref(), Some("one"));
+        assert_eq!(state.stop_for_lifecycle(), None);
+        assert!(!state.is_running.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn finish_is_idempotent_and_does_not_clear_new_recording() {
+        let state = RecorderState::new();
+        assert!(state.try_start("one".into()));
+        state.finish("one");
+        state.finish("one");
+        assert!(state.try_start("two".into()));
+        state.finish("one");
+        assert!(state.is_running.load(std::sync::atomic::Ordering::SeqCst));
+        state.finish("two");
     }
 }

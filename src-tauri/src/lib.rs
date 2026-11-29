@@ -12,6 +12,7 @@ use commands::{
     get_audio_devices, pause_recording, resume_recording, start_recording, stop_recording,
 };
 use state::RecorderState;
+use tauri::{Manager, RunEvent};
 // TAURI APPLICATION ENTRY POINT
 // --------------------------------------------------
 
@@ -28,7 +29,25 @@ pub fn run() {
             pause_recording,
             resume_recording
         ])
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!())
+        .map_err(|error| {
+            tracing::error!(error = %error, "failed to build Tauri application");
+            error
+        })
+        .map(|app| {
+            app.run(|app_handle, event| {
+                if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+                    let state = app_handle.state::<RecorderState>();
+                    if let Some(meeting_id) = state.stop_for_lifecycle() {
+                        if let Ok(data_dir) = app_handle.path().app_data_dir() {
+                            meetings::update_status(&data_dir, &meeting_id, "failed", None);
+                        }
+                        tracing::warn!(meeting_id = %meeting_id, "recording stopped during application shutdown; partial recording preserved");
+                    }
+                }
+            });
+
+        });
 
     if let Err(error) = result {
         tracing::error!(error = %error, "error while running Tauri application");

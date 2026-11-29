@@ -12,6 +12,7 @@ pub(crate) fn spawn(
     paused: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         tracing::info!("loading Whisper model");
@@ -22,6 +23,7 @@ pub(crate) fn spawn(
                 tracing::error!(error = %error, "failed to resolve Whisper model");
                 failed.store(true, Ordering::SeqCst);
                 running.store(false, Ordering::SeqCst);
+                finished.store(true, Ordering::SeqCst);
                 return;
             }
         };
@@ -43,6 +45,7 @@ pub(crate) fn spawn(
         let Some(model) = model else {
             failed.store(true, Ordering::SeqCst);
             running.store(false, Ordering::SeqCst);
+            finished.store(true, Ordering::SeqCst);
             return;
         };
 
@@ -71,6 +74,7 @@ pub(crate) fn spawn(
             None => {
                     failed.store(true, Ordering::SeqCst);
                 running.store(false, Ordering::SeqCst);
+                finished.store(true, Ordering::SeqCst);
                 return;
             }
         };
@@ -82,9 +86,11 @@ pub(crate) fn spawn(
                 thread::sleep(Duration::from_millis(50));
             }
 
-            let message = match rx.recv() {
+            let message = match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(message) => message,
-                Err(_) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if !running.load(Ordering::SeqCst) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
 
             match message {
@@ -134,7 +140,10 @@ pub(crate) fn spawn(
                                 }
                             }
                         }
-                        Err(e) => tracing::error!(error = ?e, "transcription failed"),
+                        Err(e) => {
+                            tracing::error!(error = ?e, "transcription failed; recording will be marked failed");
+                            failed.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
                 AudioMessage::Stop => {
@@ -144,6 +153,7 @@ pub(crate) fn spawn(
             }
         }
 
+        finished.store(true, Ordering::SeqCst);
         tracing::info!("transcription thread stopped");
     })
 }

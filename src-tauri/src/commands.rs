@@ -164,25 +164,14 @@ pub(crate) fn start_recording(
     mic_id: String,
     sys_id: String,
 ) -> std::result::Result<String, CommandError> {
-    if state.is_running.load(Ordering::SeqCst) {
-        return Ok("Already recording".to_string());
-    }
-
     let meeting_id = Uuid::new_v4().to_string();
-
-    {
-        let mut current = state.current_meeting_id.lock().map_err(|error| {
-            CommandError::from_error(ErrorCode::Recording, "start_recording", error)
-        })?;
-
-        *current = Some(meeting_id.clone());
+    if !state.try_start(meeting_id.clone()) {
+        return Ok("Already recording".to_string());
     }
 
     let running = state.is_running.clone();
     let paused = state.is_paused.clone();
-
-    running.store(true, Ordering::SeqCst);
-    paused.store(false, Ordering::SeqCst);
+    let recorder_state = state.inner().clone();
 
     let thread_running = running.clone();
     let thread_paused = paused.clone();
@@ -204,8 +193,7 @@ pub(crate) fn start_recording(
             }
         }
 
-        thread_running.store(false, Ordering::SeqCst);
-        thread_paused.store(false, Ordering::SeqCst);
+        recorder_state.finish(&meeting_id);
 
         tracing::info!("recording pipeline stopped");
     });
@@ -227,6 +215,7 @@ pub(crate) fn stop_recording(
     }
 
     state.is_running.store(false, Ordering::SeqCst);
+    state.is_paused.store(false, Ordering::SeqCst);
 
     Ok(recording_state_message(true, "stop").to_string())
 }

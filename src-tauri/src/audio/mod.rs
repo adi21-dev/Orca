@@ -20,6 +20,11 @@ use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat, in
 const TARGET_SAMPLE_RATE: f64 = 16000.0;
 const RESAMPLE_CHUNK: usize = 1024;
 const TRANSCRIBE_CHUNK: usize = 16000 * 5;
+const SLEEP_GAP_THRESHOLD: Duration = Duration::from_secs(2);
+
+fn sleep_gap_detected(last_tick: std::time::Instant, now: std::time::Instant) -> bool {
+    now.duration_since(last_tick) >= SLEEP_GAP_THRESHOLD
+}
 
 fn decode_and_downmix(
     buf: &[u8],
@@ -179,12 +184,14 @@ pub(crate) fn run_pipeline(
     let (tx, rx) = mpsc::channel::<AudioMessage>();
 
     let transcription_failed = Arc::new(AtomicBool::new(false));
+    let transcription_finished = Arc::new(AtomicBool::new(false));
     let transcribe_thread = transcription::spawn(
         app,
         rx,
         paused.clone(),
         running.clone(),
         transcription_failed.clone(),
+        transcription_finished.clone(),
     );
 
     // --------------------------------------------------
@@ -281,7 +288,13 @@ pub(crate) fn run_pipeline(
     // --------------------------------------------------
 
     let capture_result: Result<()> = (|| {
+        let mut last_tick = std::time::Instant::now();
         while running.load(Ordering::SeqCst) {
+            let now = std::time::Instant::now();
+            if sleep_gap_detected(last_tick, now) {
+                anyhow::bail!("system sleep or device interruption detected during recording");
+            }
+            last_tick = now;
             // Pause capture and time advancement.
             if paused.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(50));
@@ -290,12 +303,17 @@ pub(crate) fn run_pipeline(
 
             // Microphone capture.
 
-            if let Ok(Some(frames)) = mic_capture.get_next_packet_size()
+            if let Some(frames) = mic_capture
+                .get_next_packet_size()
+                .context("microphone device unavailable during recording")?
                 && frames > 0
             {
                 let mut buf = vec![0u8; frames as usize * mic_align];
 
-                if let Ok((frames_read, _)) = mic_capture.read_from_device(&mut buf) {
+                let (frames_read, _) = mic_capture
+                    .read_from_device(&mut buf)
+                    .context("microphone capture failed during recording")?;
+                {
                     let valid_bytes = (frames_read as usize)
                         .saturating_mul(mic_align)
                         .min(buf.len());
@@ -315,12 +333,17 @@ pub(crate) fn run_pipeline(
 
             // System audio capture.
 
-            if let Ok(Some(frames)) = sys_capture.get_next_packet_size()
+            if let Some(frames) = sys_capture
+                .get_next_packet_size()
+                .context("system audio device unavailable during recording")?
                 && frames > 0
             {
                 let mut buf = vec![0u8; frames as usize * sys_align];
 
-                if let Ok((frames_read, _)) = sys_capture.read_from_device(&mut buf) {
+                let (frames_read, _) = sys_capture
+                    .read_from_device(&mut buf)
+                    .context("system audio capture failed during recording")?;
+                {
                     let valid_bytes = (frames_read as usize)
                         .saturating_mul(sys_align)
                         .min(buf.len());
@@ -423,10 +446,23 @@ pub(crate) fn run_pipeline(
 
     tracing::debug!("waiting for transcription worker");
 
-    let worker_result = transcribe_thread.join().map_err(|_| {
-        tracing::error!("transcription thread panicked; partial WAV files preserved");
-        anyhow::anyhow!("Transcription thread panicked")
-    });
+    let shutdown_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !transcription_finished.load(Ordering::SeqCst)
+        && std::time::Instant::now() < shutdown_deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // The worker checks cancellation between inference jobs; bounded waiting avoids blocking forever.
+    let worker_result = if transcription_finished.load(Ordering::SeqCst) {
+        transcribe_thread.join().map_err(|_| {
+            tracing::error!("transcription thread panicked; partial WAV files preserved");
+            anyhow::anyhow!("Transcription thread panicked")
+        })
+    } else {
+        tracing::warn!("transcription worker shutdown timed out; partial WAV files preserved");
+        Err(anyhow::anyhow!("Transcription worker shutdown timed out"))
+    };
 
     // --------------------------------------------------
     // 13. CHECK CLEANUP RESULTS
@@ -448,7 +484,7 @@ pub(crate) fn run_pipeline(
     worker_result?;
 
     if transcription_failed.load(Ordering::SeqCst) {
-        anyhow::bail!("Transcription worker failed to start");
+        anyhow::bail!("Transcription failed; partial recordings were preserved");
     }
 
     // --------------------------------------------------
@@ -466,11 +502,24 @@ pub(crate) fn run_pipeline(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_and_downmix, duration_ms_for_samples};
+    use super::{decode_and_downmix, duration_ms_for_samples, sleep_gap_detected};
     use rubato::{
         Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
     };
     use wasapi::SampleType;
+
+    #[test]
+    fn detects_a_sleep_gap_without_platform_clock_dependencies() {
+        let now = std::time::Instant::now();
+        assert!(!sleep_gap_detected(
+            now,
+            now + std::time::Duration::from_millis(1)
+        ));
+        assert!(sleep_gap_detected(
+            now,
+            now + std::time::Duration::from_secs(2)
+        ));
+    }
 
     #[test]
     fn converts_and_downmixes_integer_samples() {
