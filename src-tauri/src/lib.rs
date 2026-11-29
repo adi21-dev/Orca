@@ -1,5 +1,6 @@
 mod audio;
 mod commands;
+mod meetings;
 mod models;
 mod pipeline;
 mod state;

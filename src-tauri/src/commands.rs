@@ -1,7 +1,7 @@
-use crate::models::{AudioDevice, MeetingMetadata};
+use crate::meetings;
+use crate::models::AudioDevice;
 use crate::pipeline::run_pipeline;
 use crate::state::RecorderState;
-use directories::ProjectDirs;
 use std::sync::atomic::Ordering;
 use std::thread;
 use uuid::Uuid;
@@ -125,7 +125,7 @@ pub(crate) fn start_recording(
         ) {
             eprintln!("[Recorder] Pipeline error: {:#}", e);
 
-            update_meeting_status(&meeting_id, "failed", None);
+            meetings::update_status(&meeting_id, "failed", None);
         }
 
         thread_running.store(false, Ordering::SeqCst);
@@ -183,40 +183,6 @@ pub(crate) fn resume_recording(
         Ok("Resumed".to_string())
     } else {
         Ok("Not recording".to_string())
-    }
-}
-
-// --------------------------------------------------
-// UPDATE MEETING STATUS
-// --------------------------------------------------
-
-pub(crate) fn update_meeting_status(meeting_id: &str, status: &str, duration_ms: Option<u64>) {
-    let Some(proj_dirs) = ProjectDirs::from("com", "orca", "LocalMeetingRecorder") else {
-        return;
-    };
-
-    let metadata_path = proj_dirs
-        .data_dir()
-        .join("recordings")
-        .join(meeting_id)
-        .join("recording_metadata.json");
-
-    let Ok(contents) = std::fs::read_to_string(&metadata_path) else {
-        return;
-    };
-
-    let Ok(mut metadata) = serde_json::from_str::<MeetingMetadata>(&contents) else {
-        return;
-    };
-
-    metadata.status = status.to_string();
-
-    if let Some(duration) = duration_ms {
-        metadata.duration_ms = duration;
-    }
-
-    if let Ok(json) = serde_json::to_string_pretty(&metadata) {
-        let _ = std::fs::write(metadata_path, json);
     }
 }
 

@@ -1,5 +1,5 @@
-use crate::commands::update_meeting_status;
-use crate::models::{AudioMessage, MeetingMetadata, StreamState};
+use crate::meetings;
+use crate::models::{AudioMessage, StreamState};
 use crate::transcription;
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
@@ -35,30 +35,11 @@ pub(crate) fn run_pipeline(
     let proj_dirs = ProjectDirs::from("com", "orca", "LocalMeetingRecorder")
         .context("Failed to get application directories")?;
 
+    meetings::initialize(&meeting_id, &mic_id, &sys_id)?;
     let recordings_dir = proj_dirs.data_dir().join("recordings").join(&meeting_id);
-
-    std::fs::create_dir_all(&recordings_dir)?;
 
     let mic_path = recordings_dir.join("microphone.wav");
     let sys_path = recordings_dir.join("system.wav");
-
-    let metadata_path = recordings_dir.join("recording_metadata.json");
-
-    let start_time_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_millis() as u64;
-
-    let metadata = MeetingMetadata {
-        meeting_id: meeting_id.clone(),
-        title: "Untitled Meeting".to_string(),
-        start_time_ms,
-        duration_ms: 0,
-        mic_device: mic_id.clone(),
-        sys_device: sys_id.clone(),
-        status: "recording".to_string(),
-    };
-
-    std::fs::write(&metadata_path, serde_json::to_string_pretty(&metadata)?)?;
 
     // --------------------------------------------------
     // 2. INITIALIZE COM AND DEVICES
@@ -453,7 +434,7 @@ pub(crate) fn run_pipeline(
 
     let duration_ms = mic_state.time_ms.max(sys_state.time_ms);
 
-    update_meeting_status(&meeting_id, "completed", Some(duration_ms));
+    meetings::update_status(&meeting_id, "completed", Some(duration_ms));
 
     println!("[Recorder] Recording completed.");
 
