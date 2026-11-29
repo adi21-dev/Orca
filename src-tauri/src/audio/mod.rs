@@ -20,6 +20,50 @@ use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat, in
 const TARGET_SAMPLE_RATE: f64 = 16000.0;
 const RESAMPLE_CHUNK: usize = 1024;
 const TRANSCRIBE_CHUNK: usize = 16000 * 5;
+
+fn decode_and_downmix(
+    buf: &[u8],
+    bits: u16,
+    sample_type: SampleType,
+    channels: usize,
+) -> Result<Vec<f32>> {
+    if channels == 0 {
+        anyhow::bail!("Invalid channel count");
+    }
+
+    let mono = match (bits, sample_type) {
+        (32, SampleType::Float) => buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_ne_bytes(*b))
+            .collect::<Vec<_>>(),
+        (16, SampleType::Int) => buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_ne_bytes(*b) as f32 / 32768.0)
+            .collect::<Vec<_>>(),
+        (32, SampleType::Int) => buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i32::from_ne_bytes(*b) as f32 / 2147483648.0)
+            .collect::<Vec<_>>(),
+        _ => anyhow::bail!("Unsupported audio format: {} bits, {:?}", bits, sample_type),
+    };
+
+    Ok(mono
+        .chunks(channels)
+        .map(|chunk| chunk.iter().sum::<f32>() / chunk.len() as f32)
+        .collect())
+}
+
+#[allow(dead_code)]
+pub(crate) fn duration_ms_for_samples(samples: usize, sample_rate: u32) -> u64 {
+    ((samples as u128 * 1000) / sample_rate as u128) as u64
+}
+
 // MAIN AUDIO PIPELINE
 // --------------------------------------------------
 
@@ -178,66 +222,13 @@ pub(crate) fn run_pipeline(
             return Ok(());
         }
 
-        let bits = fmt.get_validbitspersample();
-        let sample_type = fmt.get_subformat()?;
-        let channels = fmt.get_nchannels() as usize;
-
-        if channels == 0 {
-            anyhow::bail!("Invalid channel count");
-        }
-
-        // Convert to float and downmix to mono.
-
-        match (bits, sample_type) {
-            (32, SampleType::Float) => {
-                let samples: Vec<f32> = buf
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_ne_bytes(*b))
-                    .collect();
-
-                for chunk in samples.chunks(channels) {
-                    let mono = chunk.iter().sum::<f32>() / chunk.len() as f32;
-
-                    state.accum.push(mono);
-                }
-            }
-
-            (16, SampleType::Int) => {
-                let samples: Vec<f32> = buf
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| i16::from_ne_bytes(*b) as f32 / 32768.0)
-                    .collect();
-
-                for chunk in samples.chunks(channels) {
-                    let mono = chunk.iter().sum::<f32>() / chunk.len() as f32;
-
-                    state.accum.push(mono);
-                }
-            }
-
-            (32, SampleType::Int) => {
-                let samples: Vec<f32> = buf
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| i32::from_ne_bytes(*b) as f32 / 2147483648.0)
-                    .collect();
-
-                for chunk in samples.chunks(channels) {
-                    let mono = chunk.iter().sum::<f32>() / chunk.len() as f32;
-
-                    state.accum.push(mono);
-                }
-            }
-
-            _ => {
-                anyhow::bail!("Unsupported audio format: {} bits, {:?}", bits, sample_type);
-            }
-        }
+        let samples = decode_and_downmix(
+            buf,
+            fmt.get_validbitspersample(),
+            fmt.get_subformat()?,
+            fmt.get_nchannels() as usize,
+        )?;
+        state.accum.extend(samples);
 
         // Resample to 16 kHz.
 
@@ -268,7 +259,7 @@ pub(crate) fn run_pipeline(
             })
             .context("Transcription worker disconnected")?;
 
-            state.time_ms += 5000;
+            state.time_ms += duration_ms_for_samples(TRANSCRIBE_CHUNK, TARGET_SAMPLE_RATE as u32);
         }
 
         Ok(())
@@ -471,6 +462,66 @@ pub(crate) fn run_pipeline(
     tracing::info!("recording completed");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_and_downmix, duration_ms_for_samples};
+    use rubato::{
+        Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+    };
+    use wasapi::SampleType;
+
+    #[test]
+    fn converts_and_downmixes_integer_samples() {
+        let mut bytes = Vec::new();
+        for sample in [32767i16, -32768i16, 0, 16384] {
+            bytes.extend_from_slice(&sample.to_ne_bytes());
+        }
+        let result = match decode_and_downmix(&bytes, 16, SampleType::Int, 2) {
+            Ok(samples) => samples,
+            Err(error) => panic!("valid 16-bit stereo samples should decode: {error}"),
+        };
+        assert_eq!(result.len(), 2);
+        assert!((result[0] + 0.000015).abs() < 0.0001);
+        assert!((result[1] - 0.25).abs() < 0.0001);
+    }
+
+    #[test]
+    fn resamples_signal_with_production_configuration() {
+        let params = SincInterpolationParameters {
+            sinc_len: 256,
+            f_cutoff: 0.95,
+            interpolation: SincInterpolationType::Linear,
+            oversampling_factor: 128,
+            window: WindowFunction::BlackmanHarris2,
+        };
+        let mut resampler = match SincFixedIn::<f32>::new(16_000.0 / 48_000.0, 2.0, params, 1024, 1)
+        {
+            Ok(resampler) => resampler,
+            Err(error) => panic!("production resampler configuration should be valid: {error}"),
+        };
+        let input = vec![
+            (0..1024)
+                .map(|index| (index as f32 / 1024.0).sin())
+                .collect::<Vec<_>>(),
+        ];
+
+        let output = match resampler.process(&input, None) {
+            Ok(output) => output,
+            Err(error) => panic!("deterministic resampling should succeed: {error}"),
+        };
+
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].len(), 298);
+        assert!(output[0].iter().any(|sample| sample.abs() > 0.01));
+    }
+
+    #[test]
+    fn calculates_duration_without_float_rounding() {
+        assert_eq!(duration_ms_for_samples(16_000, 16_000), 1000);
+        assert_eq!(duration_ms_for_samples(8_000, 16_000), 500);
+    }
 }
 
 // --------------------------------------------------

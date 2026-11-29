@@ -110,5 +110,6 @@ mod tests {
 
         assert_eq!(error.code, "recording");
         assert_eq!(error.message, "Unable to complete the recording.");
+        assert!(!error.message.contains("private technical detail"));
     }
 }

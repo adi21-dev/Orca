@@ -15,6 +15,29 @@ pub(crate) struct TranscriptEvent {
     pub text: String,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::TranscriptEvent;
+
+    #[test]
+    fn serializes_transcript_event_with_stable_fields() {
+        let event = TranscriptEvent {
+            time_ms: 1250,
+            source: "microphone".into(),
+            speaker: "You".into(),
+            text: "hello".into(),
+        };
+        let json = match serde_json::to_value(event) {
+            Ok(json) => json,
+            Err(error) => panic!("transcript event should serialize: {error}"),
+        };
+        assert_eq!(json["time_ms"], 1250);
+        assert_eq!(json["source"], "microphone");
+        assert_eq!(json["speaker"], "You");
+        assert_eq!(json["text"], "hello");
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct MeetingMetadata {
     pub meeting_id: String,

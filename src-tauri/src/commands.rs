@@ -1,6 +1,40 @@
 use crate::errors::{CommandError, ErrorCode};
 use crate::meetings;
 use crate::models::AudioDevice;
+
+#[cfg(test)]
+mod tests {
+    use super::{mark_default_devices, recording_state_message};
+    use crate::models::AudioDevice;
+
+    #[test]
+    fn selects_only_matching_default_device() {
+        let devices = vec![
+            AudioDevice {
+                id: "a".into(),
+                name: "A".into(),
+                is_default: false,
+            },
+            AudioDevice {
+                id: "b".into(),
+                name: "B".into(),
+                is_default: true,
+            },
+        ];
+        let devices = mark_default_devices(devices, Some("a"));
+        assert!(devices[0].is_default);
+        assert!(!devices[1].is_default);
+    }
+
+    #[test]
+    fn invalid_recording_actions_are_safe_and_deterministic() {
+        assert_eq!(recording_state_message(false, "pause"), "Not recording");
+        assert_eq!(recording_state_message(false, "resume"), "Not recording");
+        assert_eq!(recording_state_message(false, "stop"), "Not recording");
+        assert_eq!(recording_state_message(true, "pause"), "Paused");
+        assert_eq!(recording_state_message(true, "resume"), "Resumed");
+    }
+}
 use crate::pipeline::run_pipeline;
 use crate::state::RecorderState;
 use std::sync::atomic::Ordering;
@@ -8,6 +42,28 @@ use std::thread;
 use tauri::Manager;
 use uuid::Uuid;
 use wasapi::{DeviceEnumerator, Direction, initialize_mta};
+
+fn mark_default_devices(
+    mut devices: Vec<AudioDevice>,
+    default_id: Option<&str>,
+) -> Vec<AudioDevice> {
+    for device in &mut devices {
+        device.is_default = default_id == Some(device.id.as_str());
+    }
+    devices
+}
+
+fn recording_state_message(running: bool, action: &str) -> &'static str {
+    match (action, running) {
+        ("stop", true) => "Stopping recording...",
+        ("stop", false) => "Not recording",
+        ("pause", true) => "Paused",
+        ("pause", false) => "Not recording",
+        ("resume", true) => "Resumed",
+        ("resume", false) => "Not recording",
+        _ => "",
+    }
+}
 // AUDIO DEVICE ENUMERATION
 // --------------------------------------------------
 
@@ -72,8 +128,14 @@ pub(crate) fn get_audio_devices()
                 Ok(devices)
             };
 
-            let mics = enumerate(Direction::Capture, &default_mic_id)?;
-            let systems = enumerate(Direction::Render, &default_sys_id)?;
+            let mics = mark_default_devices(
+                enumerate(Direction::Capture, &default_mic_id)?,
+                default_mic_id.as_deref(),
+            );
+            let systems = mark_default_devices(
+                enumerate(Direction::Render, &default_sys_id)?,
+                default_sys_id.as_deref(),
+            );
 
             Ok((mics, systems))
         },
@@ -159,13 +221,14 @@ pub(crate) fn start_recording(
 pub(crate) fn stop_recording(
     state: tauri::State<'_, RecorderState>,
 ) -> std::result::Result<String, CommandError> {
-    if !state.is_running.load(Ordering::SeqCst) {
-        return Ok("Not recording".to_string());
+    let running = state.is_running.load(Ordering::SeqCst);
+    if !running {
+        return Ok(recording_state_message(false, "stop").to_string());
     }
 
     state.is_running.store(false, Ordering::SeqCst);
 
-    Ok("Stopping recording...".to_string())
+    Ok(recording_state_message(true, "stop").to_string())
 }
 
 // --------------------------------------------------
@@ -176,12 +239,11 @@ pub(crate) fn stop_recording(
 pub(crate) fn pause_recording(
     state: tauri::State<'_, RecorderState>,
 ) -> std::result::Result<String, CommandError> {
-    if state.is_running.load(Ordering::SeqCst) {
+    let running = state.is_running.load(Ordering::SeqCst);
+    if running {
         state.is_paused.store(true, Ordering::SeqCst);
-        Ok("Paused".to_string())
-    } else {
-        Ok("Not recording".to_string())
     }
+    Ok(recording_state_message(running, "pause").to_string())
 }
 
 // --------------------------------------------------
@@ -192,12 +254,11 @@ pub(crate) fn pause_recording(
 pub(crate) fn resume_recording(
     state: tauri::State<'_, RecorderState>,
 ) -> std::result::Result<String, CommandError> {
-    if state.is_running.load(Ordering::SeqCst) {
+    let running = state.is_running.load(Ordering::SeqCst);
+    if running {
         state.is_paused.store(false, Ordering::SeqCst);
-        Ok("Resumed".to_string())
-    } else {
-        Ok("Not recording".to_string())
     }
+    Ok(recording_state_message(running, "resume").to_string())
 }
 
 // --------------------------------------------------

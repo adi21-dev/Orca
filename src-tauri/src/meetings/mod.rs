@@ -89,4 +89,20 @@ mod tests {
         assert_eq!(updated.status, "completed");
         assert_eq!(updated.duration_ms, 42);
     }
+
+    #[test]
+    fn status_transition_preserves_duration_when_omitted() {
+        let metadata = super::MeetingMetadata {
+            meeting_id: "meeting".into(),
+            title: "Untitled Meeting".into(),
+            start_time_ms: 1,
+            duration_ms: 42,
+            mic_device: "mic".into(),
+            sys_device: "sys".into(),
+            status: "recording".into(),
+        };
+        let updated = super::with_status(metadata, "failed", None);
+        assert_eq!(updated.status, "failed");
+        assert_eq!(updated.duration_ms, 42);
+    }
 }
