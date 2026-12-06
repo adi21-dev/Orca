@@ -53,7 +53,7 @@ Turn the recorder into a complete, private meeting-transcript workspace: capture
 | Weeks later | Find the meeting where a specific decision or term came up, then jump to that moment in the audio |
 | Clean-up | Fix misheard words, rename Remote 1 to a real name, merge duplicate speakers |
 | Housekeeping | Move all data to a bigger drive, delete old meetings, see disk usage |
-| Sharing | Export a transcript as TXT, Markdown, JSON, SRT, VTT or DOCX |
+| Sharing | Export a transcript as TXT, Markdown, JSON, SRT or VTT |
 
 ## 3. Feature Overview
 
@@ -67,7 +67,7 @@ Turn the recorder into a complete, private meeting-transcript workspace: capture
 | Library | Simple list | Filters, sorting, grouping, bulk actions, status badges |
 | Editing | None | Text edit, version history, audio-synced playback |
 | Storage | Fixed folder | Configurable folder, safe migration, disk usage, retention rules |
-| Export | TXT, MD, JSON | Adds SRT, VTT, DOCX, selective export |
+| Export | TXT, MD, JSON | Adds SRT, VTT, selective export |
 | UI | Single basic screen | Sidebar navigation, themes, shortcuts, tray controls |
 
 ## 4. Functional Requirements
@@ -99,7 +99,7 @@ Transcription has two distinct products with different purposes, shown in separa
 - **FR-T4** Live preview must never affect capture. If the system is under load, preview degrades (slower updates or paused) rather than capture dropping samples. The UI shows a Preview lagging indicator.
 - **FR-T5** Live preview uses transcribe.cpp's streaming API with a small streaming-capable model (candidates: Moonshine Streaming tiny or small, a Parakeet streaming variant, Nemotron Speech Streaming) and Silero VAD to skip silence. If the chosen model has no usable native streaming mode, fall back to fixed 5-second chunks gated by VAD. The model is chosen from the M0 latency and memory benchmark. Live preview can be toggled off in settings and per recording.
 - **FR-T6** The live text is kept with the meeting as a draft transcript (viewable after the meeting) until the final transcript replaces it as the default view.
-- **FR-T6a** Implementation constraint: an active ASR stream holds a lease on its model, and other runs on that model return a Busy error. The microphone and system live streams therefore each need their own model instance, or must take turns on one instance.
+- **FR-T6a** Implementation constraint: an active ASR stream holds a lease on its model, and other runs on that model return a Busy error. The microphone and system live streams therefore each need their own model instance, or must take turns on one instance. Coordinate live and final jobs that share a model instance: queue, defer, or report Busy rather than blocking capture; release the lease on completion, cancellation, or error. Separate instances still require bounded CPU and memory use.
 
 #### 4.2.2 Final Transcript (after recording)
 
@@ -113,7 +113,7 @@ Transcription has two distinct products with different purposes, shown in separa
 
 #### 4.2.3 Model manager
 
-- **FR-T14 Model catalog:** a settings page lists models with family, role (ASR, VAD, diarization), languages, quantization, size, expected speed and memory, drawn from transcribe.cpp's published catalog and the handy-computer repositories on Hugging Face. Downloads are user-initiated, resumable and verified by SHA-256. Users can import a local GGUF file and delete models.
+- **FR-T14 Model catalog:** a settings page lists models with family, role (ASR, VAD, diarization), languages, quantization, size, expected speed and memory, drawn from transcribe.cpp's published catalog and the handy-computer repositories on Hugging Face. Models are not bundled in the installer: first-run onboarding offers a user-initiated, resumable download verified against a trusted SHA-256 hash, or a local GGUF import. Pin model versions independently of app releases; users can update or delete models. Core processing works offline once the required models are available.
 - **FR-T15** Separate model selection for live preview, final transcript, VAD and diarization, with presets (Fast, Balanced, Accurate) whose defaults for the baseline hardware are set in M0.
 - **FR-T16 Backend and device:** CPU is the required baseline backend. Optional Vulkan or CUDA acceleration may be used only when detected and validated on the current system. The app must not require, assume, or name a specific GPU model, must select only an available compatible device, fall back to CPU automatically, and show the active backend and real-time speed.
 - **FR-T17 Audio preparation:** the engine takes 16 kHz mono PCM. The recorder keeps native-quality WAV originals, and a resample and downmix stage produces engine input for both live and final passes.
@@ -193,7 +193,7 @@ Each meeting stores two kinds of metadata.
 
 ### 4.8 Export and import
 
-- **FR-E1 Formats:** TXT, Markdown, JSON (full fidelity including speakers, versions, markers and metadata), SRT and VTT (subtitle formats), DOCX.
+- **FR-E1 Formats:** TXT, Markdown, JSON (full fidelity including speakers, versions, markers and metadata), and SRT and VTT (subtitle formats).
 - **FR-E2 Options:** include timestamps, speaker names, source labels, markers, notes and metadata header, plus choice between original and edited text.
 - **FR-E3** Export a single meeting, a selection, or the current search results. Batch export to a chosen folder.
 - **FR-E4** Export audio: original streams, a mixed WAV, or compressed (FLAC or MP3) copies. Compressed copies are optional and never replace the originals unless the user opts in.
@@ -295,7 +295,7 @@ Key rules: live preview and final transcription are independent products. The fi
 | pipeline / job-queue | Persistent job queue, concurrency limits, retries, resource scheduling |
 | transcript-core | Segment model, merge logic, versions, edit layers |
 | storage | SQLite access, migrations, FTS5, file layout, folder migration, trash, model registry |
-| export | TXT, MD, JSON, SRT, VTT, DOCX writers |
+| export | TXT, MD, JSON, SRT, VTT writers |
 | app-api (Tauri commands/events) | Thin, typed boundary to the frontend |
 
 ### 8.2 Frontend
@@ -403,7 +403,7 @@ These targets are starting hypotheses and should be validated in the spikes befo
 | V2-08 | Meetings carry user metadata (title, tags, project, notes, markers) and automatic metadata (devices, models, language, duration) |
 | V2-09 | Transcript edits are non-destructive, with revert and version history |
 | V2-10 | Clicking a segment plays the corresponding audio, and the playing segment is highlighted |
-| V2-11 | Export works for TXT, Markdown, JSON, SRT, VTT and DOCX |
+| V2-11 | Export works for TXT, Markdown, JSON, SRT and VTT |
 | V2-12 | A simulated crash during recording yields a recoverable recording on next launch |
 | V2-13 | Unplugging the microphone during a recording does not stop the recording, and the gap is logged |
 | V2-14 | All V1 acceptance criteria (AC-01 to AC-15) still pass, including microphone use in Meet and Teams |
@@ -461,10 +461,8 @@ M0 and M1 should come first. M2 to M4 can overlap with the UI work in M8 once th
 2. Is the Sortformer 4-speaker limit acceptable for your meetings, or should larger meetings use a different, slower diarization model?
 3. Which optional Windows accelerator backends should be enabled after CPU-only behavior is validated? M0 decides per hardware tier; no GPU backend is required for core functionality.
 4. Is the cross-meeting speaker library worth keeping in V2 if it needs an extra embedding model, or should it move to V2.1?
-5. Should the app bundle the VAD model and a default ASR model, or download them on first run (user-initiated)?
-6. Should audio compression (FLAC) be offered as a default storage option to reduce disk use?
-7. Is DOCX export required in V2, or are TXT, Markdown, JSON, SRT and VTT sufficient?
-8. Is an installer plus auto-update in scope for V2, or only a portable build?
+5. Should audio compression (FLAC) be offered as a default storage option to reduce disk use?
+6. Is an installer plus auto-update in scope for V2, or only a portable build?
 
 ## 14. Deferred to Later Versions
 
