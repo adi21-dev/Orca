@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import StorageSettingsPanel from "./StorageSettingsPanel";
 import {
   getAudioDevices,
   pauseRecording,
@@ -149,6 +150,8 @@ function App() {
           </div>
         )}
       </header>
+
+      <StorageSettingsPanel disabled={isRecording || isBusy} />
 
       {/* Device Selection */}
       {!isRecording && isLoadingDevices && <p>Loading audio devices...</p>}

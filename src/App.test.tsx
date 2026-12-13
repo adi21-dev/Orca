@@ -10,6 +10,13 @@ vi.mock("./api/recorder", () => ({
   pauseRecording: vi.fn(),
   resumeRecording: vi.fn(),
   subscribeToTranscripts: vi.fn(),
+  checkStorageLocation: vi.fn(),
+  getStorageSettings: vi.fn(),
+  saveStorageSettings: vi.fn(),
+  getStorageMigrationState: vi.fn(),
+  migrateStorage: vi.fn(),
+  confirmStorageMoveCleanup: vi.fn(),
+  subscribeToStorageMigrationProgress: vi.fn(),
 }));
 
 const devices: recorder.AudioDevices = {
@@ -22,6 +29,12 @@ const transcript: recorder.TranscriptEvent = {
   source: "microphone",
   speaker: "You",
   text: "Hello from the microphone",
+};
+
+const storageSettings: recorder.StorageSettingsDto = {
+  data_root: "C:\\Users\\test\\Orca",
+  recordings_root: null,
+  models_root: null,
 };
 
 async function readyToRecord() {
@@ -42,6 +55,17 @@ describe("App", () => {
     vi.mocked(recorder.pauseRecording).mockReset().mockResolvedValue("Recording paused");
     vi.mocked(recorder.resumeRecording).mockReset().mockResolvedValue("Recording resumed");
     vi.mocked(recorder.subscribeToTranscripts).mockReset().mockResolvedValue(vi.fn());
+    vi.mocked(recorder.checkStorageLocation).mockReset().mockImplementation(async (path) => ({
+      path,
+      available_bytes: "1073741824",
+      warnings: [],
+    }));
+    vi.mocked(recorder.getStorageSettings).mockReset().mockResolvedValue(storageSettings);
+    vi.mocked(recorder.saveStorageSettings).mockReset().mockResolvedValue(storageSettings);
+    vi.mocked(recorder.getStorageMigrationState).mockReset().mockResolvedValue(null);
+    vi.mocked(recorder.migrateStorage).mockReset().mockResolvedValue(storageSettings);
+    vi.mocked(recorder.confirmStorageMoveCleanup).mockReset().mockResolvedValue(undefined);
+    vi.mocked(recorder.subscribeToStorageMigrationProgress).mockReset().mockResolvedValue(vi.fn());
   });
 
   afterEach(() => cleanup());
