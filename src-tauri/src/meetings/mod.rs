@@ -1,16 +1,16 @@
 use crate::models::MeetingMetadata;
-use crate::storage::{Database, meeting_recording_paths};
+use crate::storage::{Database, meeting_recording_paths_at};
+use crate::storage_settings::StoragePaths;
 use anyhow::Result;
-use std::path::Path;
 
 pub(crate) fn initialize(
-    data_dir: &Path,
+    paths: &StoragePaths,
     meeting_id: &str,
     mic_device: &str,
     sys_device: &str,
 ) -> Result<()> {
-    let recordings_dir = meeting_recording_paths(data_dir, meeting_id)?.directory;
-    std::fs::create_dir_all(&recordings_dir)?;
+    let recording_paths = meeting_recording_paths_at(&paths.recordings, meeting_id)?;
+    std::fs::create_dir_all(&recording_paths.directory)?;
 
     let metadata = MeetingMetadata {
         meeting_id: meeting_id.to_string(),
@@ -25,55 +25,96 @@ pub(crate) fn initialize(
     };
 
     std::fs::write(
-        recordings_dir.join("recording_metadata.json"),
+        recording_paths.directory.join("recording_metadata.json"),
         serde_json::to_string_pretty(&metadata)?,
     )?;
-    Database::open(data_dir)?.upsert_meeting(&metadata)?;
+    let database = Database::open(&paths.data_root)?;
+    database.upsert_meeting(&metadata)?;
+    database.add_recording_source(
+        meeting_id,
+        "microphone",
+        mic_device,
+        &recording_paths.microphone,
+    )?;
+    database.add_recording_source(meeting_id, "system", sys_device, &recording_paths.system)?;
     Ok(())
 }
 
-fn data_dir_db(data_dir: &Path) -> anyhow::Result<Database> {
-    Database::open(data_dir)
+fn data_dir_db(paths: &StoragePaths) -> anyhow::Result<Database> {
+    Database::open(&paths.data_root)
 }
 
-pub(crate) fn heartbeat(data_dir: &Path, meeting_id: &str) {
+pub(crate) fn heartbeat(paths: &StoragePaths, meeting_id: &str) {
     let timestamp_ms = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         Ok(duration) => duration.as_millis() as i64,
         Err(_) => return,
     };
-    if let Ok(db) = data_dir_db(data_dir) {
+    if let Ok(db) = data_dir_db(paths) {
         let _ = db.heartbeat(meeting_id, timestamp_ms);
     }
 }
 
 pub(crate) fn update_status(
-    data_dir: &Path,
+    paths: &StoragePaths,
     meeting_id: &str,
     status: &str,
     duration_ms: Option<u64>,
 ) {
-    let Ok(metadata_path) = meeting_recording_paths(data_dir, meeting_id)
-        .map(|paths| paths.directory.join("recording_metadata.json"))
-    else {
+    let Ok(recording_paths) = meeting_recording_paths_at(&paths.recordings, meeting_id) else {
         tracing::warn!("refusing to update metadata for an invalid meeting identifier");
         return;
     };
+    let metadata_path = recording_paths.directory.join("recording_metadata.json");
 
-    let Ok(contents) = std::fs::read_to_string(&metadata_path) else {
-        return;
+    let contents = match std::fs::read_to_string(&metadata_path) {
+        Ok(contents) => contents,
+        Err(error) => {
+            tracing::warn!(error = %error, path = %metadata_path.display(), "failed to read meeting metadata");
+            return;
+        }
     };
 
-    let Ok(metadata) = serde_json::from_str::<MeetingMetadata>(&contents) else {
-        return;
+    let metadata = match serde_json::from_str::<MeetingMetadata>(&contents) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            tracing::warn!(error = %error, path = %metadata_path.display(), "failed to parse meeting metadata");
+            return;
+        }
     };
 
     let metadata = with_status(metadata, status, duration_ms);
-    if let Ok(db) = data_dir_db(data_dir) {
-        let _ = db.upsert_meeting(&metadata);
+    if let Ok(db) = data_dir_db(paths) {
+        if let Err(error) = db.upsert_meeting(&metadata) {
+            tracing::warn!(error = %error, "failed to update meeting status in the database");
+        }
+        for (source, path) in [
+            ("microphone", &recording_paths.microphone),
+            ("system", &recording_paths.system),
+        ] {
+            let file = std::fs::metadata(path);
+            let (source_status, size_bytes) = match file {
+                Ok(file) => ("available", file.len()),
+                Err(_) => ("missing", 0),
+            };
+            if let Err(error) =
+                db.update_recording_source(meeting_id, source, source_status, size_bytes)
+            {
+                tracing::warn!(error = %error, source, "failed to update recording source status");
+            }
+        }
+    } else {
+        tracing::warn!("failed to open the database while updating meeting status");
     }
 
-    if let Ok(json) = serde_json::to_string_pretty(&metadata) {
-        let _ = std::fs::write(metadata_path, json);
+    match serde_json::to_string_pretty(&metadata) {
+        Ok(json) => {
+            if let Err(error) = std::fs::write(&metadata_path, json) {
+                tracing::warn!(error = %error, path = %metadata_path.display(), "failed to write meeting metadata");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to serialize meeting metadata");
+        }
     }
 }
 
@@ -93,6 +134,9 @@ fn with_status(
 
 #[cfg(test)]
 mod tests {
+    use crate::models::MeetingMetadata;
+    use crate::storage_settings::StoragePaths;
+
     #[test]
     fn status_transition_updates_status_and_duration() {
         let metadata = super::MeetingMetadata {
@@ -125,5 +169,50 @@ mod tests {
         let updated = super::with_status(metadata, "failed", None);
         assert_eq!(updated.status, "failed");
         assert_eq!(updated.duration_ms, 42);
+    }
+
+    #[test]
+    fn initialization_registers_recording_sources_and_finalization_updates_them() {
+        let data_root =
+            std::env::temp_dir().join(format!("orca-meeting-storage-{}", uuid::Uuid::new_v4()));
+        let recordings_root = data_root.join("recordings");
+        let paths = StoragePaths {
+            database: data_root.join("database").join("meetings.db"),
+            recordings: recordings_root.clone(),
+            transcripts: data_root.join("transcripts"),
+            models: data_root.join("models"),
+            trash: data_root.join("trash"),
+            backups: data_root.join("backups"),
+            data_root: data_root.clone(),
+        };
+        super::initialize(&paths, "meeting-1", "mic-id", "system-id").expect("initialize meeting");
+        let recording = crate::storage::meeting_recording_paths_at(&recordings_root, "meeting-1")
+            .expect("recording paths");
+        std::fs::write(&recording.microphone, [1u8, 2, 3]).expect("microphone file");
+        std::fs::write(&recording.system, [4u8, 5]).expect("system file");
+
+        super::update_status(&paths, "meeting-1", "completed", Some(500));
+
+        let connection = rusqlite::Connection::open(&paths.database).expect("database");
+        let available_sources: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM recording_sources
+                 WHERE meeting_id='meeting-1' AND status='available' AND size_bytes > 0",
+                [],
+                |row| row.get(0),
+            )
+            .expect("available sources");
+        assert_eq!(available_sources, 2);
+
+        let metadata: MeetingMetadata = serde_json::from_slice(
+            &std::fs::read(recording.directory.join("recording_metadata.json"))
+                .expect("metadata file"),
+        )
+        .expect("metadata");
+        assert_eq!(metadata.status, "completed");
+        assert_eq!(metadata.duration_ms, 500);
+
+        drop(connection);
+        std::fs::remove_dir_all(data_root).expect("remove test storage");
     }
 }

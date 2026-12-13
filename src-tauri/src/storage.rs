@@ -2,27 +2,54 @@ use std::path::{Path, PathBuf};
 
 use crate::models::MeetingMetadata;
 use anyhow::{Context, Result};
+use rusqlite::backup::Backup;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::time::Duration;
 use tauri::Manager;
 
 pub(crate) const MODEL_RESOURCE: &str = "models/whisper-base.en-Q5_K_M.gguf";
 
 pub(crate) const MIN_FREE_SPACE_BYTES: u64 = 100 * 1024 * 1024;
 pub(crate) const RECORDING_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
+const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 pub(crate) struct Database {
     connection: Connection,
 }
 
 impl Database {
-    pub(crate) fn open(data_dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(data_dir)?;
-        Self::from_connection(Connection::open(data_dir.join("orca.sqlite"))?)
+    pub(crate) fn open(data_root: &Path) -> Result<Self> {
+        let database_dir = data_root.join("database");
+        let backup_dir = data_root.join("backups");
+        std::fs::create_dir_all(&database_dir)?;
+        let database_path = database_dir.join("meetings.db");
+        let legacy_path = data_root.join("orca.sqlite");
+
+        if !database_path.exists() && legacy_path.is_file() {
+            let source = Connection::open(&legacy_path).with_context(|| {
+                format!("failed to open legacy database {}", legacy_path.display())
+            })?;
+            backup_database(&source, &database_path)?;
+        }
+
+        let connection = Connection::open(&database_path)
+            .with_context(|| format!("failed to open database {}", database_path.display()))?;
+        let version = read_schema_version(&connection)?;
+        if version > 0 && version < CURRENT_SCHEMA_VERSION {
+            std::fs::create_dir_all(&backup_dir)?;
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis();
+            let backup_path = backup_dir.join(format!("meetings-pre-migration-{timestamp}.sqlite"));
+            backup_database(&connection, &backup_path)?;
+        }
+
+        Self::from_connection(connection)
     }
     fn in_memory() -> Result<Self> {
         Self::from_connection(Connection::open_in_memory()?)
     }
-    fn from_connection(connection: Connection) -> Result<Self> {
+    fn from_connection(mut connection: Connection) -> Result<Self> {
         connection.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY); PRAGMA journal_mode=WAL;")?;
         let version: i64 = connection.query_row(
             "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
@@ -30,7 +57,10 @@ impl Database {
             |row| row.get(0),
         )?;
         if version < 1 {
-            connection.execute_batch(r#"
+            Self::apply_migration(
+                &mut connection,
+                1,
+                r#"
             CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT NOT NULL, start_time_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL, mic_device TEXT NOT NULL, sys_device TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
             CREATE TABLE speakers (id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE, name TEXT NOT NULL, UNIQUE(meeting_id, name));
             CREATE TABLE audio_files (id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE, source TEXT NOT NULL, path TEXT NOT NULL, size_bytes INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, UNIQUE(meeting_id, source));
@@ -40,16 +70,33 @@ impl Database {
             CREATE INDEX idx_transcript_segments_meeting_time ON transcript_segments(meeting_id, start_ms);
             CREATE INDEX idx_processing_jobs_status ON processing_jobs(status);
             CREATE INDEX idx_audio_files_meeting ON audio_files(meeting_id);
-            INSERT INTO schema_migrations(version) VALUES (1);
-        "#)?;
+        "#,
+            )?;
         }
         if version < 2 {
-            connection.execute_batch(
-                "ALTER TABLE meetings ADD COLUMN heartbeat_at_ms INTEGER; INSERT INTO schema_migrations(version) VALUES (2);",
+            Self::apply_migration(
+                &mut connection,
+                2,
+                "ALTER TABLE meetings ADD COLUMN heartbeat_at_ms INTEGER;",
             )?;
+        }
+        if version < 3 {
+            Self::apply_migration(&mut connection, 3, M1_SCHEMA)?;
         }
         Ok(Self { connection })
     }
+
+    fn apply_migration(connection: &mut Connection, version: i64, sql: &str) -> Result<()> {
+        let transaction = connection.transaction()?;
+        transaction.execute_batch(sql)?;
+        transaction.execute(
+            "INSERT INTO schema_migrations(version) VALUES (?1)",
+            [version],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     fn schema_version(&self) -> Result<i64> {
         Ok(self
             .connection
@@ -76,11 +123,90 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn add_recording_source(
+        &self,
+        meeting_id: &str,
+        source: &str,
+        device_name: &str,
+        file_path: &Path,
+    ) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO recording_sources(meeting_id, source, device_name, file_path, status)
+             VALUES (?1, ?2, ?3, ?4, 'recording')
+             ON CONFLICT(meeting_id, source) DO UPDATE SET
+                device_name=excluded.device_name, file_path=excluded.file_path, status='recording'",
+            params![
+                meeting_id,
+                source,
+                device_name,
+                file_path.to_string_lossy().as_ref()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn update_recording_source(
+        &self,
+        meeting_id: &str,
+        source: &str,
+        status: &str,
+        size_bytes: u64,
+    ) -> Result<()> {
+        self.connection.execute(
+            "UPDATE recording_sources SET status=?3, size_bytes=?4
+             WHERE meeting_id=?1 AND source=?2",
+            params![meeting_id, source, status, size_bytes],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn heartbeat(&self, meeting_id: &str, timestamp_ms: i64) -> Result<()> {
         self.connection.execute(
             "UPDATE meetings SET heartbeat_at_ms=?2 WHERE id=?1 AND status='recording'",
             params![meeting_id, timestamp_ms],
         )?;
+        Ok(())
+    }
+    pub(crate) fn checkpoint(&self) -> Result<()> {
+        let busy = self
+            .connection
+            .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| {
+                row.get::<_, i64>(0)
+            })?;
+        if busy != 0 {
+            anyhow::bail!("database checkpoint could not complete because the database is busy");
+        }
+        Ok(())
+    }
+    pub(crate) fn relocate_paths_under(
+        &mut self,
+        source_root: &Path,
+        destination_root: &Path,
+    ) -> Result<()> {
+        let transaction = self.connection.transaction()?;
+        for (table, column) in [("audio_files", "path"), ("recording_sources", "file_path")] {
+            let mut statement =
+                transaction.prepare(&format!("SELECT id, {column} FROM {table}"))?;
+            let paths = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(statement);
+
+            for (id, path) in paths {
+                let path = PathBuf::from(path);
+                if path.is_absolute()
+                    && let Ok(relative) = path.strip_prefix(source_root)
+                {
+                    transaction.execute(
+                        &format!("UPDATE {table} SET {column}=?1 WHERE id=?2"),
+                        params![destination_root.join(relative).to_string_lossy(), id],
+                    )?;
+                }
+            }
+        }
+        transaction.commit()?;
         Ok(())
     }
     fn meeting_status(&self, id: &str) -> Result<Option<String>> {
@@ -166,20 +292,175 @@ impl Database {
     }
 }
 
+fn read_schema_version(connection: &Connection) -> Result<i64> {
+    let has_migrations: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_migrations {
+        return Ok(0);
+    }
+    Ok(connection.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn backup_database(source: &Connection, target_path: &Path) -> Result<()> {
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut target = Connection::open(target_path)
+        .with_context(|| format!("failed to create database backup {}", target_path.display()))?;
+    Backup::new(source, &mut target)?.run_to_completion(5, Duration::from_millis(50), None)?;
+    Ok(())
+}
+
+const M1_SCHEMA: &str = r#"
+    ALTER TABLE meetings ADD COLUMN notes TEXT NOT NULL DEFAULT '';
+    ALTER TABLE meetings ADD COLUMN project_id INTEGER;
+    ALTER TABLE meetings ADD COLUMN ended_at_ms INTEGER;
+    ALTER TABLE meetings ADD COLUMN active_duration_ms INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE meetings ADD COLUMN starred INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE meetings ADD COLUMN deleted_at_ms INTEGER;
+    ALTER TABLE meetings ADD COLUMN app_version TEXT NOT NULL DEFAULT '';
+
+    CREATE TABLE IF NOT EXISTS recording_sources (
+        id INTEGER PRIMARY KEY,
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        source TEXT NOT NULL,
+        device_name TEXT NOT NULL DEFAULT '',
+        file_path TEXT NOT NULL,
+        sample_rate INTEGER NOT NULL DEFAULT 16000,
+        channels INTEGER NOT NULL DEFAULT 1,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        checksum TEXT,
+        status TEXT NOT NULL DEFAULT 'available',
+        UNIQUE(meeting_id, source)
+    );
+    CREATE TABLE IF NOT EXISTS capture_events (
+        id INTEGER PRIMARY KEY,
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        time_ms INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS projects (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        color TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS tags (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        color TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS meeting_tags (
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+        PRIMARY KEY(meeting_id, tag_id)
+    );
+    CREATE TABLE IF NOT EXISTS markers (
+        id INTEGER PRIMARY KEY,
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        time_ms INTEGER NOT NULL,
+        note TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS jobs (
+        id INTEGER PRIMARY KEY,
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        progress REAL NOT NULL DEFAULT 0,
+        error TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS model_registry (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        version TEXT NOT NULL,
+        path TEXT NOT NULL,
+        license TEXT NOT NULL DEFAULT '',
+        metadata_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE TABLE IF NOT EXISTS segments (
+        id INTEGER PRIMARY KEY,
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        version_id INTEGER REFERENCES transcript_versions(id) ON DELETE CASCADE,
+        source TEXT NOT NULL DEFAULT 'system',
+        speaker_id INTEGER REFERENCES speakers(id) ON DELETE SET NULL,
+        speaker_label TEXT NOT NULL DEFAULT '',
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        original_text TEXT,
+        confidence REAL,
+        is_edited INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_recording_sources_meeting ON recording_sources(meeting_id);
+    CREATE INDEX IF NOT EXISTS idx_capture_events_meeting_time ON capture_events(meeting_id, time_ms);
+    CREATE INDEX IF NOT EXISTS idx_segments_meeting_time ON segments(meeting_id, start_ms);
+    CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+    CREATE INDEX IF NOT EXISTS idx_meeting_tags_tag ON meeting_tags(tag_id);
+    INSERT INTO recording_sources(meeting_id, source, device_name, file_path, size_bytes, status)
+        SELECT audio.meeting_id, audio.source,
+            CASE lower(audio.source)
+                WHEN 'microphone' THEN meeting.mic_device
+                WHEN 'system' THEN meeting.sys_device
+                ELSE ''
+            END,
+            audio.path, audio.size_bytes, audio.status
+        FROM audio_files AS audio
+        JOIN meetings AS meeting ON meeting.id = audio.meeting_id;
+    INSERT INTO segments(
+        id, meeting_id, version_id, source, speaker_id, speaker_label,
+        start_ms, end_ms, text, original_text, confidence, is_edited
+    )
+        SELECT legacy.id, legacy.meeting_id, NULL, 'legacy', speaker.id, legacy.speaker,
+            legacy.start_ms, legacy.end_ms, legacy.text, NULL, NULL, 0
+        FROM transcript_segments AS legacy
+        LEFT JOIN speakers AS speaker
+            ON speaker.meeting_id = legacy.meeting_id AND speaker.name = legacy.speaker;
+    INSERT INTO jobs(id, meeting_id, type, status, error, progress, attempts, created_at_ms)
+        SELECT id, meeting_id, kind, status, error,
+            CASE WHEN status = 'completed' THEN 1.0 ELSE 0.0 END, 0, 0
+        FROM processing_jobs;
+    UPDATE meetings
+        SET active_duration_ms = duration_ms,
+            ended_at_ms = CASE
+                WHEN status = 'completed' THEN start_time_ms + duration_ms
+                ELSE NULL
+            END;
+"#;
+
 pub(crate) struct MeetingRecordingPaths {
     pub(crate) directory: PathBuf,
     pub(crate) microphone: PathBuf,
     pub(crate) system: PathBuf,
 }
 
+#[cfg(test)]
 pub(crate) fn meeting_recording_paths(
     data_dir: &Path,
     meeting_id: &str,
 ) -> anyhow::Result<MeetingRecordingPaths> {
+    meeting_recording_paths_at(&data_dir.join("recordings"), meeting_id)
+}
+
+pub(crate) fn meeting_recording_paths_at(
+    recordings_dir: &Path,
+    meeting_id: &str,
+) -> anyhow::Result<MeetingRecordingPaths> {
     validate_meeting_id(meeting_id)?;
-    let recordings_dir = data_dir.join("recordings");
     let directory = recordings_dir.join(meeting_id);
-    if !directory.starts_with(&recordings_dir) {
+    if !directory.starts_with(recordings_dir) {
         anyhow::bail!("meeting path is outside the recordings directory");
     }
     Ok(MeetingRecordingPaths {
@@ -202,6 +483,18 @@ fn validate_meeting_id(meeting_id: &str) -> anyhow::Result<()> {
 }
 
 pub(crate) fn resolve_model_path(app: &tauri::AppHandle) -> Result<PathBuf> {
+    let paths = app
+        .state::<crate::storage_settings::StorageManager>()
+        .paths()?;
+    let model_name = Path::new(MODEL_RESOURCE)
+        .file_name()
+        .context("model resource has no file name")?;
+    let configured_path = paths.models.join(model_name);
+    if configured_path.is_file() {
+        validate_model_path(&configured_path)?;
+        return Ok(configured_path);
+    }
+
     let path = app
         .path()
         .resolve(MODEL_RESOURCE, tauri::path::BaseDirectory::Resource)
@@ -262,12 +555,209 @@ mod tests {
     #[test]
     fn sqlite_migrations_create_schema_and_indexes() {
         let db = Database::in_memory().expect("database");
-        assert_eq!(db.schema_version().expect("version"), 2);
+        assert_eq!(db.schema_version().expect("version"), 3);
         assert!(db.table_exists("meetings").expect("table"));
         assert!(
             db.index_exists("idx_transcript_segments_meeting_time")
                 .expect("index")
         );
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_schema_and_version() {
+        let mut connection = rusqlite::Connection::open_in_memory().expect("connection");
+        connection
+            .execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);")
+            .expect("migration table");
+
+        assert!(
+            Database::apply_migration(
+                &mut connection,
+                1,
+                "CREATE TABLE transient_table (id INTEGER); ALTER TABLE missing_table ADD COLUMN value TEXT;"
+            )
+            .is_err()
+        );
+
+        let transient_table_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='transient_table')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check rollback");
+        let version: i64 = connection
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read migration version");
+
+        assert!(!transient_table_exists);
+        assert_eq!(version, 0);
+    }
+
+    #[test]
+    fn m1_schema_migrates_v2_database_without_losing_meetings() {
+        let connection = rusqlite::Connection::open_in_memory().expect("connection");
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_migrations(version) VALUES (1), (2);
+                 CREATE TABLE meetings (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, start_time_ms INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL, mic_device TEXT NOT NULL, sys_device TEXT NOT NULL,
+                    status TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                    heartbeat_at_ms INTEGER
+                 );
+                 INSERT INTO meetings VALUES
+                    ('legacy-1', 'Old meeting', 10, 25, 'mic', 'sys', 'completed', 10, NULL);
+                 CREATE TABLE transcript_versions (
+                    id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                    reason TEXT NOT NULL, snapshot TEXT NOT NULL
+                 );
+                 CREATE TABLE speakers (
+                    id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, name TEXT NOT NULL
+                 );
+                 INSERT INTO speakers VALUES (3, 'legacy-1', 'Speaker A');
+                 CREATE TABLE audio_files (
+                    id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, source TEXT NOT NULL,
+                    path TEXT NOT NULL, size_bytes INTEGER NOT NULL, status TEXT NOT NULL
+                 );
+                 INSERT INTO audio_files VALUES
+                    (4, 'legacy-1', 'microphone', 'recordings/legacy-1/mic.wav', 12, 'available');
+                 CREATE TABLE transcript_segments (
+                    id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, start_ms INTEGER NOT NULL,
+                    end_ms INTEGER NOT NULL, speaker TEXT NOT NULL, text TEXT NOT NULL
+                 );
+                 INSERT INTO transcript_segments VALUES
+                    (5, 'legacy-1', 100, 250, 'Speaker A', 'legacy words');
+                 CREATE TABLE processing_jobs (
+                    id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, kind TEXT NOT NULL,
+                    status TEXT NOT NULL, error TEXT
+                 );
+                 INSERT INTO processing_jobs VALUES (6, 'legacy-1', 'transcribe', 'completed', NULL);",
+            )
+            .expect("legacy v2 schema");
+
+        let db = Database::from_connection(connection).expect("migrate v2 database");
+
+        assert_eq!(db.schema_version().expect("version"), 3);
+        assert_eq!(
+            db.meeting_status("legacy-1").expect("legacy meeting"),
+            Some("completed".to_string())
+        );
+        assert_eq!(
+            db.connection
+                .query_row("SELECT COUNT(*) FROM segments", [], |row| row
+                    .get::<_, i64>(0))
+                .expect("migrated segment count"),
+            1
+        );
+        assert_eq!(
+            db.connection
+                .query_row(
+                    "SELECT speaker_label || ':' || text FROM segments WHERE meeting_id='legacy-1'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .expect("migrated segment"),
+            "Speaker A:legacy words"
+        );
+        assert_eq!(
+            db.connection
+                .query_row("SELECT COUNT(*) FROM recording_sources", [], |row| row
+                    .get::<_, i64>(0))
+                .expect("migrated recording source count"),
+            1
+        );
+        assert_eq!(
+            db.connection
+                .query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE type='transcribe'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("migrated job count"),
+            1
+        );
+        for table in [
+            "recording_sources",
+            "capture_events",
+            "segments",
+            "projects",
+            "tags",
+            "meeting_tags",
+            "markers",
+            "jobs",
+            "settings",
+            "model_registry",
+        ] {
+            assert!(db.table_exists(table).expect("M1 table"));
+        }
+    }
+
+    #[test]
+    fn open_moves_legacy_database_to_prd_path_and_keeps_backup_and_source() {
+        let data_root =
+            std::env::temp_dir().join(format!("orca-legacy-db-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_root).expect("data root");
+        let legacy_path = data_root.join("orca.sqlite");
+        let connection = rusqlite::Connection::open(&legacy_path).expect("legacy database");
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_migrations(version) VALUES (1), (2);
+                 CREATE TABLE meetings (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, start_time_ms INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL, mic_device TEXT NOT NULL, sys_device TEXT NOT NULL,
+                    status TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                    heartbeat_at_ms INTEGER
+                 );
+                 INSERT INTO meetings VALUES
+                    ('legacy-2', 'Legacy', 10, 25, 'mic', 'sys', 'completed', 10, NULL);
+                 CREATE TABLE speakers (
+                    id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, name TEXT NOT NULL
+                 );
+                 CREATE TABLE audio_files (
+                    id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, source TEXT NOT NULL,
+                    path TEXT NOT NULL, size_bytes INTEGER NOT NULL, status TEXT NOT NULL
+                 );
+                 CREATE TABLE transcript_segments (
+                    id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, start_ms INTEGER NOT NULL,
+                    end_ms INTEGER NOT NULL, speaker TEXT NOT NULL, text TEXT NOT NULL
+                 );
+                 CREATE TABLE transcript_versions (
+                    id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                    reason TEXT NOT NULL, snapshot TEXT NOT NULL
+                 );
+                 CREATE TABLE processing_jobs (
+                    id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, kind TEXT NOT NULL,
+                    status TEXT NOT NULL, error TEXT
+                 );",
+            )
+            .expect("legacy v2 data");
+        drop(connection);
+
+        let db = Database::open(&data_root).expect("open migrated database");
+        let new_path = data_root.join("database").join("meetings.db");
+
+        assert!(new_path.is_file());
+        assert!(legacy_path.is_file());
+        assert_eq!(
+            db.meeting_status("legacy-2").expect("legacy meeting"),
+            Some("completed".to_string())
+        );
+        assert_eq!(
+            std::fs::read_dir(data_root.join("backups"))
+                .expect("backup directory")
+                .count(),
+            1
+        );
+
+        drop(db);
+        std::fs::remove_dir_all(data_root).expect("remove test root");
     }
 
     #[test]
@@ -293,6 +783,75 @@ mod tests {
         assert_eq!(
             db.meeting_status("m1").expect("status").as_deref(),
             Some("interrupted")
+        );
+    }
+
+    #[test]
+    fn storage_relocation_rewrites_only_absolute_paths_under_the_old_root() {
+        let mut db = Database::in_memory().expect("database");
+        let metadata = MeetingMetadata {
+            meeting_id: "meeting".into(),
+            title: "Meeting".into(),
+            start_time_ms: 1,
+            duration_ms: 0,
+            mic_device: "mic".into(),
+            sys_device: "system".into(),
+            status: "completed".into(),
+        };
+        db.upsert_meeting(&metadata).expect("meeting");
+        let source_root = std::path::PathBuf::from("C:\\OldOrca");
+        let destination_root = std::path::PathBuf::from("D:\\NewOrca");
+        let audio_path = source_root.join("recordings\\meeting\\mic.wav");
+        let external_path = std::path::PathBuf::from("E:\\External\\recording.wav");
+        db.connection
+            .execute(
+                "INSERT INTO audio_files(meeting_id, source, path, size_bytes, status)
+                 VALUES ('meeting', 'microphone', ?1, 10, 'available')",
+                [audio_path.to_string_lossy().as_ref()],
+            )
+            .expect("legacy audio file");
+        db.connection
+            .execute(
+                "INSERT INTO recording_sources(meeting_id, source, file_path)
+                 VALUES ('meeting', 'system', ?1), ('meeting', 'external', ?2)",
+                rusqlite::params![
+                    source_root
+                        .join("recordings\\meeting\\system.wav")
+                        .to_string_lossy()
+                        .as_ref(),
+                    external_path.to_string_lossy().as_ref()
+                ],
+            )
+            .expect("recording sources");
+
+        db.relocate_paths_under(&source_root, &destination_root)
+            .expect("relocate file references");
+
+        let migrated_audio_path: String = db
+            .connection
+            .query_row("SELECT path FROM audio_files", [], |row| row.get(0))
+            .expect("migrated audio path");
+        assert_eq!(
+            std::path::PathBuf::from(migrated_audio_path),
+            destination_root.join("recordings\\meeting\\mic.wav")
+        );
+        let migrated_sources: Vec<String> = db
+            .connection
+            .prepare("SELECT file_path FROM recording_sources ORDER BY source")
+            .expect("source query")
+            .query_map([], |row| row.get(0))
+            .expect("source rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("source paths");
+        assert_eq!(
+            migrated_sources,
+            vec![
+                external_path.to_string_lossy().into_owned(),
+                destination_root
+                    .join("recordings\\meeting\\system.wav")
+                    .to_string_lossy()
+                    .into_owned(),
+            ]
         );
     }
 

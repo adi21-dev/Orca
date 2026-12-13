@@ -1,8 +1,9 @@
 use crate::meetings;
 use crate::models::{AudioMessage, StreamState};
 use crate::storage::{
-    MIN_FREE_SPACE_BYTES, available_space, has_sufficient_space, meeting_recording_paths,
+    MIN_FREE_SPACE_BYTES, available_space, has_sufficient_space, meeting_recording_paths_at,
 };
+use crate::storage_settings::StorageManager;
 use crate::transcription;
 use anyhow::{Context, Result};
 use hound::{SampleFormat, WavSpec, WavWriter};
@@ -84,22 +85,22 @@ pub(crate) fn run_pipeline(
     // 1. STORAGE DIRECTORY
     // --------------------------------------------------
 
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .context("failed to resolve application data directory")?;
-    let paths = meeting_recording_paths(&data_dir, &meeting_id)?;
-    std::fs::create_dir_all(&paths.directory)?;
-    let free_space = available_space(&paths.directory)?;
+    let storage_paths = app.state::<StorageManager>().paths()?;
+    if !storage_paths.data_root.is_dir() {
+        anyhow::bail!("configured data directory is unavailable");
+    }
+    let recording_paths = meeting_recording_paths_at(&storage_paths.recordings, &meeting_id)?;
+    std::fs::create_dir_all(&recording_paths.directory)?;
+    let free_space = available_space(&recording_paths.directory)?;
     if !has_sufficient_space(free_space) {
         anyhow::bail!(
             "insufficient storage: {free_space} bytes available, {MIN_FREE_SPACE_BYTES} required"
         );
     }
 
-    meetings::initialize(&data_dir, &meeting_id, &mic_id, &sys_id)?;
-    let mic_path = paths.microphone;
-    let sys_path = paths.system;
+    meetings::initialize(&storage_paths, &meeting_id, &mic_id, &sys_id)?;
+    let mic_path = recording_paths.microphone;
+    let sys_path = recording_paths.system;
 
     // --------------------------------------------------
     // 2. INITIALIZE COM AND DEVICES
@@ -293,7 +294,7 @@ pub(crate) fn run_pipeline(
         while running.load(Ordering::SeqCst) {
             let now = std::time::Instant::now();
             if now.duration_since(last_heartbeat) >= Duration::from_secs(5) {
-                meetings::heartbeat(&data_dir, &meeting_id);
+                meetings::heartbeat(&storage_paths, &meeting_id);
                 last_heartbeat = now;
             }
             if sleep_gap_detected(last_tick, now) {
@@ -498,7 +499,7 @@ pub(crate) fn run_pipeline(
 
     let duration_ms = mic_state.time_ms.max(sys_state.time_ms);
 
-    meetings::update_status(&data_dir, &meeting_id, "completed", Some(duration_ms));
+    meetings::update_status(&storage_paths, &meeting_id, "completed", Some(duration_ms));
 
     tracing::info!("recording completed");
 

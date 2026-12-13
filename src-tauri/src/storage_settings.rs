@@ -1,0 +1,1269 @@
+use crate::storage::{Database, MIN_FREE_SPACE_BYTES, available_space, has_sufficient_space};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use ts_rs::TS;
+
+const SETTINGS_FILE: &str = "storage-settings.json";
+const MIGRATION_FILE: &str = "storage-migration.json";
+
+pub(crate) fn config_directory_outside_data_root(
+    app_config_dir: &Path,
+    data_root: &Path,
+) -> Result<PathBuf> {
+    if !app_config_dir.starts_with(data_root) {
+        return Ok(app_config_dir.to_path_buf());
+    }
+    let parent = data_root
+        .parent()
+        .context("data root has no parent directory")?;
+    let name = data_root
+        .file_name()
+        .context("data root has no directory name")?;
+    Ok(parent.join(format!("{}.config", name.to_string_lossy())))
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct StorageSettings {
+    pub(crate) data_root: PathBuf,
+    pub(crate) recordings_root: Option<PathBuf>,
+    pub(crate) models_root: Option<PathBuf>,
+}
+
+impl StorageSettings {
+    pub(crate) fn resolved_paths(&self) -> StoragePaths {
+        StoragePaths {
+            data_root: self.data_root.clone(),
+            database: self.data_root.join("database").join("meetings.db"),
+            recordings: self
+                .recordings_root
+                .clone()
+                .unwrap_or_else(|| self.data_root.join("recordings")),
+            transcripts: self.data_root.join("transcripts"),
+            models: self
+                .models_root
+                .clone()
+                .unwrap_or_else(|| self.data_root.join("models")),
+            trash: self.data_root.join("trash"),
+            backups: self.data_root.join("backups"),
+        }
+    }
+
+    fn to_dto(&self) -> StorageSettingsDto {
+        StorageSettingsDto {
+            data_root: self.data_root.to_string_lossy().into_owned(),
+            recordings_root: self
+                .recordings_root
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            models_root: self
+                .models_root
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+        }
+    }
+
+    fn from_dto(dto: StorageSettingsDto) -> Self {
+        Self {
+            data_root: PathBuf::from(dto.data_root),
+            recordings_root: dto.recordings_root.map(PathBuf::from),
+            models_root: dto.models_root.map(PathBuf::from),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
+#[ts(export, export_to = "../../src/api/bindings/StorageSettingsDto.ts")]
+pub(crate) struct StorageSettingsDto {
+    pub data_root: String,
+    pub recordings_root: Option<String>,
+    pub models_root: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(
+    rename_all = "snake_case",
+    export,
+    export_to = "../../src/api/bindings/StorageMigrationMode.ts"
+)]
+pub(crate) enum StorageMigrationMode {
+    Move,
+    Copy,
+    StartFresh,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(
+    rename_all = "snake_case",
+    export,
+    export_to = "../../src/api/bindings/StorageMigrationPhase.ts"
+)]
+pub(crate) enum StorageMigrationPhase {
+    Copying,
+    Verifying,
+    Switching,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
+#[ts(
+    export,
+    export_to = "../../src/api/bindings/StorageMigrationProgressDto.ts"
+)]
+pub(crate) struct StorageMigrationProgressDto {
+    pub completed_files: usize,
+    pub total_files: usize,
+    pub current_file: Option<String>,
+    pub phase: StorageMigrationPhase,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
+#[ts(
+    export,
+    export_to = "../../src/api/bindings/StorageMigrationStateDto.ts"
+)]
+pub(crate) struct StorageMigrationStateDto {
+    pub source_root: String,
+    pub destination_root: String,
+    pub mode: StorageMigrationMode,
+    pub verified: bool,
+    pub switched: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
+#[ts(
+    export,
+    export_to = "../../src/api/bindings/StorageLocationValidationDto.ts"
+)]
+pub(crate) struct StorageLocationValidationDto {
+    pub path: String,
+    pub available_bytes: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StoragePaths {
+    pub(crate) data_root: PathBuf,
+    pub(crate) database: PathBuf,
+    pub(crate) recordings: PathBuf,
+    pub(crate) transcripts: PathBuf,
+    pub(crate) models: PathBuf,
+    pub(crate) trash: PathBuf,
+    pub(crate) backups: PathBuf,
+}
+
+#[derive(Clone)]
+pub(crate) struct StorageManager {
+    settings_path: PathBuf,
+    migration_path: PathBuf,
+    settings: Arc<RwLock<StorageSettings>>,
+    operation_lock: Arc<RwLock<()>>,
+    active_recordings: Arc<AtomicUsize>,
+}
+
+pub(crate) struct RecordingStorageGuard {
+    active_recordings: Arc<AtomicUsize>,
+}
+
+impl Drop for RecordingStorageGuard {
+    fn drop(&mut self) {
+        self.active_recordings.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct MigrationManifest {
+    source_root: PathBuf,
+    destination_root: PathBuf,
+    mode: StorageMigrationMode,
+    copied_files: BTreeMap<String, String>,
+    verified: bool,
+    switched: bool,
+}
+
+impl StorageManager {
+    pub(crate) fn open(config_dir: &Path, default_data_root: &Path) -> Result<Self> {
+        fs::create_dir_all(config_dir).with_context(|| {
+            format!("failed to create config directory {}", config_dir.display())
+        })?;
+        let settings_path = config_dir.join(SETTINGS_FILE);
+        let settings = if settings_path.exists() {
+            let contents = fs::read(&settings_path)
+                .with_context(|| format!("failed to read {}", settings_path.display()))?;
+            serde_json::from_slice(&contents)
+                .with_context(|| format!("failed to parse {}", settings_path.display()))?
+        } else {
+            fs::create_dir_all(default_data_root).with_context(|| {
+                format!(
+                    "failed to create default data directory {}",
+                    default_data_root.display()
+                )
+            })?;
+            StorageSettings {
+                data_root: default_data_root.to_path_buf(),
+                recordings_root: None,
+                models_root: None,
+            }
+        };
+        Ok(Self {
+            settings_path,
+            migration_path: config_dir.join(MIGRATION_FILE),
+            settings: Arc::new(RwLock::new(settings)),
+            operation_lock: Arc::new(RwLock::new(())),
+            active_recordings: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    pub(crate) fn settings(&self) -> Result<StorageSettings> {
+        self.settings
+            .read()
+            .map(|settings| settings.clone())
+            .map_err(|_| anyhow::anyhow!("storage settings lock is poisoned"))
+    }
+
+    pub(crate) fn settings_dto(&self) -> Result<StorageSettingsDto> {
+        Ok(self.settings()?.to_dto())
+    }
+
+    pub(crate) fn paths(&self) -> Result<StoragePaths> {
+        Ok(self.settings()?.resolved_paths())
+    }
+
+    pub(crate) fn begin_recording(&self) -> Result<RecordingStorageGuard> {
+        let _operation = self
+            .operation_lock
+            .try_read()
+            .map_err(|_| anyhow::anyhow!("storage migration is in progress"))?;
+        self.active_recordings.fetch_add(1, Ordering::SeqCst);
+        Ok(RecordingStorageGuard {
+            active_recordings: self.active_recordings.clone(),
+        })
+    }
+
+    pub(crate) fn update_overrides(&self, dto: StorageSettingsDto) -> Result<StorageSettingsDto> {
+        let _operation = self
+            .operation_lock
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("another storage operation is in progress"))?;
+        if self.active_recordings.load(Ordering::SeqCst) != 0 {
+            anyhow::bail!("storage settings cannot be changed while a recording is active");
+        }
+        let current = self.settings()?;
+        let requested = StorageSettings::from_dto(dto);
+        if requested.data_root != current.data_root {
+            anyhow::bail!("data root changes require a storage migration");
+        }
+        self.set_settings_unlocked(requested)?;
+        self.settings_dto()
+    }
+
+    fn set_settings_unlocked(&self, settings: StorageSettings) -> Result<()> {
+        validate_settings(&settings)?;
+        persist_json(&self.settings_path, &settings)?;
+        let mut current = self
+            .settings
+            .write()
+            .map_err(|_| anyhow::anyhow!("storage settings lock is poisoned"))?;
+        *current = settings;
+        Ok(())
+    }
+
+    pub(crate) fn migration_state(&self) -> Result<Option<StorageMigrationStateDto>> {
+        if !self.migration_path.exists() {
+            return Ok(None);
+        }
+        let mut manifest = self.read_manifest()?;
+        if manifest.verified
+            && !manifest.switched
+            && self.settings()?.data_root.canonicalize()? == manifest.destination_root
+        {
+            manifest.switched = true;
+            persist_json(&self.migration_path, &manifest)?;
+        }
+        Ok(Some(StorageMigrationStateDto {
+            source_root: manifest.source_root.to_string_lossy().into_owned(),
+            destination_root: manifest.destination_root.to_string_lossy().into_owned(),
+            mode: manifest.mode,
+            verified: manifest.verified,
+            switched: manifest.switched,
+        }))
+    }
+
+    pub(crate) fn migrate_data_root<F>(
+        &self,
+        destination: &Path,
+        mode: StorageMigrationMode,
+        mut report_progress: F,
+    ) -> Result<StorageSettingsDto>
+    where
+        F: FnMut(StorageMigrationProgressDto) -> Result<()>,
+    {
+        let _operation = self
+            .operation_lock
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("another storage operation is in progress"))?;
+
+        let current = self.settings()?;
+        if self.active_recordings.load(Ordering::SeqCst) != 0 {
+            anyhow::bail!("storage cannot be changed while a recording is active");
+        }
+        validate_storage_directory(destination)?;
+        let destination_root = destination
+            .canonicalize()
+            .context("destination data root is unavailable")?;
+        if mode == StorageMigrationMode::StartFresh {
+            let overlaps_current = current.data_root.canonicalize().is_ok_and(|current_root| {
+                current_root == destination_root
+                    || current_root.starts_with(&destination_root)
+                    || destination_root.starts_with(&current_root)
+            });
+            if overlaps_current || !directory_is_empty(&destination_root)? {
+                anyhow::bail!("start-fresh destination must be a different empty directory");
+            }
+            if self.migration_path.exists() {
+                let manifest = self.read_manifest()?;
+                if !manifest.verified {
+                    anyhow::bail!("finish or resume the incomplete storage migration first");
+                }
+                fs::remove_file(&self.migration_path)
+                    .context("failed to clear completed migration state before starting fresh")?;
+            }
+            let mut settings = current;
+            settings.data_root = destination.to_path_buf();
+            self.activate_data_root(settings)?;
+            return self.settings_dto();
+        }
+        let current_root = current
+            .data_root
+            .canonicalize()
+            .context("current data root is unavailable")?;
+        let existing_manifest = if self.migration_path.exists() {
+            Some(self.read_manifest()?)
+        } else {
+            None
+        };
+        if let Some(mut manifest) = existing_manifest.clone()
+            && manifest.verified
+            && !manifest.switched
+            && current_root == manifest.destination_root
+            && destination_root == manifest.destination_root
+            && mode == manifest.mode
+        {
+            manifest.switched = true;
+            persist_json(&self.migration_path, &manifest)?;
+            return self.settings_dto();
+        }
+        if let Some(manifest) = existing_manifest.as_ref()
+            && manifest.verified
+            && manifest.switched
+            && current_root == manifest.destination_root
+            && destination_root == manifest.destination_root
+            && mode == manifest.mode
+        {
+            return self.settings_dto();
+        }
+        let source_root = current_root.clone();
+        if source_root == destination_root
+            || source_root.starts_with(&destination_root)
+            || destination_root.starts_with(&source_root)
+        {
+            anyhow::bail!("source and destination storage roots must be separate directories");
+        }
+
+        let mut manifest = if let Some(existing) = existing_manifest {
+            if existing.verified && existing.switched && current_root == existing.destination_root {
+                if existing.mode == StorageMigrationMode::Move && existing.source_root.exists() {
+                    anyhow::bail!("confirm cleanup of the previous Move before another migration");
+                }
+                self.new_manifest(source_root.clone(), destination_root.clone(), mode)?
+            } else if existing.source_root != source_root
+                || existing.destination_root != destination_root
+                || existing.mode != mode
+            {
+                anyhow::bail!("a different storage migration is incomplete");
+            } else {
+                existing
+            }
+        } else {
+            self.new_manifest(source_root.clone(), destination_root.clone(), mode)?
+        };
+
+        let source_database = Database::open(&source_root)?;
+        source_database.checkpoint()?;
+        drop(source_database);
+        let files = collect_files(&source_root)?;
+        let source_files = files
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<BTreeSet<_>>();
+        remove_temporary_files(&destination_root)?;
+        for destination_file in collect_files(&destination_root)? {
+            let relative = destination_file.to_string_lossy().into_owned();
+            if !source_files.contains(&relative) {
+                anyhow::bail!("destination contains files not present in the source");
+            }
+        }
+
+        let total_files = files.len();
+        let mut required_bytes = 0u64;
+        for relative in &files {
+            let source = source_root.join(relative);
+            let destination = destination_root.join(relative);
+            let source_checksum = checksum_file(&source)?;
+            let destination_is_current = destination.is_file()
+                && checksum_file(&destination)
+                    .map(|checksum| checksum == source_checksum)
+                    .unwrap_or(false);
+            if !destination_is_current {
+                required_bytes = required_bytes.saturating_add(fs::metadata(source)?.len());
+            }
+        }
+        if available_space(&destination_root)? < required_bytes {
+            anyhow::bail!("destination does not have enough free space for this migration");
+        }
+
+        if !manifest.verified {
+            for (index, relative) in files.iter().enumerate() {
+                let source = source_root.join(relative);
+                let destination = destination_root.join(relative);
+                let checksum = checksum_file(&source)?;
+                let already_copied = manifest
+                    .copied_files
+                    .get(&relative.to_string_lossy().to_string())
+                    == Some(&checksum)
+                    && destination.is_file()
+                    && checksum_file(&destination).ok().as_ref() == Some(&checksum);
+                if !already_copied {
+                    copy_file_verified(&source, &destination, &checksum)?;
+                    manifest
+                        .copied_files
+                        .insert(relative.to_string_lossy().into_owned(), checksum);
+                    persist_json(&self.migration_path, &manifest)?;
+                }
+                report_progress(StorageMigrationProgressDto {
+                    completed_files: index + 1,
+                    total_files,
+                    current_file: Some(relative.to_string_lossy().into_owned()),
+                    phase: StorageMigrationPhase::Copying,
+                })?;
+            }
+        }
+
+        report_progress(StorageMigrationProgressDto {
+            completed_files: total_files,
+            total_files,
+            current_file: None,
+            phase: StorageMigrationPhase::Verifying,
+        })?;
+        if !manifest.verified {
+            verify_manifest_files(&source_root, &destination_root, &manifest)?;
+            manifest.verified = true;
+            persist_json(&self.migration_path, &manifest)?;
+        }
+        let mut destination_database = Database::open(&destination_root)?;
+        destination_database.relocate_paths_under(&source_root, &destination_root)?;
+        destination_database.checkpoint()?;
+        drop(destination_database);
+
+        report_progress(StorageMigrationProgressDto {
+            completed_files: total_files,
+            total_files,
+            current_file: None,
+            phase: StorageMigrationPhase::Switching,
+        })?;
+        let recordings_root =
+            rebase_storage_root(current.recordings_root.as_ref(), &source_root, destination)?;
+        let models_root =
+            rebase_storage_root(current.models_root.as_ref(), &source_root, destination)?;
+        let mut settings = current;
+        settings.data_root = destination.to_path_buf();
+        settings.recordings_root = recordings_root;
+        settings.models_root = models_root;
+        self.activate_data_root(settings)?;
+        manifest.switched = true;
+        persist_json(&self.migration_path, &manifest)?;
+        self.settings_dto()
+    }
+
+    pub(crate) fn confirm_move_cleanup(&self) -> Result<()> {
+        let _operation = self
+            .operation_lock
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("another storage operation is in progress"))?;
+        let manifest = self.read_manifest()?;
+        if self.active_recordings.load(Ordering::SeqCst) != 0 {
+            anyhow::bail!("storage cleanup is unavailable while a recording is active");
+        }
+        if manifest.mode != StorageMigrationMode::Move || !manifest.verified || !manifest.switched {
+            anyhow::bail!("no verified Move migration is ready for source cleanup");
+        }
+        let current_root = self.settings()?.data_root.canonicalize()?;
+        if current_root != manifest.destination_root {
+            anyhow::bail!("active storage root no longer matches the verified destination");
+        }
+        if manifest.source_root.exists() {
+            let config_dir = self
+                .settings_path
+                .parent()
+                .context("storage settings path has no parent")?
+                .canonicalize()?;
+            if config_dir.starts_with(&manifest.source_root) {
+                anyhow::bail!("refusing to delete the directory containing storage settings");
+            }
+            let source_files = collect_files(&manifest.source_root)?
+                .into_iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<BTreeSet<_>>();
+            let migrated_files = manifest
+                .copied_files
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if source_files != migrated_files {
+                anyhow::bail!("source contents changed after migration; cleanup was not performed");
+            }
+            let database_file = Path::new("database").join("meetings.db");
+            for (relative, checksum) in &manifest.copied_files {
+                let source = manifest.source_root.join(relative);
+                if !source.is_file() || checksum_file(&source)? != *checksum {
+                    anyhow::bail!("source changed after migration; cleanup was not performed");
+                }
+                let destination = manifest.destination_root.join(relative);
+                if !destination.is_file()
+                    || (Path::new(relative) != database_file
+                        && checksum_file(&destination)? != *checksum)
+                {
+                    anyhow::bail!("destination verification failed; cleanup was not performed");
+                }
+            }
+            fs::remove_dir_all(&manifest.source_root)
+                .context("failed to remove the verified source storage directory")?;
+        }
+        fs::remove_file(&self.migration_path)
+            .context("failed to clear completed storage migration state")?;
+        Ok(())
+    }
+
+    fn activate_data_root(&self, settings: StorageSettings) -> Result<()> {
+        validate_settings(&settings)?;
+        create_storage_layout(&settings.resolved_paths())?;
+        let database = Database::open(&settings.data_root)?;
+        database.checkpoint()?;
+        self.set_settings_unlocked(settings)
+    }
+
+    fn new_manifest(
+        &self,
+        source_root: PathBuf,
+        destination_root: PathBuf,
+        mode: StorageMigrationMode,
+    ) -> Result<MigrationManifest> {
+        if !directory_is_empty(&destination_root)? {
+            anyhow::bail!("migration destination must be empty to prevent overwriting data");
+        }
+        let manifest = MigrationManifest {
+            source_root,
+            destination_root,
+            mode,
+            copied_files: BTreeMap::new(),
+            verified: false,
+            switched: false,
+        };
+        persist_json(&self.migration_path, &manifest)?;
+        Ok(manifest)
+    }
+
+    fn read_manifest(&self) -> Result<MigrationManifest> {
+        let contents = fs::read(&self.migration_path)
+            .with_context(|| format!("failed to read {}", self.migration_path.display()))?;
+        serde_json::from_slice(&contents)
+            .with_context(|| format!("failed to parse {}", self.migration_path.display()))
+    }
+}
+
+fn validate_settings(settings: &StorageSettings) -> Result<()> {
+    validate_storage_directory(&settings.data_root)?;
+    if let Some(recordings_root) = &settings.recordings_root {
+        validate_storage_directory(recordings_root)?;
+    }
+    if let Some(models_root) = &settings.models_root {
+        validate_storage_directory(models_root)?;
+    }
+    Ok(())
+}
+
+fn rebase_storage_root(
+    root: Option<&PathBuf>,
+    source_root: &Path,
+    destination_root: &Path,
+) -> Result<Option<PathBuf>> {
+    root.map(|root| {
+        let canonical_root = root.canonicalize().with_context(|| {
+            format!("configured storage root is unavailable: {}", root.display())
+        })?;
+        Ok(canonical_root
+            .strip_prefix(source_root)
+            .map(|relative| destination_root.join(relative))
+            .unwrap_or_else(|_| root.clone()))
+    })
+    .transpose()
+}
+
+fn validate_storage_directory(path: &Path) -> Result<()> {
+    if !path.is_absolute() {
+        anyhow::bail!("storage directory must be an absolute path");
+    }
+    if !path.is_dir() {
+        anyhow::bail!("storage directory does not exist: {}", path.display());
+    }
+    let available = available_space(path)?;
+    if !has_sufficient_space(available) {
+        anyhow::bail!(
+            "storage directory has {available} bytes free; at least {MIN_FREE_SPACE_BYTES} are required"
+        );
+    }
+    let probe_path = path.join(format!(".orca-write-test-{}", uuid::Uuid::new_v4()));
+    let probe = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+        .with_context(|| format!("storage directory is not writable: {}", path.display()))?;
+    probe.sync_all()?;
+    drop(probe);
+    fs::remove_file(probe_path)?;
+    Ok(())
+}
+
+pub(crate) fn validate_storage_location(path: &Path) -> Result<StorageLocationValidationDto> {
+    validate_storage_directory(path)?;
+    let warnings = storage_location_warnings(path);
+    Ok(StorageLocationValidationDto {
+        path: path.to_string_lossy().into_owned(),
+        available_bytes: available_space(path)?.to_string(),
+        warnings,
+    })
+}
+
+#[cfg(windows)]
+fn storage_location_warnings(path: &Path) -> Vec<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_REMOTE: u32 = 4;
+
+    let input: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut volume = [0u16; 32_768];
+    // Windows requires GetVolumePathNameW to resolve the volume for a directory path.
+    let resolved =
+        unsafe { GetVolumePathNameW(input.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) };
+    if resolved == 0 {
+        return vec!["Could not determine the drive type for this location.".to_string()];
+    }
+
+    // The drive type is needed to warn before placing data on removable or remote storage.
+    match unsafe { GetDriveTypeW(volume.as_ptr()) } {
+        DRIVE_REMOVABLE => {
+            vec!["This location is on removable storage and may become unavailable.".to_string()]
+        }
+        DRIVE_REMOTE => vec![
+            "This location is on a network drive and may be slower or unavailable offline."
+                .to_string(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(not(windows))]
+fn storage_location_warnings(_path: &Path) -> Vec<String> {
+    Vec::new()
+}
+
+fn create_storage_layout(paths: &StoragePaths) -> Result<()> {
+    for path in [
+        &paths.data_root,
+        &paths.recordings,
+        &paths.transcripts,
+        &paths.models,
+        &paths.trash,
+        &paths.backups,
+        paths
+            .database
+            .parent()
+            .context("database path has no parent")?,
+    ] {
+        fs::create_dir_all(path)
+            .with_context(|| format!("failed to create storage directory {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn directory_is_empty(path: &Path) -> Result<bool> {
+    Ok(fs::read_dir(path)?.next().is_none())
+}
+
+fn collect_files(root: &Path) -> Result<Vec<PathBuf>> {
+    fn visit(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                anyhow::bail!("symbolic links are not supported in storage migration");
+            }
+            if metadata.is_dir() {
+                visit(root, &path, files)?;
+            } else if metadata.is_file() {
+                files.push(path.strip_prefix(root)?.to_path_buf());
+            } else {
+                anyhow::bail!("unsupported filesystem entry in storage migration");
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    visit(root, root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+fn remove_temporary_files(root: &Path) -> Result<()> {
+    for relative in collect_files(root)? {
+        if relative
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(".orca-migrate-tmp"))
+        {
+            fs::remove_file(root.join(relative))?;
+        }
+    }
+    Ok(())
+}
+
+fn checksum_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn copy_file_verified(source: &Path, destination: &Path, checksum: &str) -> Result<()> {
+    let parent = destination
+        .parent()
+        .context("destination file has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let temporary = destination.with_file_name(format!(
+        "{}.orca-migrate-tmp",
+        destination
+            .file_name()
+            .context("destination file has no name")?
+            .to_string_lossy()
+    ));
+    let mut input = File::open(source)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temporary)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    drop(output);
+    if checksum_file(&temporary)? != checksum {
+        fs::remove_file(&temporary)?;
+        anyhow::bail!("copied file checksum did not match the source");
+    }
+    if destination.exists() {
+        fs::remove_file(destination)?;
+    }
+    fs::rename(&temporary, destination)?;
+    Ok(())
+}
+
+fn verify_manifest_files(
+    source_root: &Path,
+    destination_root: &Path,
+    manifest: &MigrationManifest,
+) -> Result<()> {
+    for (relative, checksum) in &manifest.copied_files {
+        let source = source_root.join(relative);
+        let destination = destination_root.join(relative);
+        if checksum_file(&source)? != *checksum || checksum_file(&destination)? != *checksum {
+            anyhow::bail!("storage migration checksum verification failed");
+        }
+    }
+    Ok(())
+}
+
+fn persist_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let temporary_path = path.with_file_name(format!(
+        "{}.{}.tmp",
+        path.file_name()
+            .context("settings path has no file name")?
+            .to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let write_result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        atomic_replace(&temporary_path, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary_path);
+    }
+    write_result
+}
+
+#[cfg(windows)]
+fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
+    let destination: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
+    // Windows rename does not replace an existing file atomically through std::fs::rename.
+    let replaced = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if replaced == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to atomically replace storage settings");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
+    fs::rename(source, destination).context("failed to atomically replace storage settings")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        StorageManager, StorageMigrationMode, StorageSettingsDto,
+        config_directory_outside_data_root,
+    };
+    use std::path::PathBuf;
+
+    fn test_directory(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("orca-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn defaults_use_the_legacy_root_and_resolve_the_prd_layout() {
+        let config_dir = test_directory("config");
+        let legacy_root = test_directory("legacy");
+        std::fs::create_dir_all(&legacy_root).expect("legacy root");
+
+        let manager = StorageManager::open(&config_dir, &legacy_root).expect("storage manager");
+        let settings = manager.settings().expect("settings");
+        let paths = settings.resolved_paths();
+
+        assert_eq!(paths.data_root, legacy_root);
+        assert_eq!(
+            paths.database,
+            paths.data_root.join("database").join("meetings.db")
+        );
+        assert_eq!(paths.recordings, paths.data_root.join("recordings"));
+        assert_eq!(paths.models, paths.data_root.join("models"));
+
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        std::fs::remove_dir_all(paths.data_root).expect("remove legacy root");
+    }
+
+    #[test]
+    fn storage_settings_directory_stays_outside_a_shared_data_root() {
+        let parent = test_directory("config-parent");
+        let data_root = parent.join("orca");
+
+        let config_dir = config_directory_outside_data_root(&data_root, &data_root)
+            .expect("separate config directory");
+
+        assert_eq!(config_dir, parent.join("orca.config"));
+        assert!(!config_dir.starts_with(&data_root));
+    }
+
+    #[test]
+    fn separate_recording_and_model_roots_persist_across_restart() {
+        let config_dir = test_directory("config");
+        let data_root = test_directory("data");
+        let recordings_root = test_directory("recordings");
+        let models_root = test_directory("models");
+        for path in [&data_root, &recordings_root, &models_root] {
+            std::fs::create_dir_all(path).expect("create storage root");
+        }
+
+        let manager = StorageManager::open(&config_dir, &data_root).expect("storage manager");
+        manager
+            .update_overrides(StorageSettingsDto {
+                data_root: data_root.to_string_lossy().into_owned(),
+                recordings_root: Some(recordings_root.to_string_lossy().into_owned()),
+                models_root: Some(models_root.to_string_lossy().into_owned()),
+            })
+            .expect("save settings");
+
+        let reopened = StorageManager::open(&config_dir, &data_root).expect("reopen settings");
+        let settings = reopened.settings().expect("settings");
+        let paths = settings.resolved_paths();
+
+        assert_eq!(paths.recordings, recordings_root);
+        assert_eq!(paths.models, models_root);
+
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        for path in [&data_root, &recordings_root, &models_root] {
+            std::fs::remove_dir_all(path).expect("remove storage root");
+        }
+    }
+
+    #[test]
+    fn replacing_existing_storage_settings_updates_the_active_root() {
+        let config_dir = test_directory("config");
+        let data_root = test_directory("data");
+        let first_models_root = test_directory("first-models");
+        let second_models_root = test_directory("second-models");
+        for path in [&data_root, &first_models_root, &second_models_root] {
+            std::fs::create_dir_all(path).expect("create storage root");
+        }
+
+        let manager = StorageManager::open(&config_dir, &data_root).expect("storage manager");
+        manager
+            .update_overrides(StorageSettingsDto {
+                data_root: data_root.to_string_lossy().into_owned(),
+                recordings_root: None,
+                models_root: Some(first_models_root.to_string_lossy().into_owned()),
+            })
+            .expect("write initial settings");
+        manager
+            .update_overrides(StorageSettingsDto {
+                data_root: data_root.to_string_lossy().into_owned(),
+                recordings_root: None,
+                models_root: Some(second_models_root.to_string_lossy().into_owned()),
+            })
+            .expect("replace settings");
+
+        let reopened = StorageManager::open(&config_dir, &data_root).expect("reopen settings");
+        assert_eq!(
+            reopened.settings().expect("settings").models_root,
+            Some(second_models_root.clone())
+        );
+
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        for path in [&data_root, &first_models_root, &second_models_root] {
+            std::fs::remove_dir_all(path).expect("remove storage root");
+        }
+    }
+
+    #[test]
+    fn unavailable_destination_does_not_replace_active_settings() {
+        let config_dir = test_directory("config");
+        let data_root = test_directory("data");
+        std::fs::create_dir_all(&data_root).expect("data root");
+
+        let manager = StorageManager::open(&config_dir, &data_root).expect("storage manager");
+        let unavailable = test_directory("missing");
+        assert!(
+            manager
+                .update_overrides(StorageSettingsDto {
+                    data_root: data_root.to_string_lossy().into_owned(),
+                    recordings_root: None,
+                    models_root: Some(unavailable.to_string_lossy().into_owned()),
+                })
+                .is_err()
+        );
+        assert_eq!(
+            manager.settings().expect("current settings").data_root,
+            data_root
+        );
+
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        std::fs::remove_dir_all(data_root).expect("remove data root");
+    }
+
+    #[test]
+    fn storage_overrides_cannot_change_while_a_recording_is_active() {
+        let config_dir = test_directory("config");
+        let data_root = test_directory("data");
+        let models_root = test_directory("models");
+        for path in [&data_root, &models_root] {
+            std::fs::create_dir_all(path).expect("create storage root");
+        }
+
+        let manager = StorageManager::open(&config_dir, &data_root).expect("storage manager");
+        let recording = manager.begin_recording().expect("recording storage lease");
+
+        assert!(
+            manager
+                .update_overrides(StorageSettingsDto {
+                    data_root: data_root.to_string_lossy().into_owned(),
+                    recordings_root: None,
+                    models_root: Some(models_root.to_string_lossy().into_owned()),
+                })
+                .is_err()
+        );
+        assert_eq!(manager.settings().expect("settings").models_root, None);
+
+        drop(recording);
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        for path in [&data_root, &models_root] {
+            std::fs::remove_dir_all(path).expect("remove storage root");
+        }
+    }
+
+    #[test]
+    fn migration_resumes_after_interruption_and_switches_only_after_verification() {
+        let config_dir = test_directory("config");
+        let source_root = test_directory("source");
+        let destination_root = test_directory("destination");
+        std::fs::create_dir_all(&source_root).expect("source");
+        std::fs::create_dir_all(&destination_root).expect("destination");
+        std::fs::write(source_root.join("one.txt"), "first file").expect("first source file");
+        std::fs::write(source_root.join("two.txt"), "second file").expect("second source file");
+        let manager = StorageManager::open(&config_dir, &source_root).expect("storage manager");
+
+        let mut reports = 0;
+        let interrupted =
+            manager.migrate_data_root(&destination_root, StorageMigrationMode::Copy, |_| {
+                reports += 1;
+                if reports == 1 {
+                    anyhow::bail!("simulated interruption");
+                }
+                Ok(())
+            });
+        assert!(interrupted.is_err());
+        assert_eq!(manager.settings().expect("settings").data_root, source_root);
+        std::fs::write(destination_root.join("one.txt"), "corrupted copy")
+            .expect("corrupt partial copy");
+
+        let restarted = StorageManager::open(&config_dir, &source_root).expect("reopen manager");
+        restarted
+            .migrate_data_root(&destination_root, StorageMigrationMode::Copy, |_| Ok(()))
+            .expect("resume migration");
+
+        assert_eq!(
+            restarted
+                .settings()
+                .expect("settings")
+                .data_root
+                .canonicalize()
+                .expect("canonical destination"),
+            destination_root
+                .canonicalize()
+                .expect("canonical destination")
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination_root.join("one.txt")).expect("first copy"),
+            "first file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(source_root.join("two.txt")).expect("source preserved"),
+            "second file"
+        );
+
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        std::fs::remove_dir_all(source_root).expect("remove source");
+        std::fs::remove_dir_all(destination_root).expect("remove destination");
+    }
+
+    #[test]
+    fn move_keeps_the_source_until_explicit_verified_cleanup() {
+        let config_dir = test_directory("config");
+        let source_root = test_directory("source");
+        let destination_root = test_directory("destination");
+        std::fs::create_dir_all(&source_root).expect("source");
+        std::fs::create_dir_all(&destination_root).expect("destination");
+        std::fs::write(source_root.join("keep.txt"), "preserve until confirmed")
+            .expect("source file");
+        let legacy_recording = source_root.join("recordings").join("legacy-1");
+        std::fs::create_dir_all(&legacy_recording).expect("legacy recording directory");
+        std::fs::write(
+            legacy_recording.join("recording_metadata.json"),
+            r#"{"meeting_id":"legacy-1","status":"completed"}"#,
+        )
+        .expect("legacy recording metadata");
+        std::fs::write(
+            legacy_recording.join("microphone-legacy-1.wav"),
+            [1u8, 2, 3, 4],
+        )
+        .expect("legacy WAV");
+        let manager = StorageManager::open(&config_dir, &source_root).expect("storage manager");
+
+        manager
+            .migrate_data_root(&destination_root, StorageMigrationMode::Move, |_| Ok(()))
+            .expect("copy and switch");
+        assert!(source_root.join("keep.txt").is_file());
+        assert_eq!(
+            std::fs::read_to_string(destination_root.join("keep.txt")).expect("destination file"),
+            "preserve until confirmed"
+        );
+        assert_eq!(
+            std::fs::read(
+                destination_root
+                    .join("recordings")
+                    .join("legacy-1")
+                    .join("microphone-legacy-1.wav"),
+            )
+            .expect("copied legacy WAV"),
+            [1u8, 2, 3, 4]
+        );
+
+        std::fs::write(source_root.join("added-after-migration.txt"), "keep me")
+            .expect("post-migration source file");
+        assert!(manager.confirm_move_cleanup().is_err());
+        assert!(source_root.join("added-after-migration.txt").is_file());
+        std::fs::remove_file(source_root.join("added-after-migration.txt"))
+            .expect("remove post-migration source file");
+
+        manager.confirm_move_cleanup().expect("confirmed cleanup");
+        assert!(!source_root.exists());
+        assert!(destination_root.join("keep.txt").is_file());
+
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        std::fs::remove_dir_all(destination_root).expect("remove destination");
+    }
+
+    #[test]
+    fn move_rebases_custom_roots_nested_under_the_data_root() {
+        let config_dir = test_directory("config");
+        let source_root = test_directory("source");
+        let destination_root = test_directory("destination");
+        let recordings_root = source_root.join("custom-recordings");
+        std::fs::create_dir_all(&recordings_root).expect("recordings root");
+        std::fs::create_dir_all(&destination_root).expect("destination");
+        std::fs::write(recordings_root.join("meeting.wav"), [1u8, 2, 3]).expect("recording file");
+        crate::storage::Database::open(&source_root).expect("source database");
+
+        let manager = StorageManager::open(&config_dir, &source_root).expect("storage manager");
+        manager
+            .update_overrides(StorageSettingsDto {
+                data_root: source_root.to_string_lossy().into_owned(),
+                recordings_root: Some(recordings_root.to_string_lossy().into_owned()),
+                models_root: None,
+            })
+            .expect("set custom recordings root");
+
+        manager
+            .migrate_data_root(&destination_root, StorageMigrationMode::Move, |_| Ok(()))
+            .expect("move data root");
+        assert_eq!(
+            manager.settings().expect("settings").recordings_root,
+            Some(destination_root.join("custom-recordings"))
+        );
+        assert_eq!(
+            std::fs::read(
+                destination_root
+                    .join("custom-recordings")
+                    .join("meeting.wav")
+            )
+            .expect("migrated recording"),
+            [1u8, 2, 3]
+        );
+
+        manager.confirm_move_cleanup().expect("clean old data root");
+        assert!(!source_root.exists());
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        std::fs::remove_dir_all(destination_root).expect("remove destination");
+    }
+
+    #[test]
+    fn migration_is_rejected_while_a_recording_holds_the_storage_root() {
+        let config_dir = test_directory("config");
+        let source_root = test_directory("source");
+        let destination_root = test_directory("destination");
+        std::fs::create_dir_all(&source_root).expect("source");
+        std::fs::create_dir_all(&destination_root).expect("destination");
+        let manager = StorageManager::open(&config_dir, &source_root).expect("storage manager");
+        let recording = manager.begin_recording().expect("recording storage lease");
+
+        assert!(
+            manager
+                .migrate_data_root(&destination_root, StorageMigrationMode::Copy, |_| Ok(()))
+                .is_err()
+        );
+        drop(recording);
+        manager
+            .migrate_data_root(&destination_root, StorageMigrationMode::Copy, |_| Ok(()))
+            .expect("migration after recording");
+
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        std::fs::remove_dir_all(source_root).expect("remove source");
+        std::fs::remove_dir_all(destination_root).expect("remove destination");
+    }
+
+    #[test]
+    fn start_fresh_refuses_to_switch_to_a_nonempty_destination() {
+        let config_dir = test_directory("config");
+        let source_root = test_directory("source");
+        let destination_root = test_directory("destination");
+        std::fs::create_dir_all(&source_root).expect("source");
+        std::fs::create_dir_all(&destination_root).expect("destination");
+        std::fs::write(destination_root.join("keep.txt"), "keep").expect("destination file");
+        let manager = StorageManager::open(&config_dir, &source_root).expect("storage manager");
+
+        assert!(
+            manager
+                .migrate_data_root(&destination_root, StorageMigrationMode::StartFresh, |_| {
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(manager.settings().expect("settings").data_root, source_root);
+        assert_eq!(
+            std::fs::read_to_string(destination_root.join("keep.txt")).expect("preserved file"),
+            "keep"
+        );
+
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        std::fs::remove_dir_all(source_root).expect("remove source");
+        std::fs::remove_dir_all(destination_root).expect("remove destination");
+    }
+
+    #[test]
+    fn update_overrides_rejects_direct_data_root_switches() {
+        let config_dir = test_directory("config");
+        let source_root = test_directory("source");
+        let destination_root = test_directory("destination");
+        std::fs::create_dir_all(&source_root).expect("source");
+        std::fs::create_dir_all(&destination_root).expect("destination");
+        let manager = StorageManager::open(&config_dir, &source_root).expect("storage manager");
+
+        assert!(
+            manager
+                .update_overrides(StorageSettingsDto {
+                    data_root: destination_root.to_string_lossy().into_owned(),
+                    recordings_root: None,
+                    models_root: None,
+                })
+                .is_err()
+        );
+        assert_eq!(manager.settings().expect("settings").data_root, source_root);
+
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        std::fs::remove_dir_all(source_root).expect("remove source");
+        std::fs::remove_dir_all(destination_root).expect("remove destination");
+    }
+}

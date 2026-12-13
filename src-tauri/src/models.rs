@@ -1,14 +1,18 @@
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/api/bindings/AudioDevice.ts")]
 pub(crate) struct AudioDevice {
     pub id: String,
     pub name: String,
     pub is_default: bool,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, TS)]
+#[ts(export, export_to = "../../src/api/bindings/TranscriptEvent.ts")]
 pub(crate) struct TranscriptEvent {
+    #[ts(type = "number")]
     pub time_ms: u64,
     pub source: String,
     pub speaker: String,

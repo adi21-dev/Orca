@@ -1,6 +1,12 @@
 use crate::errors::{CommandError, ErrorCode};
 use crate::meetings;
 use crate::models::AudioDevice;
+use crate::storage_settings::{
+    StorageLocationValidationDto, StorageManager, StorageMigrationMode,
+    StorageMigrationProgressDto, StorageMigrationStateDto, StorageSettingsDto,
+    validate_storage_location,
+};
+use tauri::Emitter;
 
 #[cfg(test)]
 mod tests {
@@ -164,6 +170,10 @@ pub(crate) fn start_recording(
     mic_id: String,
     sys_id: String,
 ) -> std::result::Result<String, CommandError> {
+    let storage = app.state::<StorageManager>().inner().clone();
+    let storage_guard = storage
+        .begin_recording()
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "start_recording", error))?;
     let meeting_id = Uuid::new_v4().to_string();
     if !state.try_start(meeting_id.clone()) {
         return Ok("Already recording".to_string());
@@ -177,6 +187,7 @@ pub(crate) fn start_recording(
     let thread_paused = paused.clone();
 
     thread::spawn(move || {
+        let _storage_guard = storage_guard;
         tracing::info!("recording pipeline started");
 
         if let Err(e) = run_pipeline(
@@ -188,8 +199,8 @@ pub(crate) fn start_recording(
             thread_paused.clone(),
         ) {
             tracing::error!(error = %e, "recording pipeline failed");
-            if let Ok(data_dir) = app.path().app_data_dir() {
-                meetings::update_status(&data_dir, &meeting_id, "failed", None);
+            if let Ok(paths) = app.state::<StorageManager>().paths() {
+                meetings::update_status(&paths, &meeting_id, "failed", None);
             }
         }
 
@@ -199,6 +210,75 @@ pub(crate) fn start_recording(
     });
 
     Ok("Recording started".to_string())
+}
+
+#[tauri::command]
+pub(crate) fn get_storage_settings(
+    storage: tauri::State<'_, StorageManager>,
+) -> std::result::Result<StorageSettingsDto, CommandError> {
+    storage.settings_dto().map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "get_storage_settings", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) fn save_storage_settings(
+    storage: tauri::State<'_, StorageManager>,
+    settings: StorageSettingsDto,
+) -> std::result::Result<StorageSettingsDto, CommandError> {
+    storage.update_overrides(settings).map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "save_storage_settings", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) fn check_storage_location(
+    path: String,
+) -> std::result::Result<StorageLocationValidationDto, CommandError> {
+    validate_storage_location(std::path::Path::new(&path)).map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "check_storage_location", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) fn get_storage_migration_state(
+    storage: tauri::State<'_, StorageManager>,
+) -> std::result::Result<Option<StorageMigrationStateDto>, CommandError> {
+    storage.migration_state().map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "get_storage_migration_state", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn migrate_storage(
+    app: tauri::AppHandle,
+    storage: tauri::State<'_, StorageManager>,
+    destination: String,
+    mode: StorageMigrationMode,
+) -> std::result::Result<StorageSettingsDto, CommandError> {
+    let storage = storage.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        storage.migrate_data_root(std::path::Path::new(&destination), mode, |progress| {
+            if let Err(error) =
+                app.emit::<StorageMigrationProgressDto>("storage-migration-progress", progress)
+            {
+                tracing::warn!(error = ?error, "failed to emit storage migration progress");
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "migrate_storage", error))?
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "migrate_storage", error))
+}
+
+#[tauri::command]
+pub(crate) fn confirm_storage_move_cleanup(
+    storage: tauri::State<'_, StorageManager>,
+) -> std::result::Result<(), CommandError> {
+    storage.confirm_move_cleanup().map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "confirm_storage_move_cleanup", error)
+    })
 }
 
 // --------------------------------------------------

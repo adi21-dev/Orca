@@ -1,4 +1,5 @@
 use serde::Serialize;
+use ts_rs::TS;
 
 pub(crate) const AUTOMATIC_RETRY: bool = true;
 pub(crate) const MAX_SAFE_RETRIES: usize = 2;
@@ -66,7 +67,8 @@ impl ErrorCode {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, TS)]
+#[ts(export, export_to = "../../src/api/bindings/BackendError.ts")]
 pub(crate) struct CommandError {
     pub(crate) code: String,
     pub(crate) message: String,

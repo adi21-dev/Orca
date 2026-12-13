@@ -6,12 +6,16 @@ mod models;
 mod pipeline;
 mod state;
 mod storage;
+mod storage_settings;
 mod transcription;
 
 use commands::{
-    get_audio_devices, pause_recording, resume_recording, start_recording, stop_recording,
+    check_storage_location, confirm_storage_move_cleanup, get_audio_devices,
+    get_storage_migration_state, get_storage_settings, migrate_storage, pause_recording,
+    resume_recording, save_storage_settings, start_recording, stop_recording,
 };
 use state::RecorderState;
+use storage_settings::StorageManager;
 use tauri::{Manager, RunEvent};
 // TAURI APPLICATION ENTRY POINT
 // --------------------------------------------------
@@ -22,12 +26,43 @@ pub fn run() {
 
     let result = tauri::Builder::default()
         .manage(RecorderState::new())
+        .setup(|app| {
+            let config_dir = app.path().app_config_dir()?;
+            let data_dir = app.path().app_data_dir()?;
+            let config_dir =
+                storage_settings::config_directory_outside_data_root(&config_dir, &data_dir)?;
+            let storage = StorageManager::open(&config_dir, &data_dir)?;
+            let paths = storage.paths()?;
+            app.manage(storage);
+
+            if paths.data_root.is_dir() {
+                match storage::Database::open(&paths.data_root) {
+                    Ok(database) => {
+                        if let Err(error) = database.recover_interrupted() {
+                            tracing::warn!(error = %error, "failed to recover interrupted recordings");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(error = %error, "failed to open configured storage");
+                    }
+                }
+            } else {
+                tracing::warn!(path = %paths.data_root.display(), "configured data directory is unavailable");
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_audio_devices,
             start_recording,
             stop_recording,
             pause_recording,
-            resume_recording
+            resume_recording,
+            get_storage_settings,
+            save_storage_settings,
+            check_storage_location,
+            get_storage_migration_state,
+            migrate_storage,
+            confirm_storage_move_cleanup
         ])
         .build(tauri::generate_context!())
         .map_err(|error| {
@@ -35,19 +70,12 @@ pub fn run() {
             error
         })
         .map(|app| {
-            if let Ok(data_dir) = app.path().app_data_dir() {
-                if let Ok(database) = storage::Database::open(&data_dir) {
-                    if let Err(error) = database.recover_interrupted() {
-                        tracing::warn!(error = %error, "failed to recover interrupted recordings");
-                    }
-                }
-            }
             app.run(|app_handle, event| {
                 if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
                     let state = app_handle.state::<RecorderState>();
                     if let Some(meeting_id) = state.stop_for_lifecycle() {
-                        if let Ok(data_dir) = app_handle.path().app_data_dir() {
-                            meetings::update_status(&data_dir, &meeting_id, "failed", None);
+                        if let Ok(paths) = app_handle.state::<StorageManager>().paths() {
+                            meetings::update_status(&paths, &meeting_id, "failed", None);
                         }
                         tracing::warn!(meeting_id = %meeting_id, "recording stopped during application shutdown; partial recording preserved");
                     }
