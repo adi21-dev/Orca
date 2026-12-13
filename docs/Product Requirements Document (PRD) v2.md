@@ -38,7 +38,7 @@ Turn the recorder into a complete, private meeting-transcript workspace: capture
 
 ### 1.4 Assumptions
 
-- **Engine: transcribe.cpp** [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) is an MIT-licensed, ggml-based speech-to-text library that runs 16 model families (including Parakeet, Moonshine Streaming, Whisper and a Sortformer speaker diarizer) from GGUF files, used from Rust through the [transcribe-cpp crate](https://docs.rs/transcribe-cpp). It is a separate project from whisper.cpp, and Whisper is one of the model families it can run. Section 8.7 lists which of the research claims behind this choice were verified and which need a benchmark in M0.
+- **Provisional engine: transcribe.cpp** [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) is an MIT-licensed, ggml-based speech-to-text library with Rust bindings. It is the baseline candidate for M0, not a final engine decision. Its model catalog and Rust API evolve; validate the pinned release, model availability, licenses, and Windows behavior during M0. Whisper is one of its model families and transcribe.cpp is a separate project from whisper.cpp. Section 8.7 records the current evaluation and the remaining validation.
 - Orca must run on CPU-only systems, including machines without a discrete GPU. GPU acceleration is optional, must be detected at runtime, and must always fall back to a supported CPU path without reducing core recording or transcription functionality.
 - The product name is **Orca**.
 - Existing V1 recordings must remain readable and be migrated automatically.
@@ -97,9 +97,9 @@ Transcription has two distinct products with different purposes, shown in separa
 - **FR-T2** A Copy button copies the visible live text (Copy all, Copy last N minutes, Copy selection) at any moment, without interrupting recording.
 - **FR-T3** Live preview is explicitly marked as a draft. It may contain errors and is not the permanent record.
 - **FR-T4** Live preview must never affect capture. If the system is under load, preview degrades (slower updates or paused) rather than capture dropping samples. The UI shows a Preview lagging indicator.
-- **FR-T5** Live preview uses transcribe.cpp's streaming API with a small streaming-capable model (candidates: Moonshine Streaming tiny or small, a Parakeet streaming variant, Nemotron Speech Streaming) and Silero VAD to skip silence. If the chosen model has no usable native streaming mode, fall back to fixed 5-second chunks gated by VAD. The model is chosen from the M0 latency and memory benchmark. Live preview can be toggled off in settings and per recording.
+- **FR-T5** Live preview uses the selected engine's streaming API with a small streaming-capable model and Silero VAD to skip silence. M0 evaluates suitable candidates from the current transcribe.cpp catalog (including Moonshine Streaming, Parakeet streaming variants, and Nemotron Speech Streaming where supported) and may benchmark other engines or models, including WLK's Qwen3 causal streaming implementation, as comparison candidates. WLK itself is not a required runtime dependency. If the selected model has no usable native streaming mode, fall back to fixed 5-second chunks gated by VAD. Evaluate a stable-text commitment policy, such as LocalAgreement, only where the chosen model and engine support it. Choose the model and policy from measured latency, accuracy, and resource use. Live preview can be toggled off in settings and per recording.
 - **FR-T6** The live text is kept with the meeting as a draft transcript (viewable after the meeting) until the final transcript replaces it as the default view.
-- **FR-T6a** Implementation constraint: an active ASR stream holds a lease on its model, and other runs on that model return a Busy error. The microphone and system live streams therefore each need their own model instance, or must take turns on one instance. Coordinate live and final jobs that share a model instance: queue, defer, or report Busy rather than blocking capture; release the lease on completion, cancellation, or error. Separate instances still require bounded CPU and memory use.
+- **FR-T6a** Implementation constraint: follow the concurrency and model-lifecycle behavior of the pinned engine version. If an active stream reserves a model or concurrent runs are serialized, coordinate microphone, system, and final jobs by bounded queueing, deferral, or separate model instances. Surface an explicit Busy/failure state if the engine reports one; never block capture while waiting for inference. Release sessions and resources on completion, cancellation, or error. Separate instances still require bounded CPU and memory use.
 
 #### 4.2.2 Final Transcript (after recording)
 
@@ -121,7 +121,7 @@ Transcription has two distinct products with different purposes, shown in separa
 ### 4.3 Speaker diarization
 
 - **FR-D1** Source-based attribution remains the foundation: all microphone audio defaults to the label You, and all system audio is processed for diarization. Live preview stays source-based only.
-- **FR-D2** The system-audio stream is diarized after recording with a local model from the transcribe.cpp catalog. The default candidate is Streaming Sortformer (4 speakers), compared in M0 with Multitalker Parakeet Streaming and Granite Speech, which also list diarization. Speakers appear as Remote 1, Remote 2 and so on. The user may set an expected speaker count before re-running.
+- **FR-D2** The system-audio stream is diarized after recording with a local model. The default candidate is Streaming Sortformer (4 speakers) from the transcribe.cpp catalog, compared in M0 with other currently supported diarization models, including Multitalker Parakeet and Granite Speech where available. Streaming diarization during recording is not required for V2. Speakers appear as Remote 1, Remote 2 and so on. The user may set an expected speaker count before re-running.
 - **FR-D3** The Sortformer model is limited to 4 simultaneous speakers. For meetings with more remote speakers the app must say so on the Speakers tab and let the user correct labels manually.
 - **FR-D4** Diarization only answers who spoke when. An alignment stage assigns each transcript segment (or token, when timestamps exist) to the speaker with the greatest time overlap, and splits a segment where the speaker changes.
 - **FR-D5** Microphone paragraphing: a silence gap in the microphone stream (default 1.5 seconds, configurable) starts a new paragraph. This is formatting only and never creates a new speaker. Optional diarization of the microphone stream, for several people sharing one room microphone, is off by default.
@@ -291,7 +291,7 @@ Key rules: live preview and final transcription are independent products. The fi
 | audio-prep | Resample and downmix native audio to 16 kHz mono f32 for the engine |
 | live-asr | Silero VAD gating, streaming sessions per source, one model instance per concurrent stream, event emission |
 | asr-engine (trait) | Engine abstraction with a transcribe-cpp implementation: model and session lifecycle, backend and device selection, VAD sessions, run options (punctuation, vocabulary) |
-| diarization | Sortformer streaming diarization on system audio, alignment with ASR segments, speaker-level post-processing |
+| diarization | Local diarization of saved system audio, alignment with ASR segments, speaker-level post-processing |
 | pipeline / job-queue | Persistent job queue, concurrency limits, retries, resource scheduling |
 | transcript-core | Segment model, merge logic, versions, edit layers |
 | storage | SQLite access, migrations, FTS5, file layout, folder migration, trash, model registry |
@@ -307,7 +307,7 @@ Key rules: live preview and final transcription are independent products. The fi
 
 ### 8.3 Diarization approach (recommended)
 
-Use transcribe.cpp's own diarization models, so no second inference framework such as ONNX is needed. The default candidate is Streaming Sortformer (diar\_streaming\_sortformer\_4spk-v2.1), fed the whole saved system-audio WAV after final transcription, using the most accurate of the crate's operating presets (the presets trade latency against accuracy). M0 compares it on real meeting audio with the Multitalker Parakeet and Granite Speech models, which also list diarization. Sortformer outputs speaker intervals only, so the alignment stage in FR-D4 attaches them to transcript text. Because the microphone and system streams are already separate, diarization only has to resolve the remote side.
+Prefer a diarization model supported by the selected ASR engine so Orca does not add a second inference runtime without evidence it is needed. The default candidate is Streaming Sortformer (diar\_streaming\_sortformer\_4spk-v2.1), run on the saved system-audio WAV after recording; M0 compares its accuracy, resource use, and runtime with other currently supported candidates, including Multitalker Parakeet and Granite Speech where available. Sortformer outputs speaker activity/intervals that must be aligned with transcript text as described in FR-D4. Do not assume overlapping activity can be represented as multiple speakers on each transcript token; test overlap cases and let users correct assignments. Because microphone and system streams are separate, diarization initially resolves only the remote side. Live diarization is not a V2 requirement.
 
 ### 8.4 Adaptive resource scheduling
 
@@ -348,18 +348,18 @@ The database stays rebuildable from per-meeting metadata and transcript JSON fil
 `-- backups/
 ```
 
-### 8.7 Engine research: what was verified
+### 8.7 Engine research and alternatives
 
-The engine decision rests on a research brief and a check of the [transcribe.cpp repository](https://github.com/handy-computer/transcribe.cpp) and the [transcribe-cpp crate docs](https://docs.rs/transcribe-cpp). The table lists each claim, what the sources show, and what changed in this PRD.
+The provisional engine choice is based on the [transcribe.cpp repository](https://github.com/handy-computer/transcribe.cpp) and [transcribe-cpp crate docs](https://docs.rs/transcribe-cpp), but must be revalidated against the exact release and models selected for M0. Catalog size, model support, APIs, backend support, and licensing can change; do not treat a model-family count or an unpinned crate version as a stable product guarantee.
 
 | Claim in the brief | Finding | Effect on this PRD |
 | --- | --- | --- |
-| transcribe.cpp runs many model families from GGUF on ggml | Verified: 16 families including Parakeet, Moonshine Streaming, Whisper and a Sortformer diarizer; MIT license | Engine confirmed |
+| transcribe.cpp runs multiple model families from GGUF on ggml | Verified for the checked repository; exact catalog and supported roles must be rechecked for the pinned release | Baseline candidate; validate catalog and models in M0 |
 | It replaces whisper.cpp | Partly: it is a separate project, and Whisper is one family it runs | whisper.cpp dropped from the stack, Whisper models stay selectable |
-| Rust bindings exist | Verified: transcribe-cpp 0.4.x over transcribe-cpp-sys, with cargo features for metal, vulkan, cuda, rocm, openmp | Pin versions, wrap behind a trait |
+| Rust bindings exist | Verified; exact crate version, native build requirements, and supported backends depend on the release and target | Pin and validate the selected version; retain the engine boundary |
 | Native Silero VAD | Verified with a caveat: Silero VAD is loaded as its own model file and used through a VAD session, it is not built in without one | VAD model added to the model catalog |
-| One pipeline, no ONNX | Verified for ASR, VAD and Sortformer diarization; no standalone speaker-embedding model is listed | Speaker library moved to stretch |
-| Streaming and accurate models in one place | Verified, but an active stream holds a model lease and other runs on that model return Busy; parallel work needs one model instance per worker | FR-T6a, memory budget in 8.4 |
+| One pipeline, no ONNX | ASR, VAD, and diarization roles are available for supported models; exact model/API support varies | Prefer one runtime, but add another only if M0 justifies it |
+| Streaming and batch models in one place | Streaming support and model concurrency behavior are engine- and version-specific | Verify the pinned API and resource behavior; see FR-T6a |
 | Live pane with fixed 5-second chunks | Works as a fallback; native streaming APIs exist and avoid cutting words at chunk edges | FR-T5 prefers native streaming |
 | Live model: Moonshine Streaming or parakeet-tdt-0.6b | Moonshine Streaming is listed with streaming; the Parakeet family lists streaming modes, but how well each specific variant streams is untested | M0 benchmark |
 | Final pass re-transcribes VAD-bounded regions | Supported by the VAD session and batch run APIs; punctuation and number formatting are run options on supporting models | FR-T8 |
@@ -369,13 +369,27 @@ The engine decision rests on a research brief and a check of the [transcribe.cpp
 
 Other facts from the sources: the engine requires 16 kHz mono input, and custom vocabulary works only on models that support it (FR-V7). Claims about specific language coverage were not verified and are in the open questions.
 
+#### WhisperLiveKit evaluation
+
+[WhisperLiveKit (WLK)](https://github.com/QuentinFuxa/WhisperLiveKit) is evaluated as a source of design and benchmark ideas, not as an adoption or porting decision. It is a Python speech-processing project with its own server and backend/dependency choices; bundling it as a sidecar would add packaging, lifecycle, local-IPC, update, and model-distribution work. Orca should not add that runtime unless M0 demonstrates a material capability or quality advantage that justifies the cost.
+
+Useful ideas to evaluate or apply independently:
+
+- Compare stable-text policies such as LocalAgreement with native streaming behavior. SimulStreaming/AlignAtt is model-dependent and must not be assumed to work with every engine.
+- Preserve the distinction between provisional live hypotheses and finalized transcript segments; update or replace interim text instead of treating every hypothesis as permanent.
+- Keep VAD-gated processing and benchmark it against the selected engine's native VAD path.
+- Use Sortformer as a diarization candidate, but test overlapping speech and the mapping from speaker activity to transcript tokens; diarization output does not guarantee multi-speaker labels per token.
+- Recheck current WLK and transcribe.cpp model catalogs during M0. WLK's current documentation marks its Diart backend deprecated; this does not establish that Orca's planned transcribe.cpp, Silero VAD, or Sortformer choices are deprecated.
+
+Do not adopt WLK's FastAPI/WebSocket interfaces, browser UI, or full Python dependency stack as product requirements. If a Python sidecar is tested in a throwaway proof of concept, keep it local-only, use bounded IPC, and measure its startup, memory, packaging, and offline behavior. The final Orca interface should remain behind the engine boundary and must not expose an unauthenticated service to the network.
+
 ## 9. Performance and Quality Targets
 
 ### 9.1 Hardware-tier targets
 
 | Metric | Target |
 | --- | --- |
-| Live preview latency | Under 5 seconds from speech to text |
+| Live preview latency | Under 5 seconds from speech to text; M0 records p50 and p95 latency |
 | Final transcription speed | A usable CPU-only path is required; performance targets are measured by hardware tier and model preset in M0 rather than requiring a GPU |
 | Diarization speed | At least 3x real-time on CPU |
 | Capture dropouts | 0 during a 2-hour recording with live preview enabled |
@@ -387,7 +401,7 @@ Other facts from the sources: the engine requires 16 kHz mono input, and custom 
 - Diarization: correct speaker count in at least 80 percent of test meetings with 2 to 4 remote speakers, measured against a small internal test set.
 - Final transcript accuracy: measured as word error rate on a fixed internal sample set to compare models and prevent regressions.
 
-These targets are starting hypotheses and should be validated in the spikes before they become hard acceptance criteria.
+These targets are starting hypotheses and should be validated in the spikes before they become hard acceptance criteria. M0 also measures peak memory, CPU use, model startup time, processing backlog over long sessions, and capture dropouts while both audio sources are recorded. Live ASR must meet the latency target without an unbounded queue or degrading capture; final-pass real-time factor alone is not a sufficient measure of live usability. Benchmark a CPU-only Windows baseline, with integrated and discrete graphics as optional tiers. Verify offline processing after models have been installed.
 
 ## 10. Acceptance Criteria
 
@@ -426,7 +440,7 @@ These targets are starting hypotheses and should be validated in the spikes befo
 
 | Milestone | Scope | Outcome |
 | --- | --- | --- |
-| M0: Spikes | Benchmark transcribe.cpp across representative CPU-only, integrated-graphics, and discrete-GPU hardware tiers: live latency, memory, final-pass speed and accuracy, optional backend support, model presets, diarization, VAD tuning, and language coverage | Validated technology choices, adaptive presets, and hardware-tier targets |
+| M0: Spikes | Compare transcribe.cpp as the baseline with selected streaming policies/models and, only where useful, alternative runtimes such as WLK. On representative Windows CPU-only hardware (plus optional integrated/discrete graphics), measure live p50/p95 latency, accuracy, peak memory, CPU use, startup, backlog growth, final-pass speed, diarization including overlap cases, VAD behavior, language coverage, offline operation, and capture dropouts. Record exact engine/model versions, licenses, and packaging implications. | Evidence-based engine/model decision, streaming policy, adaptive presets, and hardware-tier targets; no sidecar commitment without measured justification |
 | M1: Foundation | New storage layer, schema, migrations, V1 data migration, configurable data folder, typed Tauri API | Stable data backbone |
 | M2: Capture hardening | Crash-safe writers, hot-swap, markers, level meters, disk guard, hotkeys, tray | Reliable recording |
 | M3: Transcription pipeline | Job queue, model manager, final transcription with VAD, versions, retry/resume | Final transcripts |
@@ -444,12 +458,13 @@ M0 and M1 should come first. M2 to M4 can overlap with the UI work in M8 once th
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
 | Limited system resources | Live preview and meeting apps compete for CPU, memory, storage, and optional accelerator resources | Hardware-aware presets, CPU-only mode, bounded concurrency, smaller models, graceful preview degradation, and early benchmarks across hardware tiers |
-| transcribe.cpp is young and moving fast (the Rust crate is at 0.4.x after a 0.2 migration) | API or model-format changes break the build | Pin exact crate and model versions, wrap the engine behind the asr-engine trait, keep Whisper-family models as a fallback |
+| transcribe.cpp APIs, catalog, and backend support evolve | API or model-format changes break the build, or an assumed model/backend is unavailable on Windows | Validate the exact release and model in M0, pin crate/model versions, keep the engine behind the asr-engine boundary, and retain a tested fallback |
+| A Python ASR sidecar adds deployment and lifecycle complexity | Larger and harder-to-update installation, local-service exposure, or offline/runtime failures | Do not adopt WLK as a runtime by default; require measured M0 benefits before a sidecar decision, and validate packaging, IPC, security, and offline operation in a separate PoC |
 | Optional Windows accelerator support varies by machine | Inconsistent acceleration or slow final transcription | Treat CPU as required, detect capabilities at runtime, use only validated optional backends, and benchmark CPU-only, integrated-graphics, and discrete-GPU tiers in M0 |
 | Sortformer supports 4 speakers | Wrong or merged labels in larger meetings | Warn in the UI, manual correction tools, compare alternative diarization models in M0 |
 | Diarization accuracy with overlapping or similar voices | Wrong speaker labels | Manual correction tools, expected-speaker count hint, re-run option, clear Auto-detected labeling |
 | Live and final transcripts differ noticeably | User confusion | Clear Draft labeling, final transcript as the default view after processing |
-| Active stream holds a model lease (other runs return Busy) | Live preview stalls or fails | One model instance per stream, tested concurrency in the engine wrapper |
+| Engine concurrency limits serialize or reject work while a stream is active | Live preview or final jobs stall or fail | Verify the pinned engine behavior, bound queues, schedule work without blocking capture, and test cancellation and resource release |
 | Language coverage differs by model | Poor transcripts outside the supported languages | Language question in section 13, per-model language labels in the catalog |
 | Data folder migration failure | Data loss | Copy-verify-confirm flow, resumable, never auto-delete the source |
 | Schema changes break V1 data | Lost recordings | Pre-migration backup, tested migration path, rebuild-from-disk tool |
@@ -457,7 +472,7 @@ M0 and M1 should come first. M2 to M4 can overlap with the UI work in M8 once th
 
 ## 13. Open Questions
 
-1. Which languages must Orca support in V2: English only, or others (for example Hindi or mixed-language speech)? This decides between English-only streaming models, multilingual Parakeet and the Whisper family.
+1. Which languages must Orca support in V2: English only, or others (for example Hindi or mixed-language speech)? This decides which current streaming and final-transcription models are eligible for M0.
 2. Is the Sortformer 4-speaker limit acceptable for your meetings, or should larger meetings use a different, slower diarization model?
 3. Which optional Windows accelerator backends should be enabled after CPU-only behavior is validated? M0 decides per hardware tier; no GPU backend is required for core functionality.
 4. Is the cross-meeting speaker library worth keeping in V2 if it needs an extra embedding model, or should it move to V2.1?
