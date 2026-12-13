@@ -11,7 +11,7 @@ Orca is a Windows-only, local meeting recorder built with Tauri v2, Rust, React,
 - Preserve separate 16 kHz mono WAV files and recording metadata.
 - Export the current in-memory transcript as TXT or JSON.
 
-V1 does **not** yet provide a meeting library, search, diarization, synchronized playback, editable transcript persistence, or configurable settings. Deferred work is tracked in [`docs/open-items.md`](docs/open-items.md) and [`docs/todo.md`](docs/todo.md).
+V1 does **not** yet provide a meeting library, search, diarization, synchronized playback, or editable transcript persistence. The storage panel covers data-folder configuration; the broader settings and library workflows remain deferred in [`docs/open-items.md`](docs/open-items.md) and [`docs/todo.md`](docs/todo.md).
 
 ## Prerequisites
 
@@ -36,7 +36,7 @@ Invoke-WebRequest `
   -OutFile "src-tauri\models\whisper-base.en-Q5_K_M.gguf"
 ```
 
-The model identifier is `models/whisper-base.en-Q5_K_M.gguf`. `storage::resolve_model_path` resolves it from the Tauri resource directory, and [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) bundles `models/*`. A different quantization requires changing the resource name and configuration consistently. Model distribution and model management remain open product work.
+The model identifier is `models/whisper-base.en-Q5_K_M.gguf`. `storage::resolve_model_path` first checks the configured models folder, then falls back to the Tauri resource directory; [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) bundles `models/*`. A different quantization requires changing the resource name and configuration consistently. Model distribution and model management remain open product work.
 
 ## Development and release
 
@@ -66,22 +66,22 @@ WASAPI microphone + loopback
 
 - `src-tauri/src/main.rs`: Windows entry point; calls the library runner.
 - `src-tauri/src/lib.rs`: Tauri builder, managed state, command registration, startup recovery, and exit handling.
-- `commands.rs`: typed Tauri commands for device enumeration and recording controls.
+- `commands.rs`: typed Tauri commands for device enumeration, recording controls, and storage settings/migration.
 - `audio/`: WASAPI capture, decoding/downmixing, resampling, WAV output, heartbeat, and cooperative shutdown.
 - `transcription/worker.rs`: model/resource resolution, bounded startup retries, Whisper inference, silence filtering, and event emission.
 - `meetings/`: recording metadata, SQLite updates, heartbeat, and status transitions.
-- `storage.rs`: SQLite migrations, app-data paths, recording-path validation, model validation, and free-space checks.
+- `storage.rs`, `storage_settings.rs`: SQLite migrations and V1 data import, configured roots, safe folder migration, recording-path validation, model validation, and free-space checks.
 - `models.rs`, `state.rs`, `errors.rs`, `pipeline.rs`: serializable payloads, concurrency state, safe command errors/retry policy, and pipeline delegation.
 
 ### Typed frontend boundary
 
-[`src/api/recorder.ts`](src/api/recorder.ts) is the frontend API boundary. It wraps Tauri `invoke` and `listen`, validates device and transcript payloads at runtime, validates selected device IDs before IPC, and exposes typed functions: `getAudioDevices`, `startRecording`, `pauseRecording`, `resumeRecording`, `stopRecording`, and `subscribeToTranscripts`. `App.tsx` owns the V1 controls, device loading, live transcript state, export actions, and user-facing error states.
+[`src/api/recorder.ts`](src/api/recorder.ts) is the frontend API boundary. It wraps Tauri `invoke` and `listen`, validates device, transcript, and storage payloads at runtime, validates selected device IDs before IPC, and exposes typed recording and storage operations. Shared DTOs are generated from Rust with `ts-rs` into [`src/api/bindings/`](src/api/bindings/). `App.tsx` owns the V1 controls, while `StorageSettingsPanel.tsx` manages storage locations and migration feedback.
 
 ### Storage and lifecycle
 
-The app uses SQLite at the Tauri app-data directory (`orca.sqlite`) with WAL mode and migrations. The current schema contains meetings, speakers, audio files, transcript segments/versions, processing jobs, and recording heartbeats; V1 primarily writes meeting metadata/status and recording files, while broader table workflows are deferred.
+The default data root remains the Tauri app-data directory. SQLite now lives at `database/meetings.db`; the legacy `orca.sqlite` is retained, backed up, and migrated transactionally, including V1 transcript segments, audio references, jobs, and meeting duration metadata. Storage-root settings are kept in the OS app-config directory so they remain available when data moves. Recordings and models can use separate folder overrides.
 
-Each meeting uses a validated directory under `app-data/recordings/<meeting-id>/` with `recording_metadata.json`, `microphone-<id>.wav`, and `system-<id>.wav`. Startup marks stale `recording` rows as `interrupted` after a 30-second heartbeat timeout. Capture requires at least 100 MiB free space. Stop flushes partial audio, finalizes WAV files, and waits up to five seconds for cooperative transcription shutdown. Device/capture/inference failures mark the meeting failed while preserving partial WAV files. Sleep gaps of two seconds or more use the safe-stop path. Application exit also stops the active recording and preserves partial output.
+Each meeting uses a validated directory under the active recordings root (`<data-root>/recordings/<meeting-id>` by default; an override is used directly) with `recording_metadata.json`, `microphone-<id>.wav`, and `system-<id>.wav`. Move and Copy use resumable file copies with SHA-256 verification; Start fresh requires an empty destination. All modes preserve the old source by default. After a verified Move, the user must explicitly confirm old-folder deletion. Network and removable drive warnings are shown before migration. Unavailable or unwritable folders do not switch the active root. Startup marks stale `recording` rows as `interrupted` after a 30-second heartbeat timeout. Capture requires at least 100 MiB free space. Stop flushes partial audio, finalizes WAV files, and waits up to five seconds for cooperative transcription shutdown. Device/capture/inference failures mark the meeting failed while preserving partial WAV files. Sleep gaps of two seconds or more use the safe-stop path. Application exit also stops the active recording and preserves partial output.
 
 Rust commands return a serializable `{ code, message }` error shape with stable user-safe messages; detailed causes are logged through `tracing`. The frontend converts IPC failures to `Error` objects and displays concise retry/error states.
 
