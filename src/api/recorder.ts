@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { CommandError } from "./bindings/BackendError";
 import type { AudioDevice } from "./bindings/AudioDevice";
+import type { MeetingSummaryDto } from "./bindings/MeetingSummaryDto";
 import type { StorageMigrationMode } from "./bindings/StorageMigrationMode";
 import type { StorageMigrationProgressDto } from "./bindings/StorageMigrationProgressDto";
 import type { StorageMigrationStateDto } from "./bindings/StorageMigrationStateDto";
@@ -9,7 +10,7 @@ import type { StorageLocationValidationDto } from "./bindings/StorageLocationVal
 import type { StorageSettingsDto } from "./bindings/StorageSettingsDto";
 import type { TranscriptEvent } from "./bindings/TranscriptEvent";
 
-export type { AudioDevice, TranscriptEvent };
+export type { AudioDevice, TranscriptEvent, MeetingSummaryDto };
 export type {
   StorageMigrationMode,
   StorageMigrationProgressDto,
@@ -23,6 +24,7 @@ export interface AudioDevices { microphones: AudioDevice[]; systems: AudioDevice
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
 const isAudioDevice = (value: unknown): value is AudioDevice => isRecord(value) && typeof value.id === "string" && typeof value.name === "string" && typeof value.is_default === "boolean";
 const isTranscriptEvent = (value: unknown): value is TranscriptEvent => isRecord(value) && typeof value.time_ms === "number" && typeof value.source === "string" && typeof value.speaker === "string" && typeof value.text === "string";
+const isMeetingSummary = (value: unknown): value is MeetingSummaryDto => isRecord(value) && typeof value.meeting_id === "string" && typeof value.title === "string" && typeof value.start_time_ms === "number" && typeof value.duration_ms === "number" && typeof value.status === "string" && (value.microphone_recording === null || typeof value.microphone_recording === "string") && (value.system_recording === null || typeof value.system_recording === "string");
 const isStorageSettings = (value: unknown): value is StorageSettingsDto => isRecord(value) && typeof value.data_root === "string" && (value.recordings_root === null || typeof value.recordings_root === "string") && (value.models_root === null || typeof value.models_root === "string");
 const isMigrationMode = (value: unknown): value is StorageMigrationMode => value === "move" || value === "copy" || value === "start_fresh";
 const isMigrationProgress = (value: unknown): value is StorageMigrationProgressDto => isRecord(value) && typeof value.completed_files === "number" && typeof value.total_files === "number" && (value.current_file === null || typeof value.current_file === "string") && (value.phase === "copying" || value.phase === "verifying" || value.phase === "switching");
@@ -70,6 +72,14 @@ export function subscribeToTranscripts(handler: (event: TranscriptEvent) => void
   return listen<TranscriptEvent>("transcript", (event) => {
     if (isTranscriptEvent(event.payload)) handler(event.payload);
   });
+}
+
+export async function listMeetings(): Promise<MeetingSummaryDto[]> {
+  try {
+    const result: unknown = await invoke("list_meetings");
+    if (!Array.isArray(result) || !result.every(isMeetingSummary)) throw new Error("Invalid meeting list response.");
+    return result;
+  } catch (error) { return rethrow(error); }
 }
 
 export async function getStorageSettings(): Promise<StorageSettingsDto> {

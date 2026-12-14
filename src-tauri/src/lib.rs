@@ -11,8 +11,8 @@ mod transcription;
 
 use commands::{
     check_storage_location, confirm_storage_move_cleanup, get_audio_devices,
-    get_storage_migration_state, get_storage_settings, migrate_storage, pause_recording,
-    resume_recording, save_storage_settings, start_recording, stop_recording,
+    get_storage_migration_state, get_storage_settings, list_meetings, migrate_storage,
+    pause_recording, resume_recording, save_storage_settings, start_recording, stop_recording,
 };
 use state::RecorderState;
 use storage_settings::StorageManager;
@@ -58,6 +58,7 @@ pub fn run() {
             pause_recording,
             resume_recording,
             get_storage_settings,
+            list_meetings,
             save_storage_settings,
             check_storage_location,
             get_storage_migration_state,

@@ -1,6 +1,7 @@
 use crate::errors::{CommandError, ErrorCode};
 use crate::meetings;
-use crate::models::AudioDevice;
+use crate::models::{AudioDevice, MeetingSummaryDto};
+use crate::storage::Database;
 use crate::storage_settings::{
     StorageLocationValidationDto, StorageManager, StorageMigrationMode,
     StorageMigrationProgressDto, StorageMigrationStateDto, StorageSettingsDto,
@@ -210,6 +211,20 @@ pub(crate) fn start_recording(
     });
 
     Ok("Recording started".to_string())
+}
+
+#[tauri::command]
+pub(crate) fn list_meetings(
+    storage: tauri::State<'_, StorageManager>,
+) -> std::result::Result<Vec<MeetingSummaryDto>, CommandError> {
+    let paths = storage
+        .paths()
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meetings", error))?;
+    let database = Database::open(&paths.data_root)
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meetings", error))?;
+    database
+        .meeting_summaries()
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meetings", error))
 }
 
 #[tauri::command]

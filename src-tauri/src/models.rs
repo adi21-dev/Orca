@@ -42,6 +42,20 @@ mod tests {
     }
 }
 
+#[derive(Clone, Serialize, TS)]
+#[ts(export, export_to = "../../src/api/bindings/MeetingSummaryDto.ts")]
+pub(crate) struct MeetingSummaryDto {
+    pub meeting_id: String,
+    pub title: String,
+    #[ts(type = "number")]
+    pub start_time_ms: u64,
+    #[ts(type = "number")]
+    pub duration_ms: u64,
+    pub status: String,
+    pub microphone_recording: Option<String>,
+    pub system_recording: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct MeetingMetadata {
     pub meeting_id: String,

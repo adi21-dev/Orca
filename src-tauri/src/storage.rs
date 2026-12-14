@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::models::MeetingMetadata;
+use crate::models::{MeetingMetadata, MeetingSummaryDto};
 use anyhow::{Context, Result};
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -121,6 +121,55 @@ impl Database {
     pub(crate) fn upsert_meeting(&self, m: &MeetingMetadata) -> Result<()> {
         self.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms,heartbeat_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?3,CASE WHEN ?7='recording' THEN ?3 ELSE NULL END) ON CONFLICT(id) DO UPDATE SET title=excluded.title,duration_ms=excluded.duration_ms,status=excluded.status", params![m.meeting_id,m.title,m.start_time_ms,m.duration_ms,m.mic_device,m.sys_device,m.status])?;
         Ok(())
+    }
+
+    pub(crate) fn meeting_summaries(&self) -> Result<Vec<MeetingSummaryDto>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, title, start_time_ms, duration_ms, status FROM meetings
+             WHERE deleted_at_ms IS NULL ORDER BY start_time_ms DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut meetings = Vec::new();
+        for row in rows {
+            let (meeting_id, title, start_time_ms, duration_ms, status) = row?;
+            let mut source_statement = self
+                .connection
+                .prepare("SELECT source, file_path FROM recording_sources WHERE meeting_id=?1")?;
+            let sources = source_statement
+                .query_map([&meeting_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        PathBuf::from(row.get::<_, String>(1)?),
+                    ))
+                })?
+                .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+            let microphone_recording = sources
+                .get("microphone")
+                .filter(|path| path.is_file())
+                .map(|path| path.to_string_lossy().into_owned());
+            let system_recording = sources
+                .get("system")
+                .filter(|path| path.is_file())
+                .map(|path| path.to_string_lossy().into_owned());
+            meetings.push(MeetingSummaryDto {
+                meeting_id,
+                title,
+                start_time_ms: start_time_ms as u64,
+                duration_ms: duration_ms as u64,
+                status,
+                microphone_recording,
+                system_recording,
+            });
+        }
+        Ok(meetings)
     }
 
     pub(crate) fn add_recording_source(
@@ -696,6 +745,85 @@ mod tests {
         ] {
             assert!(db.table_exists(table).expect("M1 table"));
         }
+    }
+
+    #[test]
+    fn meeting_summaries_expose_migrated_metadata_and_existing_recordings() {
+        let db = Database::in_memory().expect("database");
+        let metadata = MeetingMetadata {
+            meeting_id: "legacy-1".into(),
+            title: "Imported meeting".into(),
+            start_time_ms: 10,
+            duration_ms: 25,
+            mic_device: "mic".into(),
+            sys_device: "sys".into(),
+            status: "completed".into(),
+        };
+        db.upsert_meeting(&metadata).expect("insert meeting");
+
+        let recordings_root =
+            std::env::temp_dir().join(format!("orca-meeting-read-{}", uuid::Uuid::new_v4()));
+        let meeting_dir = recordings_root.join("legacy-1");
+        std::fs::create_dir_all(&meeting_dir).expect("meeting directory");
+        let microphone = meeting_dir.join("migrated-microphone.wav");
+        let system = meeting_dir.join("migrated-system.wav");
+        std::fs::write(&microphone, b"mic audio").expect("microphone recording");
+        std::fs::write(&system, b"system audio").expect("system recording");
+        db.add_recording_source("legacy-1", "microphone", "mic", &microphone)
+            .expect("microphone source");
+        db.add_recording_source("legacy-1", "system", "sys", &system)
+            .expect("system source");
+        std::fs::remove_file(&system).expect("remove missing system recording");
+
+        let migrated_metadata = serde_json::json!({
+            "meeting_id": "legacy-1",
+            "title": "Imported meeting",
+            "start_time_ms": 10,
+            "duration_ms": 25,
+            "mic_device": "mic",
+            "sys_device": "sys",
+            "status": "completed"
+        });
+        std::fs::write(
+            meeting_dir.join("recording_metadata.json"),
+            migrated_metadata.to_string(),
+        )
+        .expect("recording metadata");
+        let metadata = serde_json::from_slice::<MeetingMetadata>(
+            &std::fs::read(meeting_dir.join("recording_metadata.json")).expect("read metadata"),
+        )
+        .expect("parse migrated metadata");
+        db.upsert_meeting(&metadata)
+            .expect("import migrated metadata");
+        let meetings = db.meeting_summaries().expect("meeting summaries");
+
+        assert_eq!(meetings.len(), 1);
+        assert_eq!(meetings[0].meeting_id, "legacy-1");
+        assert_eq!(meetings[0].title, "Imported meeting");
+        assert_eq!(meetings[0].status, "completed");
+        assert_eq!(
+            meetings[0].microphone_recording.as_deref(),
+            Some(microphone.to_str().expect("path"))
+        );
+        assert!(meetings[0].system_recording.is_none());
+
+        let missing_recording_id = "legacy-2";
+        db.upsert_meeting(&MeetingMetadata {
+            meeting_id: missing_recording_id.into(),
+            title: "Imported meeting without audio".into(),
+            start_time_ms: 11,
+            duration_ms: 0,
+            mic_device: "mic".into(),
+            sys_device: "sys".into(),
+            status: "failed".into(),
+        })
+        .expect("insert meeting without audio");
+        let meetings = db.meeting_summaries().expect("meeting summaries");
+        assert_eq!(meetings.len(), 2);
+        assert!(meetings[0].microphone_recording.is_none());
+        assert!(meetings[0].system_recording.is_none());
+
+        std::fs::remove_dir_all(recordings_root).expect("remove test recordings");
     }
 
     #[test]
