@@ -1,4 +1,6 @@
-use crate::models::{AudioMessage, TranscriptEvent};
+use crate::models::{AudioMessage, NewSegment, TranscriptEvent};
+use crate::storage::Database;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -6,8 +8,14 @@ use std::time::Duration;
 use tauri::Emitter;
 use transcribe_cpp::{Model, RunOptions};
 
+const LIVE_CHUNK_DURATION_MS: u64 = 5_000;
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn(
     app: tauri::AppHandle,
+    meeting_id: String,
+    data_root: PathBuf,
+    live_version_id: Option<i64>,
     rx: mpsc::Receiver<AudioMessage>,
     paused: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
@@ -80,6 +88,13 @@ pub(crate) fn spawn(
         };
 
         let options = RunOptions::default();
+        let db = match Database::open(&data_root) {
+            Ok(db) => Some(db),
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to open database for live transcript persistence");
+                None
+            }
+        };
 
         loop {
             while paused.load(Ordering::SeqCst) && running.load(Ordering::SeqCst) {
@@ -132,8 +147,25 @@ pub(crate) fn spawn(
                                     time_ms,
                                     source: source.to_string(),
                                     speaker: speaker.to_string(),
-                                    text,
+                                    text: text.clone(),
                                 };
+
+                                if let (Some(database), Some(version_id)) =
+                                    (db.as_ref(), live_version_id)
+                                {
+                                    let segment = NewSegment {
+                                        source: source.to_string(),
+                                        speaker_label: speaker.to_string(),
+                                        start_ms: time_ms,
+                                        end_ms: time_ms.saturating_add(LIVE_CHUNK_DURATION_MS),
+                                        text,
+                                    };
+                                    if let Err(error) =
+                                        database.insert_segment(&meeting_id, version_id, &segment)
+                                    {
+                                        tracing::warn!(error = %error, "failed to persist live transcript segment");
+                                    }
+                                }
 
                                 if let Err(e) = app.emit("transcript", event) {
                                     tracing::error!(error = ?e, "failed to emit transcript event");

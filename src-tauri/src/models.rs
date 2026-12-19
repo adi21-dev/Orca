@@ -54,6 +54,105 @@ pub(crate) struct MeetingSummaryDto {
     pub status: String,
     pub microphone_recording: Option<String>,
     pub system_recording: Option<String>,
+    pub audio_codec: Option<String>,
+    #[ts(type = "number")]
+    pub total_size_bytes: u64,
+    #[ts(type = "number | null")]
+    pub active_version_id: Option<i64>,
+    #[ts(type = "number")]
+    pub version_count: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/api/bindings/ModelInfoDto.ts")]
+pub(crate) struct ModelInfoDto {
+    pub id: String,
+    pub name: String,
+    pub file_name: String,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    pub is_bundled: bool,
+    pub roles: Vec<String>,
+    pub max_speakers: Option<u32>,
+}
+
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/api/bindings/TranscriptVersionDto.ts")]
+pub(crate) struct TranscriptVersionDto {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub meeting_id: String,
+    #[ts(type = "number")]
+    pub created_at_ms: u64,
+    pub kind: String,
+    pub reason: String,
+    pub model_id: Option<String>,
+    pub model_name: Option<String>,
+    pub diarization_model_id: Option<String>,
+    pub requested_speakers: Option<u32>,
+    pub detected_speakers: Option<u32>,
+    #[ts(type = "number")]
+    pub segment_count: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/api/bindings/TranscriptSegmentDto.ts")]
+pub(crate) struct TranscriptSegmentDto {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub source: String,
+    pub speaker: String,
+    #[ts(type = "number")]
+    pub start_ms: u64,
+    #[ts(type = "number")]
+    pub end_ms: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/api/bindings/TranscriptDetailDto.ts")]
+pub(crate) struct TranscriptDetailDto {
+    pub meeting_id: String,
+    #[ts(type = "number | null")]
+    pub active_version_id: Option<i64>,
+    pub selected_version: Option<TranscriptVersionDto>,
+    pub versions: Vec<TranscriptVersionDto>,
+    pub segments: Vec<TranscriptSegmentDto>,
+}
+
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/api/bindings/RetranscribeRequestDto.ts")]
+pub(crate) struct RetranscribeRequestDto {
+    pub meeting_id: String,
+    pub asr_model_id: String,
+    pub diarization_model_id: Option<String>,
+    pub num_speakers: Option<u32>,
+}
+
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(
+    export,
+    export_to = "../../src/api/bindings/RetranscriptionProgressDto.ts"
+)]
+pub(crate) struct RetranscriptionProgressDto {
+    #[ts(type = "number")]
+    pub job_id: i64,
+    pub meeting_id: String,
+    pub phase: String,
+    pub progress: f32,
+    #[ts(type = "number | null")]
+    pub version_id: Option<i64>,
+    pub warning: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NewSegment {
+    pub source: String,
+    pub speaker_label: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use crate::models::{MeetingMetadata, MeetingSummaryDto};
+use crate::models::{
+    MeetingMetadata, MeetingSummaryDto, NewSegment, TranscriptDetailDto, TranscriptSegmentDto,
+    TranscriptVersionDto,
+};
 use anyhow::{Context, Result};
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -11,7 +14,7 @@ pub(crate) const MODEL_RESOURCE: &str = "models/whisper-base.en-Q5_K_M.gguf";
 
 pub(crate) const MIN_FREE_SPACE_BYTES: u64 = 100 * 1024 * 1024;
 pub(crate) const RECORDING_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
-const CURRENT_SCHEMA_VERSION: i64 = 3;
+const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 pub(crate) struct Database {
     connection: Connection,
@@ -83,6 +86,9 @@ impl Database {
         if version < 3 {
             Self::apply_migration(&mut connection, 3, M1_SCHEMA)?;
         }
+        if version < 4 {
+            Self::apply_migration(&mut connection, 4, M4_SCHEMA)?;
+        }
         Ok(Self { connection })
     }
 
@@ -125,7 +131,9 @@ impl Database {
 
     pub(crate) fn meeting_summaries(&self) -> Result<Vec<MeetingSummaryDto>> {
         let mut statement = self.connection.prepare(
-            "SELECT id, title, start_time_ms, duration_ms, status FROM meetings
+            "SELECT id, title, start_time_ms, duration_ms, status, active_version_id,
+                    (SELECT COUNT(*) FROM transcript_versions tv WHERE tv.meeting_id = meetings.id)
+             FROM meetings
              WHERE deleted_at_ms IS NULL ORDER BY start_time_ms DESC",
         )?;
         let rows = statement.query_map([], |row| {
@@ -135,30 +143,55 @@ impl Database {
                 row.get::<_, i64>(2)?,
                 row.get::<_, i64>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, i64>(6)?,
             ))
         })?;
         let mut meetings = Vec::new();
         for row in rows {
-            let (meeting_id, title, start_time_ms, duration_ms, status) = row?;
-            let mut source_statement = self
-                .connection
-                .prepare("SELECT source, file_path FROM recording_sources WHERE meeting_id=?1")?;
-            let sources = source_statement
-                .query_map([&meeting_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        PathBuf::from(row.get::<_, String>(1)?),
-                    ))
-                })?
-                .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
-            let microphone_recording = sources
-                .get("microphone")
-                .filter(|path| path.is_file())
-                .map(|path| path.to_string_lossy().into_owned());
-            let system_recording = sources
-                .get("system")
-                .filter(|path| path.is_file())
-                .map(|path| path.to_string_lossy().into_owned());
+            let (
+                meeting_id,
+                title,
+                start_time_ms,
+                duration_ms,
+                status,
+                active_version_id,
+                version_count,
+            ) = row?;
+            let mut source_statement = self.connection.prepare(
+                "SELECT source, file_path, codec, size_bytes FROM recording_sources WHERE meeting_id=?1",
+            )?;
+            let mut microphone_recording = None;
+            let mut system_recording = None;
+            let mut total_size_bytes = 0u64;
+            let mut audio_codec: Option<String> = None;
+
+            let source_rows = source_statement.query_map([&meeting_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    PathBuf::from(row.get::<_, String>(1)?),
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            for source_row in source_rows {
+                let (source, path, codec, size_bytes) = source_row?;
+                if path.is_file() {
+                    let path_str = path.to_string_lossy().into_owned();
+                    let actual_size = std::fs::metadata(&path)
+                        .map(|m| m.len())
+                        .unwrap_or(size_bytes.max(0) as u64);
+                    total_size_bytes = total_size_bytes.saturating_add(actual_size);
+                    if audio_codec.is_none() {
+                        audio_codec = Some(codec);
+                    }
+                    match source.as_str() {
+                        "microphone" => microphone_recording = Some(path_str),
+                        "system" => system_recording = Some(path_str),
+                        _ => {}
+                    }
+                }
+            }
             meetings.push(MeetingSummaryDto {
                 meeting_id,
                 title,
@@ -167,9 +200,339 @@ impl Database {
                 status,
                 microphone_recording,
                 system_recording,
+                audio_codec,
+                total_size_bytes,
+                active_version_id,
+                version_count: version_count.max(0) as u64,
             });
         }
         Ok(meetings)
+    }
+
+    pub(crate) fn get_recording_source_paths(
+        &self,
+        meeting_id: &str,
+    ) -> Result<std::collections::HashMap<String, PathBuf>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT source, file_path FROM recording_sources WHERE meeting_id=?1")?;
+        let map = statement
+            .query_map([meeting_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    PathBuf::from(row.get::<_, String>(1)?),
+                ))
+            })?
+            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+        Ok(map)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finalize_recording_source(
+        &self,
+        meeting_id: &str,
+        source: &str,
+        file_path: &Path,
+        codec: &str,
+        size_bytes: u64,
+        original_size_bytes: Option<u64>,
+        checksum: Option<&str>,
+    ) -> Result<()> {
+        self.connection.execute(
+            "UPDATE recording_sources
+             SET file_path=?3, codec=?4, size_bytes=?5, original_size_bytes=?6,
+                 checksum=?7, status='available'
+             WHERE meeting_id=?1 AND source=?2",
+            params![
+                meeting_id,
+                source,
+                file_path.to_string_lossy().as_ref(),
+                codec,
+                size_bytes as i64,
+                original_size_bytes.map(|v| v as i64),
+                checksum
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_transcript_version(
+        &self,
+        meeting_id: &str,
+        kind: &str,
+        reason: &str,
+        model_id: Option<&str>,
+        model_name: Option<&str>,
+        diarization_model_id: Option<&str>,
+        requested_speakers: Option<u32>,
+        detected_speakers: Option<u32>,
+        settings_json: &str,
+    ) -> Result<i64> {
+        let created_at_ms = current_time_ms()?;
+        self.connection.execute(
+            "INSERT INTO transcript_versions(
+                meeting_id, created_at_ms, reason, snapshot, kind,
+                model_id, model_name, diarization_model_id,
+                requested_speakers, detected_speakers, settings_json
+             ) VALUES (?1, ?2, ?3, '', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                meeting_id,
+                created_at_ms,
+                reason,
+                kind,
+                model_id,
+                model_name,
+                diarization_model_id,
+                requested_speakers.map(i64::from),
+                detected_speakers.map(i64::from),
+                settings_json
+            ],
+        )?;
+        Ok(self.connection.last_insert_rowid())
+    }
+
+    pub(crate) fn insert_segment(
+        &self,
+        meeting_id: &str,
+        version_id: i64,
+        segment: &NewSegment,
+    ) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO segments(
+                meeting_id, version_id, source, speaker_label,
+                start_ms, end_ms, text, is_edited
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            params![
+                meeting_id,
+                version_id,
+                segment.source,
+                segment.speaker_label,
+                segment.start_ms as i64,
+                segment.end_ms as i64,
+                segment.text
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn set_active_transcript_version(
+        &self,
+        meeting_id: &str,
+        version_id: i64,
+    ) -> Result<()> {
+        let exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transcript_versions WHERE id=?1 AND meeting_id=?2)",
+            params![version_id, meeting_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            anyhow::bail!("transcript version {version_id} does not belong to meeting {meeting_id}");
+        }
+        self.connection.execute(
+            "UPDATE meetings SET active_version_id=?2 WHERE id=?1",
+            params![meeting_id, version_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn set_active_version_if_unset(
+        &self,
+        meeting_id: &str,
+        version_id: i64,
+    ) -> Result<()> {
+        self.connection.execute(
+            "UPDATE meetings SET active_version_id=?2 WHERE id=?1 AND active_version_id IS NULL",
+            params![meeting_id, version_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn list_transcript_versions(
+        &self,
+        meeting_id: &str,
+    ) -> Result<Vec<TranscriptVersionDto>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT tv.id, tv.meeting_id, tv.created_at_ms, tv.kind, tv.reason,
+                    tv.model_id, tv.model_name, tv.diarization_model_id,
+                    tv.requested_speakers, tv.detected_speakers,
+                    (SELECT COUNT(*) FROM segments s WHERE s.version_id = tv.id)
+             FROM transcript_versions tv
+             WHERE tv.meeting_id = ?1
+             ORDER BY tv.created_at_ms DESC, tv.id DESC",
+        )?;
+        let rows = stmt
+            .query_map([meeting_id], |row| {
+                Ok(TranscriptVersionDto {
+                    id: row.get(0)?,
+                    meeting_id: row.get(1)?,
+                    created_at_ms: row.get::<_, i64>(2)?.max(0) as u64,
+                    kind: row.get(3)?,
+                    reason: row.get(4)?,
+                    model_id: row.get(5)?,
+                    model_name: row.get(6)?,
+                    diarization_model_id: row.get(7)?,
+                    requested_speakers: row.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u32),
+                    detected_speakers: row.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u32),
+                    segment_count: row.get::<_, i64>(10)?.max(0) as u64,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub(crate) fn get_meeting_transcript(
+        &self,
+        meeting_id: &str,
+        requested_version_id: Option<i64>,
+    ) -> Result<TranscriptDetailDto> {
+        let active_version_id: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT active_version_id FROM meetings WHERE id=?1 AND deleted_at_ms IS NULL",
+                [meeting_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        let versions = self.list_transcript_versions(meeting_id)?;
+        let selected_version = requested_version_id
+            .and_then(|vid| versions.iter().find(|v| v.id == vid).cloned())
+            .or_else(|| {
+                active_version_id
+                    .and_then(|vid| versions.iter().find(|v| v.id == vid).cloned())
+            })
+            .or_else(|| versions.first().cloned());
+
+        let segments = if let Some(version) = &selected_version {
+            let mut stmt = self.connection.prepare(
+                "SELECT id, source, speaker_label, start_ms, end_ms, text
+                 FROM segments
+                 WHERE meeting_id=?1 AND version_id=?2
+                 ORDER BY start_ms ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![meeting_id, version.id], |row| {
+                    Ok(TranscriptSegmentDto {
+                        id: row.get(0)?,
+                        source: row.get(1)?,
+                        speaker: row.get(2)?,
+                        start_ms: row.get::<_, i64>(3)?.max(0) as u64,
+                        end_ms: row.get::<_, i64>(4)?.max(0) as u64,
+                        text: row.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        } else {
+            Vec::new()
+        };
+
+        Ok(TranscriptDetailDto {
+            meeting_id: meeting_id.to_string(),
+            active_version_id,
+            selected_version,
+            versions,
+            segments,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_retranscription_result(
+        &mut self,
+        meeting_id: &str,
+        job_id: i64,
+        model_id: &str,
+        model_name: &str,
+        diarization_model_id: Option<&str>,
+        requested_speakers: Option<u32>,
+        detected_speakers: Option<u32>,
+        settings_json: &str,
+        segments: &[NewSegment],
+    ) -> Result<i64> {
+        let created_at_ms = current_time_ms()?;
+        let snapshot = segments
+            .iter()
+            .map(|s| format!("[{}] {}: {}", s.start_ms, s.speaker_label, s.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let tx = self.connection.transaction()?;
+        tx.execute(
+            "INSERT INTO transcript_versions(
+                meeting_id, created_at_ms, reason, snapshot, kind,
+                model_id, model_name, diarization_model_id,
+                requested_speakers, detected_speakers, settings_json
+             ) VALUES (?1, ?2, 'retranscribe', ?3, 'retranscribe', ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                meeting_id,
+                created_at_ms,
+                snapshot,
+                model_id,
+                model_name,
+                diarization_model_id,
+                requested_speakers.map(i64::from),
+                detected_speakers.map(i64::from),
+                settings_json
+            ],
+        )?;
+        let version_id = tx.last_insert_rowid();
+
+        for seg in segments {
+            tx.execute(
+                "INSERT INTO segments(
+                    meeting_id, version_id, source, speaker_label,
+                    start_ms, end_ms, text, is_edited
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                params![
+                    meeting_id,
+                    version_id,
+                    seg.source,
+                    seg.speaker_label,
+                    seg.start_ms as i64,
+                    seg.end_ms as i64,
+                    seg.text
+                ],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE meetings SET active_version_id=?2 WHERE id=?1",
+            params![meeting_id, version_id],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET status='completed', progress=1.0, error=NULL WHERE id=?1",
+            [job_id],
+        )?;
+        tx.commit()?;
+        Ok(version_id)
+    }
+
+    pub(crate) fn create_job(&self, meeting_id: &str, job_type: &str) -> Result<i64> {
+        let created_at_ms = current_time_ms()?;
+        self.connection.execute(
+            "INSERT INTO jobs(meeting_id, type, status, progress, attempts, created_at_ms)
+             VALUES (?1, ?2, 'running', 0.0, 1, ?3)",
+            params![meeting_id, job_type, created_at_ms],
+        )?;
+        Ok(self.connection.last_insert_rowid())
+    }
+
+    pub(crate) fn update_job_progress(&self, job_id: i64, progress: f32) -> Result<()> {
+        self.connection.execute(
+            "UPDATE jobs SET progress=?2 WHERE id=?1",
+            params![job_id, f64::from(progress.clamp(0.0, 1.0))],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_job_error(&self, job_id: i64, status: &str, error: &str) -> Result<()> {
+        self.connection.execute(
+            "UPDATE jobs SET status=?2, error=?3 WHERE id=?1",
+            params![job_id, status, error],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn add_recording_source(
@@ -489,10 +852,34 @@ const M1_SCHEMA: &str = r#"
             END;
 "#;
 
+fn current_time_ms() -> Result<i64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64)
+}
+
+const M4_SCHEMA: &str = r#"
+    ALTER TABLE recording_sources ADD COLUMN codec TEXT NOT NULL DEFAULT 'wav';
+    ALTER TABLE recording_sources ADD COLUMN original_size_bytes INTEGER;
+
+    ALTER TABLE transcript_versions ADD COLUMN kind TEXT NOT NULL DEFAULT 'live';
+    ALTER TABLE transcript_versions ADD COLUMN model_id TEXT;
+    ALTER TABLE transcript_versions ADD COLUMN model_name TEXT;
+    ALTER TABLE transcript_versions ADD COLUMN diarization_model_id TEXT;
+    ALTER TABLE transcript_versions ADD COLUMN requested_speakers INTEGER;
+    ALTER TABLE transcript_versions ADD COLUMN detected_speakers INTEGER;
+    ALTER TABLE transcript_versions ADD COLUMN settings_json TEXT NOT NULL DEFAULT '{}';
+
+    ALTER TABLE meetings ADD COLUMN active_version_id INTEGER REFERENCES transcript_versions(id) ON DELETE SET NULL;
+    CREATE INDEX IF NOT EXISTS idx_segments_version_time ON segments(version_id, start_ms);
+"#;
+
 pub(crate) struct MeetingRecordingPaths {
     pub(crate) directory: PathBuf,
     pub(crate) microphone: PathBuf,
     pub(crate) system: PathBuf,
+    pub(crate) microphone_flac: PathBuf,
+    pub(crate) system_flac: PathBuf,
 }
 
 #[cfg(test)]
@@ -515,6 +902,8 @@ pub(crate) fn meeting_recording_paths_at(
     Ok(MeetingRecordingPaths {
         microphone: directory.join(format!("microphone-{meeting_id}.wav")),
         system: directory.join(format!("system-{meeting_id}.wav")),
+        microphone_flac: directory.join(format!("microphone-{meeting_id}.flac")),
+        system_flac: directory.join(format!("system-{meeting_id}.flac")),
         directory,
     })
 }
@@ -604,12 +993,13 @@ mod tests {
     #[test]
     fn sqlite_migrations_create_schema_and_indexes() {
         let db = Database::in_memory().expect("database");
-        assert_eq!(db.schema_version().expect("version"), 3);
+        assert_eq!(db.schema_version().expect("version"), 4);
         assert!(db.table_exists("meetings").expect("table"));
         assert!(
             db.index_exists("idx_transcript_segments_meeting_time")
                 .expect("index")
         );
+        assert!(db.index_exists("idx_segments_version_time").expect("index"));
     }
 
     #[test]
@@ -692,7 +1082,7 @@ mod tests {
 
         let db = Database::from_connection(connection).expect("migrate v2 database");
 
-        assert_eq!(db.schema_version().expect("version"), 3);
+        assert_eq!(db.schema_version().expect("version"), 4);
         assert_eq!(
             db.meeting_status("legacy-1").expect("legacy meeting"),
             Some("completed".to_string())
