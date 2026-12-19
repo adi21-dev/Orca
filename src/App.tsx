@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import StorageSettingsPanel from "./StorageSettingsPanel";
 import MeetingsList from "./MeetingsList";
+import MeetingNotes from "./MeetingNotes";
 import RetranscribeModal from "./RetranscribeModal";
 import {
   IconClose,
@@ -370,6 +371,7 @@ function App() {
             )}
           </div>
         )}
+        {selectedMeeting && !isRecording && <MeetingNotes key={selectedMeeting.meeting_id} meetingId={selectedMeeting.meeting_id} />}
         <MeetingsList
           meetings={meetings}
           selectedMeetingId={selectedMeetingId}

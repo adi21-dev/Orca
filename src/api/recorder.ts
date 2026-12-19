@@ -164,6 +164,19 @@ export async function renameMeeting(meetingId: string, title: string): Promise<v
   catch (error) { return rethrow(error); }
 }
 
+export async function getMeetingNotes(meetingId: string): Promise<string> {
+  try {
+    const result: unknown = await invoke("get_meeting_notes", { meetingId });
+    if (typeof result !== "string") throw new Error("Invalid notes response.");
+    return result;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function saveMeetingNotes(meetingId: string, notes: string): Promise<void> {
+  try { await invoke("save_meeting_notes", { meetingId, notes }); }
+  catch (error) { return rethrow(error); }
+}
+
 export async function listModels(): Promise<ModelInfoDto[]> {
   try {
     const result: unknown = await invoke("list_models");

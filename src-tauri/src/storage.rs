@@ -143,6 +143,17 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn meeting_notes(&self, id: &str) -> Result<String> {
+        Ok(self.connection.query_row("SELECT notes FROM meetings WHERE id = ?1", [id], |row| row.get(0))?)
+    }
+
+    pub(crate) fn save_meeting_notes(&self, id: &str, notes: &str) -> Result<()> {
+        anyhow::ensure!(notes.len() <= 100_000, "Notes are too long");
+        let changed = self.connection.execute("UPDATE meetings SET notes = ?1 WHERE id = ?2", params![notes, id])?;
+        anyhow::ensure!(changed == 1, "Meeting not found");
+        Ok(())
+    }
+
     pub(crate) fn meeting_summaries(&self) -> Result<Vec<MeetingSummaryDto>> {
         let mut statement = self.connection.prepare(
             "SELECT id, title, start_time_ms, duration_ms, status, active_version_id,

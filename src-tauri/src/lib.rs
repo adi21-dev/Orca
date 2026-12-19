@@ -11,7 +11,7 @@ mod storage_settings;
 mod transcription;
 
 use commands::{
-    cancel_retranscription, check_storage_location, confirm_storage_move_cleanup,
+    cancel_retranscription, check_storage_location, confirm_storage_move_cleanup, get_meeting_notes, save_meeting_notes,
     get_audio_devices, get_meeting_transcript, get_storage_migration_state, get_storage_settings,
     list_meetings, list_models, migrate_storage, pause_recording, rename_meeting, resume_recording,
     save_storage_settings, set_active_transcript_version, start_recording, start_retranscription,
@@ -64,6 +64,8 @@ pub fn run() {
             resume_recording,
             get_storage_settings,
             list_meetings,
+            get_meeting_notes,
+            save_meeting_notes,
             rename_meeting,
             list_models,
             get_meeting_transcript,

@@ -245,6 +245,18 @@ pub(crate) fn rename_meeting(
 }
 
 #[tauri::command]
+pub(crate) fn get_meeting_notes(storage: tauri::State<'_, StorageManager>, meeting_id: String) -> Result<String, CommandError> {
+    (|| -> anyhow::Result<String> { Database::open(&storage.paths()?.data_root)?.meeting_notes(&meeting_id) })()
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_meeting_notes", error))
+}
+
+#[tauri::command]
+pub(crate) fn save_meeting_notes(storage: tauri::State<'_, StorageManager>, meeting_id: String, notes: String) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> { Database::open(&storage.paths()?.data_root)?.save_meeting_notes(&meeting_id, &notes) })()
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "save_meeting_notes", error))
+}
+
+#[tauri::command]
 pub(crate) fn list_models(
     app: tauri::AppHandle,
 ) -> std::result::Result<Vec<ModelInfoDto>, CommandError> {

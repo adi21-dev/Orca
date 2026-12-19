@@ -1094,3 +1094,6 @@ input:focus-visible {
   width: 100%;
   margin-bottom: 12px;
 }
+
+.orca-meeting-notes { margin: 12px 0; }
+.orca-meeting-notes textarea { width: 100%; resize: vertical; }
