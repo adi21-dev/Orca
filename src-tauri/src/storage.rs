@@ -561,6 +561,13 @@ impl Database {
             .join("\n");
 
         let tx = self.connection.transaction()?;
+        // Claim completion inside the same transaction as the new transcript.
+        // A worker finishing after shutdown or cancellation must not publish it.
+        let updated = tx.execute(
+            "UPDATE jobs SET status='completed', progress=1.0, error=NULL WHERE id=?1 AND meeting_id=?2 AND status='running'",
+            params![job_id, meeting_id],
+        )?;
+        anyhow::ensure!(updated == 1, "job is no longer running");
         tx.execute(
             "INSERT INTO transcript_versions(
                 meeting_id, created_at_ms, reason, snapshot, kind,
@@ -602,10 +609,6 @@ impl Database {
         tx.execute(
             "UPDATE meetings SET active_version_id=?2 WHERE id=?1",
             params![meeting_id, version_id],
-        )?;
-        tx.execute(
-            "UPDATE jobs SET status='completed', progress=1.0, error=NULL WHERE id=?1",
-            [job_id],
         )?;
         tx.commit()?;
         Ok(version_id)
@@ -1170,6 +1173,18 @@ mod tests {
         let jobs = db.meeting_jobs("m").expect("jobs");
         assert_eq!(jobs.iter().find(|job| job.0 == running).expect("running").2, "interrupted");
         assert_eq!(jobs.iter().find(|job| job.0 == completed).expect("completed").2, "completed");
+    }
+
+    #[test]
+    fn interrupted_job_cannot_publish_a_late_transcript() {
+        let mut db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        let id = db.create_job("m", "retranscribe", Some("{} ")).expect("job");
+        db.interrupt_running_job(id).expect("interrupt");
+        assert!(db.save_retranscription_result("m", id, "model", "model", None, None, None, "{}", &[]).is_err());
+        let count: i64 = db.connection.query_row("SELECT COUNT(*) FROM transcript_versions WHERE meeting_id='m'", [], |row| row.get(0)).expect("versions");
+        assert_eq!(count, 0);
+        assert_eq!(db.meeting_jobs("m").expect("jobs")[0].2, "interrupted");
     }
 
     #[test]
