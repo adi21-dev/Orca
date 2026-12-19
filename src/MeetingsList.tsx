@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { MeetingSummaryDto } from "./api/recorder";
 import { IconRefresh } from "./components/Icons";
 
@@ -40,6 +41,10 @@ export default function MeetingsList({
   onRefresh,
   disabled = false,
 }: MeetingsListProps) {
+  const [search, setSearch] = useState("");
+  const query = search.trim().toLocaleLowerCase();
+  const filteredMeetings = meetings.filter((meeting) => meeting.title.toLocaleLowerCase().includes(query));
+
   return (
     <section className="orca-meetings" aria-label="Saved Meetings">
       <div className="orca-meetings-header">
@@ -56,15 +61,26 @@ export default function MeetingsList({
         </button>
       </div>
 
+      <input
+        type="search"
+        className="orca-input orca-meetings-search"
+        aria-label="Search meetings by title"
+        placeholder="Search meetings"
+        value={search}
+        onChange={(event) => setSearch(event.target.value)}
+      />
+
       {meetings.length === 0 ? (
         <div className="orca-meetings-empty">
           No saved recordings yet.
           <br />
           Start a session to capture and compress audio locally.
         </div>
+      ) : filteredMeetings.length === 0 ? (
+        <div className="orca-meetings-empty" role="status">No meetings match your search.</div>
       ) : (
         <div className="orca-meetings-list">
-          {meetings.map((meeting) => {
+          {filteredMeetings.map((meeting) => {
             const isSelected = meeting.meeting_id === selectedMeetingId;
             const codecLabel = meeting.audio_codec ? meeting.audio_codec.toUpperCase() : "RAW";
             return (

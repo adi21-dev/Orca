@@ -1089,3 +1089,8 @@ input:focus-visible {
     transition-duration: 0.01ms !important;
   }
 }
+
+.orca-meetings-search {
+  width: 100%;
+  margin-bottom: 12px;
+}

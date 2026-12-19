@@ -1,0 +1,23 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import MeetingsList from "./MeetingsList";
+import type { MeetingSummaryDto } from "./api/recorder";
+
+afterEach(cleanup);
+
+it("filters meeting titles case-insensitively and restores the list when cleared", () => {
+  const meeting = (id: string, title: string): MeetingSummaryDto => ({
+    meeting_id: id, title, start_time_ms: 0, duration_ms: 0, status: "completed",
+    microphone_recording: null, system_recording: null, audio_codec: null,
+    total_size_bytes: 0, active_version_id: null, version_count: 0,
+  });
+  render(<MeetingsList meetings={[meeting("1", "Project Alpha"), meeting("2", "Weekly review")]} selectedMeetingId={null} onSelect={vi.fn()} onRefresh={vi.fn()} />);
+  const search = screen.getByRole("searchbox", { name: /search meetings/i });
+  fireEvent.change(search, { target: { value: " ALPHA " } });
+  expect(screen.getByText("Project Alpha")).toBeInTheDocument();
+  expect(screen.queryByText("Weekly review")).not.toBeInTheDocument();
+  fireEvent.change(search, { target: { value: "missing" } });
+  expect(screen.getByRole("status")).toHaveTextContent("No meetings match your search.");
+  fireEvent.change(search, { target: { value: "" } });
+  expect(screen.getByText("Weekly review")).toBeInTheDocument();
+});
