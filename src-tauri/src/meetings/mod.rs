@@ -44,6 +44,31 @@ fn data_dir_db(paths: &StoragePaths) -> anyhow::Result<Database> {
     Database::open(&paths.data_root)
 }
 
+pub(crate) fn recover_recording_audio(paths: &StoragePaths, db: &Database) -> Result<()> {
+    let root = paths.recordings.canonicalize()?;
+    for (meeting_id, source, path) in db.interrupted_sources()? {
+        let Ok(path) = path.canonicalize() else { continue };
+        if !path.starts_with(&root) || path.extension().and_then(|v| v.to_str()) != Some("wav") {
+            continue;
+        }
+        let Ok(mut reader) = hound::WavReader::open(&path) else { continue };
+        if reader.duration() > 0 && reader.samples::<i16>().all(|sample| sample.is_ok()) { continue; }
+        let recovered = path.with_file_name(format!("{}-recovered.wav", source));
+        if !recovered.exists() {
+            if let Err(error) = crate::audio::codec::recover_interrupted_wav(&path, &recovered) {
+                tracing::warn!(%error, meeting_id, source, "unable to recover WAV");
+                continue;
+            }
+        }
+        if let Ok(reader) = hound::WavReader::open(&recovered) {
+            if reader.duration() > 0 {
+                db.finalize_recording_source(&meeting_id, &source, &recovered, "wav", recovered.metadata()?.len(), None, None)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn heartbeat(paths: &StoragePaths, meeting_id: &str) {
     let timestamp_ms = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         Ok(duration) => duration.as_millis() as i64,

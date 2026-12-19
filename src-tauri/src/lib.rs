@@ -44,7 +44,10 @@ pub fn run() {
                 match storage::Database::open(&paths.data_root) {
                     Ok(database) => {
                         if let Err(error) = database.recover_interrupted() {
-                            tracing::warn!(error = %error, "failed to recover interrupted recordings");
+                            tracing::warn!(error = %error, "failed to mark interrupted recordings");
+                        }
+                        if let Err(error) = meetings::recover_recording_audio(&paths, &database) {
+                            tracing::warn!(error = %error, "failed to recover interrupted audio");
                         }
                     }
                     Err(error) => {

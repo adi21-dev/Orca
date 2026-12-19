@@ -723,6 +723,14 @@ impl Database {
         )?)
     }
 
+    pub(crate) fn interrupted_sources(&self) -> Result<Vec<(String, String, PathBuf)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT s.meeting_id, s.source, s.file_path FROM recording_sources s JOIN meetings m ON m.id=s.meeting_id WHERE m.status='interrupted' AND m.deleted_at_ms IS NULL"
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, PathBuf::from(row.get::<_, String>(2)?))))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub(crate) fn recover_interrupted(&self) -> Result<usize> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
