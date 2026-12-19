@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import StorageSettingsPanel from "./StorageSettingsPanel";
 import MeetingsList from "./MeetingsList";
+import { subtitles } from "./subtitles";
 import RecordingPlayer, { type RecordingPlayerHandle } from "./RecordingPlayer";
 import MeetingNotes from "./MeetingNotes";
 import RetranscribeModal from "./RetranscribeModal";
@@ -356,11 +357,17 @@ function App() {
     }
   };
 
-  const handleExport = (format: "json" | "txt" | "md") => {
+  const handleExport = (format: "json" | "txt" | "md" | "srt" | "vtt") => {
     if (transcripts.length === 0) return;
 
     const { content, mimeType, extension } =
-      format === "json"
+      (format === "srt" || format === "vtt") && transcriptDetail && transcriptDetail.meeting_id === selectedMeetingId
+        ? {
+            content: subtitles(transcriptDetail.segments, format),
+            mimeType: format === "vtt" ? "text/vtt" : "application/x-subrip",
+            extension: format,
+          }
+        : format === "json"
         ? {
             content: JSON.stringify(transcripts, null, 2),
             mimeType: "application/json",
@@ -669,6 +676,10 @@ function App() {
                         <IconDownload size={13} />
                         Export TXT
                       </button>
+                      {transcriptDetail?.meeting_id === selectedMeetingId && transcriptDetail.selected_version && <>
+                        <button type="button" className="orca-btn orca-btn-sm" onClick={() => handleExport("srt")}>Export SRT</button>
+                        <button type="button" className="orca-btn orca-btn-sm" onClick={() => handleExport("vtt")}>Export VTT</button>
+                      </>}
                       <button type="button" className="orca-btn orca-btn-sm" onClick={() => handleExport("md")}>
                         <IconDownload size={13} /> Export Markdown
                       </button>
