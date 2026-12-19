@@ -1112,3 +1112,6 @@ input:focus-visible {
 .orca-badge.is-warning { color: #8a4a00; background: #fff0c2; }
 .orca-recovery-notice { padding: 12px 16px; margin-bottom: 16px; color: #633900; background: #fff0c2; border-radius: 8px; }
 .orca-recovery-notice p { margin: 4px 0 0; }
+
+.orca-installed-models { padding: 20px; margin-top: 16px; }
+.orca-installed-models li { margin-top: 12px; overflow-wrap: anywhere; }

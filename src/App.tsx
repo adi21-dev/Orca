@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import StorageSettingsPanel from "./StorageSettingsPanel";
+import InstalledModels from "./InstalledModels";
 import MeetingsList from "./MeetingsList";
 import { subtitles } from "./subtitles";
 import RecordingPlayer, { type RecordingPlayerHandle } from "./RecordingPlayer";
@@ -481,7 +482,10 @@ function App() {
       {/* Main Workspace */}
       <main className="orca-main">
         {activeView === "settings" ? (
-          <StorageSettingsPanel disabled={isRecording || isBusy} />
+          <>
+            <StorageSettingsPanel disabled={isRecording || isBusy} />
+            <InstalledModels />
+          </>
         ) : (
           <>
             {/* Top Studio Toolbar */}
