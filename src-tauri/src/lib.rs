@@ -13,7 +13,7 @@ mod transcription;
 use commands::{
     reassign_segment_speaker, rename_transcript_speaker, edit_transcript_segment, recording_playback_path, list_meeting_tags, add_meeting_tag, remove_meeting_tag, search_meeting_content, cancel_retranscription, check_storage_location, confirm_storage_move_cleanup, get_meeting_notes, save_meeting_notes,
     get_audio_devices, get_meeting_transcript, get_storage_migration_state, get_storage_settings,
-    list_meetings, list_models, migrate_storage, pause_recording, rename_meeting, resume_recording,
+    import_model, list_meetings, list_models, migrate_storage, pause_recording, rename_meeting, resume_recording,
     save_storage_settings, set_active_transcript_version, start_recording, start_retranscription,
     stop_recording,
 };
@@ -79,6 +79,7 @@ pub fn run() {
             save_meeting_notes,
             rename_meeting,
             list_models,
+            import_model,
             get_meeting_transcript,
             set_active_transcript_version,
             start_retranscription,

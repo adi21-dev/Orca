@@ -231,6 +231,11 @@ export async function renameTranscriptSpeaker(meetingId: string, versionId: numb
   catch (error) { return rethrow(error); }
 }
 
+export async function importModel(sourcePath: string): Promise<void> {
+  try { await invoke("import_model", { sourcePath }); }
+  catch (error) { return rethrow(error); }
+}
+
 export async function listModels(): Promise<ModelInfoDto[]> {
   try {
     const result: unknown = await invoke("list_models");

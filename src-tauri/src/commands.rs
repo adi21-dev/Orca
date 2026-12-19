@@ -316,6 +316,15 @@ pub(crate) fn rename_transcript_speaker(storage: tauri::State<'_, StorageManager
 }
 
 #[tauri::command]
+pub(crate) async fn import_model(app: tauri::AppHandle, source_path: String) -> Result<(), CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        models_catalog::import_model(&app, std::path::Path::new(&source_path))
+    }).await
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "import_model", error))?
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "import_model", error))
+}
+
+#[tauri::command]
 pub(crate) fn list_models(
     app: tauri::AppHandle,
 ) -> std::result::Result<Vec<ModelInfoDto>, CommandError> {

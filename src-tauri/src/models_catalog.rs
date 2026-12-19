@@ -142,7 +142,36 @@ pub(crate) fn resolve_model_by_id(app: &tauri::AppHandle, model_id: &str) -> Res
     Ok(resolved)
 }
 
-#[allow(dead_code)]
+pub(crate) fn import_model(app: &tauri::AppHandle, source: &Path) -> Result<()> {
+    anyhow::ensure!(is_model_file_name(source), "model must have a .gguf extension");
+    validate_model_path(source)?;
+    let name = source.file_name().context("model filename missing")?;
+    let paths = app.state::<StorageManager>().paths()?;
+    fs::create_dir_all(&paths.models)?;
+    let destination = paths.models.join(name);
+    anyhow::ensure!(!destination.exists(), "model already exists");
+    let temporary = paths.models.join(format!(".import-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        let mut input = fs::File::open(source)?;
+        let mut magic = [0u8; 4];
+        std::io::Read::read_exact(&mut input, &mut magic)?;
+        anyhow::ensure!(&magic == b"GGUF", "file is not a GGUF model");
+        std::io::Seek::rewind(&mut input)?;
+        let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        drop(output);
+        validate_model_path(&temporary)?;
+        // Hard linking publishes only if the destination does not already exist.
+        fs::hard_link(&temporary, &destination)?;
+        Ok(())
+    })();
+    if let Err(error) = fs::remove_file(&temporary) {
+        if error.kind() != std::io::ErrorKind::NotFound { tracing::warn!(%error, "unable to remove temporary model file"); }
+    }
+    result
+}
+
 pub(crate) fn is_model_file_name(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
