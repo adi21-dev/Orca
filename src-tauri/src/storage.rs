@@ -14,7 +14,7 @@ pub(crate) const MODEL_RESOURCE: &str = "models/whisper-base.en-Q5_K_M.gguf";
 
 pub(crate) const MIN_FREE_SPACE_BYTES: u64 = 100 * 1024 * 1024;
 pub(crate) const RECORDING_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
-const CURRENT_SCHEMA_VERSION: i64 = 7;
+const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 pub(crate) struct Database {
     connection: Connection,
@@ -125,6 +125,9 @@ impl Database {
                 );
                 CREATE INDEX idx_jobs_queue ON jobs(queue_managed, status, id);
             "#)?;
+        }
+        if version < 8 {
+            Self::apply_migration(&mut connection, 8, "ALTER TABLE jobs ADD COLUMN phase TEXT NOT NULL DEFAULT 'queued';")?;
         }
         // Automatic processing applies only to recordings started after this
         // setting is initialized or re-enabled, never to a pre-existing library.
@@ -732,13 +735,13 @@ impl Database {
 
     pub(crate) fn request_job_cancel(&self, job_id: i64) -> Result<Option<(String, String)>> {
         Ok(self.connection.query_row(
-            "UPDATE jobs SET status=CASE status WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END, error='Cancelled by user' WHERE id=?1 AND queue_managed=1 AND status IN ('queued','running') RETURNING meeting_id, status", [job_id],
+            "UPDATE jobs SET status=CASE WHEN status IN ('queued','interrupted') THEN 'cancelled' ELSE 'cancelling' END, error='Cancelled by user' WHERE id=?1 AND queue_managed=1 AND status IN ('queued','running','interrupted') RETURNING meeting_id, status", [job_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?)
     }
 
     pub(crate) fn job_cancellation_requested(&self, job_id: i64) -> Result<bool> {
-        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='cancelling')", [job_id], |row| row.get(0))?)
+        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status IN ('cancelling','interrupted'))", [job_id], |row| row.get(0))?)
     }
 
     pub(crate) fn checkpoint_metadata(&self, job_id: i64) -> Result<Option<(String, String)>> {
@@ -789,6 +792,17 @@ impl Database {
             "SELECT request_json FROM jobs WHERE id=?1 AND meeting_id=?2 AND type='retranscribe' AND status IN ('failed','interrupted','cancelled') AND request_json IS NOT NULL",
             params![job_id, meeting_id], |row| row.get(0),
         )?)
+    }
+
+    pub(crate) fn job_status_progress(&self, job_id: i64) -> Result<(String, String, f64)> {
+        Ok(self.connection.query_row("SELECT status, phase, progress FROM jobs WHERE id=?1", [job_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?)
+    }
+
+    pub(crate) fn update_job_phase(&self, job_id: i64, phase: &str, progress: f32) -> Result<()> {
+        self.connection.execute("UPDATE jobs SET phase=?2, progress=MAX(progress,?3) WHERE id=?1 AND status='running'",
+            params![job_id, phase, f64::from(progress.clamp(0.0, 1.0))])?;
+        Ok(())
     }
 
     pub(crate) fn update_job_progress(&self, job_id: i64, progress: f32) -> Result<()> {
@@ -1413,6 +1427,17 @@ mod tests {
     }
 
     #[test]
+    fn deferred_job_can_be_cancelled_before_it_restarts() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        let job = db.enqueue_job("m", "{}").expect("enqueue");
+        db.claim_queued_job().expect("claim");
+        db.interrupt_running_job(job).expect("defer");
+        assert_eq!(db.request_job_cancel(job).expect("cancel").expect("cancelled").1, "cancelled");
+        assert_eq!(db.recover_queue().expect("recover"), 0);
+    }
+
+    #[test]
     fn interrupted_job_cannot_publish_a_late_transcript() {
         let mut db = Database::in_memory().expect("database");
         db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
@@ -1463,7 +1488,7 @@ mod tests {
     #[test]
     fn sqlite_migrations_create_schema_and_indexes() {
         let db = Database::in_memory().expect("database");
-        assert_eq!(db.schema_version().expect("version"), 7);
+        assert_eq!(db.schema_version().expect("version"), 8);
         assert!(db.table_exists("meetings").expect("table"));
         assert!(
             db.index_exists("idx_transcript_segments_meeting_time")
@@ -1552,7 +1577,7 @@ mod tests {
 
         let db = Database::from_connection(connection).expect("migrate v2 database");
 
-        assert_eq!(db.schema_version().expect("version"), 7);
+        assert_eq!(db.schema_version().expect("version"), 8);
         assert_eq!(
             db.meeting_status("legacy-1").expect("legacy meeting"),
             Some("completed".to_string())

@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::Manager;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ResolvedModel {
     pub(crate) info: ModelInfoDto,
     pub(crate) path: PathBuf,

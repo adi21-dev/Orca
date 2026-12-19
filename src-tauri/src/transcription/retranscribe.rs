@@ -105,7 +105,7 @@ fn should_defer_for_power(ac_status: u8, battery_percent: u8) -> bool {
     ac_status == 0 && battery_percent <= 20
 }
 
-fn low_battery() -> bool {
+pub(super) fn low_battery() -> bool {
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     let mut status = SYSTEM_POWER_STATUS::default();
     // SAFETY: status points to writable storage of the expected Windows structure.
@@ -157,20 +157,7 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
         db.interrupt_running_job(job_id)?;
         return Ok(());
     }
-    let watcher_done = Arc::new(AtomicBool::new(false));
-    let done = watcher_done.clone();
-    let watcher_token = token.clone();
-    let watcher_root = paths.data_root.clone();
-    let watcher = std::thread::spawn(move || {
-        while !done.load(Ordering::SeqCst) {
-            if Database::open(&watcher_root).and_then(|db| db.job_cancellation_requested(job_id)).unwrap_or(false) {
-                watcher_token.cancel();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-    });
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
+    let result = (|| -> Result<(Option<i64>, Option<String>)> {
         let request: RetranscribeRequestDto = serde_json::from_str(&request_json)?;
         anyhow::ensure!(request.meeting_id == meeting_id, "job meeting mismatch");
         let sources = db.get_recording_source_paths(&meeting_id)?;
@@ -178,20 +165,27 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
         let asr = models_catalog::resolve_model_by_id(app, &request.asr_model_id)?;
         let diarizer = request.diarization_model_id.as_deref().filter(|id| !id.trim().is_empty())
             .map(|id| models_catalog::resolve_model_by_id(app, id)).transpose()?;
-        run_job(app, &paths.data_root, job_id, &meeting_id, &sources, &asr, diarizer.as_ref(), request.num_speakers, &token)
-    })).unwrap_or_else(|_| Err(anyhow::anyhow!("transcription worker panicked")));
-    watcher_done.store(true, Ordering::SeqCst);
-    let _ = watcher.join();
+        let work = super::isolated::WorkerRequest {
+            data_root: paths.data_root.clone(), job_id, meeting_id: meeting_id.clone(), sources,
+            asr, diarizer, num_speakers: request.num_speakers,
+        };
+        super::isolated::run_worker(app, &db, work, &token, &manager.stopping)
+    })();
     match result {
-        Ok((version_id, warning)) => emit_progress(app, job_id, &meeting_id, "completed", 1.0, Some(version_id), warning, None),
+        Ok((version_id, warning)) => emit_progress(app, job_id, &meeting_id, "completed", 1.0, version_id, warning, None),
         Err(error) => {
-            let cancelled = token.is_cancelled() || db.job_cancellation_requested(job_id).unwrap_or(false);
-            let (phase, status) = if cancelled { ("cancelled", "cancelled") } else { ("failed", "failed") };
-            let message = error.to_string();
-            if let Err(update_error) = db.finish_job_error(job_id, status, &message) {
-                tracing::error!(%update_error, job_id, "failed to persist job failure");
+            let current_status = db.job_status_progress(job_id).map(|value| value.0).unwrap_or_default();
+            if current_status == "interrupted" {
+                emit_progress(app, job_id, &meeting_id, "deferred", 0.0, None, None, None);
+            } else {
+                let cancelled = token.is_cancelled() || db.job_cancellation_requested(job_id).unwrap_or(false);
+                let (phase, status) = if cancelled { ("cancelled", "cancelled") } else { ("failed", "failed") };
+                let message = error.to_string();
+                if let Err(update_error) = db.finish_job_error(job_id, status, &message) {
+                    tracing::error!(%update_error, job_id, "failed to persist job failure");
+                }
+                emit_progress(app, job_id, &meeting_id, phase, 0.0, None, None, Some(message));
             }
-            emit_progress(app, job_id, &meeting_id, phase, 0.0, None, None, Some(message));
         }
     }
     manager.remove(job_id);
@@ -242,8 +236,7 @@ fn checkpointed_chunk(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_job(
-    app: &tauri::AppHandle,
+pub(super) fn run_job(
     data_root: &std::path::Path,
     job_id: i64,
     meeting_id: &str,
@@ -257,14 +250,14 @@ fn run_job(
     let db = Database::open(data_root)?;
 
     check_cancelled(cancel_token)?;
-    emit_progress(app, job_id, meeting_id, "checking_inputs", 0.01, None, None, None);
+    db.update_job_phase(job_id, "checking_inputs", 0.01)?;
     let identity = recording_identity(source_paths, asr_model_resolved, diarizer_model_resolved, num_speakers)?;
     let saved_metadata = db.checkpoint_metadata(job_id)?;
     if let Some((saved_identity, _)) = &saved_metadata {
         anyhow::ensure!(saved_identity == &identity, "Recording or model changed since this job was interrupted; start a new job");
     }
     check_cancelled(cancel_token)?;
-    emit_progress(app, job_id, meeting_id, "decoding_audio", 0.05, None, None, None);
+    db.update_job_phase(job_id, "decoding_audio", 0.05)?;
 
     let mic_pcm = match source_paths.get("microphone").filter(|p| p.is_file()) {
         Some(path) => Some(codec::load_audio_pcm_16k(path)?),
@@ -293,8 +286,7 @@ fn run_job(
             if num_speakers == Some(1) {
                 detected_speakers = Some(1);
             } else if let Some(diarizer_resolved) = diarizer_model_resolved {
-                emit_progress(app, job_id, meeting_id, "diarizing", 0.15, None, None, None);
-                let _ = db.update_job_progress(job_id, 0.15);
+                db.update_job_phase(job_id, "diarizing", 0.15)?;
 
                 let d_model = Model::load(&diarizer_resolved.path).with_context(|| {
                     format!(
@@ -344,8 +336,7 @@ fn run_job(
     }
 
     check_cancelled(cancel_token)?;
-    emit_progress(app, job_id, meeting_id, "loading_model", 0.30, None, None, None);
-    let _ = db.update_job_progress(job_id, 0.30);
+    db.update_job_phase(job_id, "loading_model", 0.30)?;
 
     let asr_model = Model::load(&asr_model_resolved.path).with_context(|| {
         format!(
@@ -385,8 +376,7 @@ fn run_job(
             }
             completed_chunks += 1;
             let progress = 0.35 + (completed_chunks as f32 / total_chunks as f32) * 0.55;
-            emit_progress(app, job_id, meeting_id, "transcribing", progress, None, None, None);
-            db.update_job_progress(job_id, progress)?;
+            db.update_job_phase(job_id, "transcribing", progress)?;
         }
     }
     anyhow::ensure!(saved_chunks.is_empty(), "checkpoint contains audio chunks not present in the recording");
@@ -395,7 +385,7 @@ fn run_job(
 
     check_cancelled(cancel_token)?;
     anyhow::ensure!(recording_identity(source_paths, asr_model_resolved, diarizer_model_resolved, num_speakers)? == identity, "Recording or model changed during processing; start a new job");
-    emit_progress(app, job_id, meeting_id, "saving", 0.95, None, None, None);
+    db.update_job_phase(job_id, "saving", 0.95)?;
     let settings_json = serde_json::json!({
         "asr_model_id": asr_model_resolved.info.id,
         "diarization_model_id": diarizer_model_resolved.map(|m| m.info.id.as_str()),
@@ -660,4 +650,9 @@ mod lease_tests {
         drop(db);
         std::fs::remove_dir_all(root).expect("cleanup");
     }
+}
+
+/// Called by the executable before creating the Tauri application.
+pub(crate) fn worker_entry_if_requested() -> bool {
+    super::isolated::worker_entry_if_requested()
 }

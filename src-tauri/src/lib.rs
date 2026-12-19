@@ -27,6 +27,11 @@ fn current_time_ms() -> i64 {
         .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64).unwrap_or(0)
 }
 
+/// Entry point for the isolated inference process launched by this application.
+pub fn run_transcription_worker_if_requested() -> bool {
+    transcription::retranscribe::worker_entry_if_requested()
+}
+
 // TAURI APPLICATION ENTRY POINT
 // --------------------------------------------------
 

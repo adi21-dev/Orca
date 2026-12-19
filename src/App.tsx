@@ -807,7 +807,7 @@ function App() {
           onClose={() => setIsRetranscribeOpen(false)}
           onStarted={() => {
             setError(null);
-            setNotice("Re-transcription started...");
+            setNotice("Re-transcription queued...");
           }}
         />
       )}
