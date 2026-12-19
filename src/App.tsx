@@ -20,6 +20,7 @@ import {
 import {
   getAudioDevices,
   editTranscriptSegment,
+  renameTranscriptSpeaker,
   getMeetingTranscript,
   listMeetings,
   pauseRecording,
@@ -51,6 +52,9 @@ function speakerInitials(speaker: string): string {
 
 function App() {
   const playerRef = useRef<RecordingPlayerHandle>(null);
+  const [speakerEdit, setSpeakerEdit] = useState<{ source: string; name: string } | null>(null);
+  const [speakerDraft, setSpeakerDraft] = useState("");
+  const [speakerSaving, setSpeakerSaving] = useState(false);
   const [editingSegment, setEditingSegment] = useState<number | null>(null);
   const [segmentDraft, setSegmentDraft] = useState("");
   const [segmentSaving, setSegmentSaving] = useState(false);
@@ -202,6 +206,7 @@ function App() {
     setActiveView("studio");
     setEditingTitle(false);
     setEditingSegment(null);
+    setSpeakerEdit(null);
     setSelectedMeetingId(meetingId);
     setNotice(null);
     loadTranscript(meetingId);
@@ -235,9 +240,28 @@ function App() {
     finally { setSegmentSaving(false); }
   };
 
+  const saveSpeaker = async () => {
+    const versionId = transcriptDetail?.selected_version?.id;
+    if (!selectedMeetingId || !transcriptDetail || versionId == null || !speakerEdit || !speakerDraft.trim()) return;
+    const name = speakerDraft.trim();
+    if (transcriptDetail.segments.some((segment) => segment.speaker === name && (segment.speaker !== speakerEdit.name || segment.source !== speakerEdit.source))) {
+      setError("That speaker name is already in use in this transcript.");
+      return;
+    }
+    setSpeakerSaving(true);
+    try {
+      await renameTranscriptSpeaker(selectedMeetingId, versionId, speakerEdit.source, speakerEdit.name, name);
+      setSpeakerEdit(null);
+      setError(null);
+      loadTranscript(selectedMeetingId, versionId);
+    } catch (err) { setError(`Failed to rename speaker: ${String(err)}`); }
+    finally { setSpeakerSaving(false); }
+  };
+
   const handleSelectVersion = async (versionId: number) => {
     if (!selectedMeetingId) return;
     setEditingSegment(null);
+    setSpeakerEdit(null);
     try {
       await setActiveTranscriptVersion(selectedMeetingId, versionId);
       loadTranscript(selectedMeetingId, versionId);
@@ -648,6 +672,15 @@ function App() {
                               <button type="button" disabled={segmentSaving} onClick={() => setEditingSegment(null)}>Cancel</button>
                             </form>
                           ) : <p className="orca-segment-text">{t.text}</p>}
+                          {segment && <div>
+                            {speakerEdit?.source === segment.source && speakerEdit.name === segment.speaker && transcriptDetail?.segments.findIndex((item) => item.source === segment.source && item.speaker === segment.speaker) === index ? (
+                              <form onSubmit={(event) => { event.preventDefault(); void saveSpeaker(); }}>
+                                <label>Speaker name <input className="orca-input" maxLength={100} value={speakerDraft} onChange={(event) => setSpeakerDraft(event.target.value)} disabled={speakerSaving} /></label>
+                                <button type="submit" disabled={speakerSaving || !speakerDraft.trim()}>Save name</button>
+                                <button type="button" disabled={speakerSaving} onClick={() => setSpeakerEdit(null)}>Cancel</button>
+                              </form>
+                            ) : <button type="button" className="orca-btn orca-btn-sm" disabled={speakerSaving} onClick={() => { setSpeakerEdit({ source: segment.source, name: segment.speaker }); setSpeakerDraft(segment.speaker); }}>Rename speaker</button>}
+                          </div>}
                           {segment && editingSegment !== segment.id && <div>
                             <button type="button" className="orca-btn orca-btn-sm" disabled={segmentSaving} onClick={() => { setEditingSegment(segment.id); setSegmentDraft(segment.text); }}>Edit</button>
                             {segment.is_edited && <button type="button" className="orca-btn orca-btn-sm" disabled={segmentSaving} onClick={() => void saveSegment(segment.id, null)}>Restore original</button>}

@@ -213,6 +213,11 @@ export async function editTranscriptSegment(meetingId: string, versionId: number
   catch (error) { return rethrow(error); }
 }
 
+export async function renameTranscriptSpeaker(meetingId: string, versionId: number, source: string, oldName: string, newName: string): Promise<void> {
+  try { await invoke("rename_transcript_speaker", { meetingId, versionId, source, oldName, newName }); }
+  catch (error) { return rethrow(error); }
+}
+
 export async function listModels(): Promise<ModelInfoDto[]> {
   try {
     const result: unknown = await invoke("list_models");

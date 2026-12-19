@@ -443,6 +443,19 @@ impl Database {
         Ok(rows)
     }
 
+    pub(crate) fn rename_transcript_speaker(&mut self, meeting_id: &str, version_id: i64, source: &str, old_name: &str, new_name: &str) -> Result<()> {
+        let name = new_name.trim();
+        anyhow::ensure!(!name.is_empty() && name.chars().count() <= 100, "Invalid speaker name");
+        anyhow::ensure!(!source.is_empty() && !old_name.is_empty(), "Invalid speaker");
+        let tx = self.connection.transaction()?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM segments WHERE meeting_id=?1 AND version_id=?2 AND speaker_label=?3 AND NOT (source=?4 AND speaker_label=?5))", params![meeting_id, version_id, name, source, old_name], |r| r.get(0))?;
+        anyhow::ensure!(!exists, "Speaker name already used");
+        let changed = tx.execute("UPDATE segments SET speaker_label=?1 WHERE meeting_id=?2 AND version_id=?3 AND source=?4 AND speaker_label=?5", params![name, meeting_id, version_id, source, old_name])?;
+        anyhow::ensure!(changed > 0, "Speaker not found");
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn edit_transcript_segment(&self, meeting_id: &str, version_id: i64, segment_id: i64, text: Option<&str>) -> Result<()> {
         if let Some(value) = text {
             anyhow::ensure!(!value.trim().is_empty() && value.len() <= 100_000, "Invalid transcript text");
@@ -1063,6 +1076,21 @@ pub(crate) fn available_space(_path: &Path) -> std::io::Result<u64> {
 mod tests {
     use super::{Database, MIN_FREE_SPACE_BYTES, has_sufficient_space, meeting_recording_paths};
     use crate::models::MeetingMetadata;
+
+    #[test]
+    fn speaker_rename_is_scoped_and_prevents_merges() {
+        let db = Database::in_memory().expect("database");
+        let mut db = db;
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        db.connection.execute("INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test',''),(2,'m',0,'test','')", []).expect("versions");
+        db.connection.execute("INSERT INTO segments(meeting_id,version_id,source,speaker_label,start_ms,end_ms,text) VALUES ('m',1,'system','Remote 1',0,1,'a'),('m',1,'system','Remote 2',1,2,'b'),('m',2,'system','Remote 1',0,1,'c')", []).expect("segments");
+        assert!(db.rename_transcript_speaker("m", 1, "system", "Remote 1", "Remote 2").is_err());
+        db.rename_transcript_speaker("m", 1, "system", "Remote 1", "Alice").expect("rename");
+        let name: String = db.connection.query_row("SELECT speaker_label FROM segments WHERE version_id=2", [], |r| r.get(0)).expect("read");
+        assert_eq!(name, "Remote 1");
+        let name: String = db.connection.query_row("SELECT speaker_label FROM segments WHERE version_id=1 AND text='a'", [], |r| r.get(0)).expect("read");
+        assert_eq!(name, "Alice");
+    }
 
     #[test]
     fn transcript_edits_preserve_and_restore_original_per_version() {
