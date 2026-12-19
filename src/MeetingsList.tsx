@@ -1,4 +1,5 @@
 import type { MeetingSummaryDto } from "./api/recorder";
+import { IconRefresh } from "./components/Icons";
 
 interface MeetingsListProps {
   meetings: MeetingSummaryDto[];
@@ -22,6 +23,16 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function formatDateShort(ms: number): string {
+  const date = new Date(ms);
+  return date.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
 export default function MeetingsList({
   meetings,
   selectedMeetingId,
@@ -30,77 +41,52 @@ export default function MeetingsList({
   disabled = false,
 }: MeetingsListProps) {
   return (
-    <section
-      aria-label="Saved Meetings"
-      style={{
-        marginBottom: "24px",
-        padding: "16px",
-        backgroundColor: "#f7fafc",
-        borderRadius: "8px",
-        border: "1px solid #e2e8f0",
-      }}
-    >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
-        <h2 style={{ margin: 0, fontSize: "16px", fontWeight: 600 }}>Saved Meetings</h2>
+    <section className="orca-meetings" aria-label="Saved Meetings">
+      <div className="orca-meetings-header">
+        <h2 className="orca-meetings-title">Saved Meetings</h2>
         <button
           type="button"
+          className="orca-btn orca-btn-sm orca-btn-icon"
           onClick={onRefresh}
           disabled={disabled}
-          style={{
-            padding: "6px 12px",
-            fontSize: "13px",
-            borderRadius: "4px",
-            border: "1px solid #cbd5e0",
-            backgroundColor: "white",
-            cursor: disabled ? "not-allowed" : "pointer",
-          }}
+          title="Refresh saved meetings"
+          aria-label="Refresh"
         >
-          Refresh
+          <IconRefresh size={14} />
         </button>
       </div>
 
       {meetings.length === 0 ? (
-        <p style={{ margin: 0, fontSize: "14px", color: "#718096" }}>No saved recordings yet.</p>
+        <div className="orca-meetings-empty">
+          No saved recordings yet.
+          <br />
+          Start a session to capture and compress audio locally.
+        </div>
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: "8px", maxHeight: "220px", overflowY: "auto" }}>
+        <div className="orca-meetings-list">
           {meetings.map((meeting) => {
             const isSelected = meeting.meeting_id === selectedMeetingId;
-            const dateLabel = new Date(meeting.start_time_ms).toLocaleString();
-            const codecLabel = meeting.audio_codec ? meeting.audio_codec.toUpperCase() : "N/A";
+            const codecLabel = meeting.audio_codec ? meeting.audio_codec.toUpperCase() : "RAW";
             return (
               <button
                 key={meeting.meeting_id}
                 type="button"
                 disabled={disabled}
                 onClick={() => onSelect(meeting.meeting_id)}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  textAlign: "left",
-                  width: "100%",
-                  padding: "10px 12px",
-                  borderRadius: "6px",
-                  border: isSelected ? "2px solid #3182ce" : "1px solid #cbd5e0",
-                  backgroundColor: isSelected ? "#ebf8ff" : "white",
-                  cursor: disabled ? "not-allowed" : "pointer",
-                }}
+                className={`orca-meeting-item${isSelected ? " is-selected" : ""}`}
+                aria-current={isSelected ? "true" : undefined}
               >
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: "14px", color: "#2d3748" }}>
-                    {meeting.title}
-                  </div>
-                  <div style={{ fontSize: "12px", color: "#718096", marginTop: "2px" }}>
-                    {dateLabel} · {formatDuration(meeting.duration_ms)} · {meeting.status}
-                  </div>
+                <div className="orca-meeting-row">
+                  <span className="orca-meeting-name">{meeting.title}</span>
+                  <span className="orca-meeting-meta">{formatDuration(meeting.duration_ms)}</span>
                 </div>
-                <div style={{ textAlign: "right", fontSize: "12px", color: "#4a5568" }}>
-                  <div>
-                    <strong>{codecLabel}</strong> · {formatBytes(meeting.total_size_bytes)}
-                  </div>
-                  <div style={{ color: "#718096" }}>
-                    {meeting.version_count} version{meeting.version_count === 1 ? "" : "s"}
-                  </div>
+                <div className="orca-meeting-meta">{formatDateShort(meeting.start_time_ms)}</div>
+                <div className="orca-meeting-badges">
+                  <span className="orca-badge is-codec">{codecLabel}</span>
+                  <span className="orca-badge">{formatBytes(meeting.total_size_bytes)}</span>
+                  <span className="orca-badge">
+                    {meeting.version_count} v{meeting.version_count === 1 ? "" : "s"}
+                  </span>
                 </div>
               </button>
             );

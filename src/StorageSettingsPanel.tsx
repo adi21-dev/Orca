@@ -74,8 +74,12 @@ export default function StorageSettingsPanel({ disabled }: Props) {
         validation.warnings.map((warning) => `${validation.path}: ${warning}`),
       );
       setWarnings(locationWarnings);
-      if (locationWarnings.length > 0
-        && !window.confirm(`These storage locations have risks:\n\n${locationWarnings.join("\n")}\n\nSave anyway?`)) {
+      if (
+        locationWarnings.length > 0 &&
+        !window.confirm(
+          `These storage locations have risks:\n\n${locationWarnings.join("\n")}\n\nSave anyway?`,
+        )
+      ) {
         return;
       }
       const saved = await saveStorageSettings({
@@ -101,10 +105,16 @@ export default function StorageSettingsPanel({ disabled }: Props) {
     setProgress(null);
     try {
       const validation = await checkStorageLocation(destination.trim());
-      const locationWarnings = validation.warnings.map((warning) => `${validation.path}: ${warning}`);
+      const locationWarnings = validation.warnings.map(
+        (warning) => `${validation.path}: ${warning}`,
+      );
       setWarnings(locationWarnings);
-      if (locationWarnings.length > 0
-        && !window.confirm(`This location has storage risks:\n\n${locationWarnings.join("\n")}\n\nContinue?`)) {
+      if (
+        locationWarnings.length > 0 &&
+        !window.confirm(
+          `This location has storage risks:\n\n${locationWarnings.join("\n")}\n\nContinue?`,
+        )
+      ) {
         return;
       }
       const updatedSettings = await migrateStorage(destination.trim(), mode);
@@ -143,58 +153,165 @@ export default function StorageSettingsPanel({ disabled }: Props) {
     }
   };
 
+  const progressPct =
+    progress && progress.total_files > 0
+      ? Math.min(100, Math.round((progress.completed_files / progress.total_files) * 100))
+      : 0;
+
   return (
-    <section aria-labelledby="storage-heading" style={{ marginBottom: "24px", padding: "16px", border: "1px solid #e2e8f0", borderRadius: "8px" }}>
-      <h2 id="storage-heading" style={{ marginTop: 0 }}>Storage locations</h2>
+    <section aria-labelledby="storage-heading" className="orca-settings">
+      <div>
+        <h2 id="storage-heading" className="orca-settings-title">
+          Storage locations
+        </h2>
+        <p className="orca-settings-subtitle">
+          Choose where Orca stores compressed FLAC recordings, SQLite metadata, and local Whisper
+          or diarization GGUF models.
+        </p>
+      </div>
+
       {settings ? (
         <>
-          <label style={{ display: "block", marginBottom: "12px" }}>
-            Active data folder
-            <input aria-label="Active data folder" readOnly value={settings.data_root} style={{ display: "block", width: "100%", marginTop: "4px", padding: "8px", boxSizing: "border-box" }} />
-          </label>
-          <label style={{ display: "block", marginBottom: "12px" }}>
-            Recordings folder (blank uses the default under the data folder)
-            <input aria-label="Recordings folder" value={recordingsRoot} onChange={(event) => setRecordingsRoot(event.target.value)} disabled={disabled || isBusy} style={{ display: "block", width: "100%", marginTop: "4px", padding: "8px", boxSizing: "border-box" }} />
-          </label>
-          <label style={{ display: "block", marginBottom: "12px" }}>
-            Models folder (blank uses the default under the data folder)
-            <input aria-label="Models folder" value={modelsRoot} onChange={(event) => setModelsRoot(event.target.value)} disabled={disabled || isBusy} style={{ display: "block", width: "100%", marginTop: "4px", padding: "8px", boxSizing: "border-box" }} />
-          </label>
-          <button onClick={handleSave} disabled={disabled || isBusy}>Save locations</button>
-
-          <h3>Move or copy data</h3>
-          <label style={{ display: "block", marginBottom: "8px" }}>
-            Destination folder
-            <input aria-label="Destination folder" value={destination} onChange={(event) => setDestination(event.target.value)} disabled={disabled || isBusy} style={{ display: "block", width: "100%", marginTop: "4px", padding: "8px", boxSizing: "border-box" }} />
-          </label>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-            <button onClick={() => handleMigrate("move")} disabled={disabled || isBusy || !destination.trim()}>Move data</button>
-            <button onClick={() => handleMigrate("copy")} disabled={disabled || isBusy || !destination.trim()}>Copy data</button>
-            <button onClick={() => handleMigrate("start_fresh")} disabled={disabled || isBusy || !destination.trim()}>Start fresh</button>
+          <div className="orca-settings-group">
+            <label className="orca-settings-field">
+              Active data folder
+              <input
+                className="orca-input"
+                aria-label="Active data folder"
+                readOnly
+                value={settings.data_root}
+              />
+            </label>
+            <label className="orca-settings-field">
+              Recordings folder (blank uses the default under the data folder)
+              <input
+                className="orca-input"
+                aria-label="Recordings folder"
+                value={recordingsRoot}
+                onChange={(event) => setRecordingsRoot(event.target.value)}
+                disabled={disabled || isBusy}
+                placeholder="Default: <data folder>/recordings"
+              />
+            </label>
+            <label className="orca-settings-field">
+              Models folder (blank uses the default under the data folder)
+              <input
+                className="orca-input"
+                aria-label="Models folder"
+                value={modelsRoot}
+                onChange={(event) => setModelsRoot(event.target.value)}
+                disabled={disabled || isBusy}
+                placeholder="Default: <data folder>/models"
+              />
+            </label>
+            <div className="orca-settings-row">
+              <button
+                type="button"
+                className="orca-btn orca-btn-primary"
+                onClick={handleSave}
+                disabled={disabled || isBusy}
+              >
+                Save locations
+              </button>
+            </div>
           </div>
-          {progress && (
-            <p role="status">
-              {progress.phase}: {progress.completed_files} / {progress.total_files}
-              {progress.current_file ? ` — ${progress.current_file}` : ""}
-            </p>
-          )}
-          {migration?.mode === "move" && migration.verified && migration.switched && (
-            <button onClick={handleCleanup} disabled={disabled || isBusy} style={{ marginTop: "12px" }}>
-              Permanently remove verified old folder
-            </button>
-          )}
+
+          <div className="orca-settings-group">
+            <h3>Move or copy data</h3>
+            <label className="orca-settings-field">
+              Destination folder
+              <input
+                className="orca-input"
+                aria-label="Destination folder"
+                value={destination}
+                onChange={(event) => setDestination(event.target.value)}
+                disabled={disabled || isBusy}
+                placeholder="Enter an absolute directory path..."
+              />
+            </label>
+            <div className="orca-settings-row">
+              <button
+                type="button"
+                className="orca-btn"
+                onClick={() => handleMigrate("move")}
+                disabled={disabled || isBusy || !destination.trim()}
+              >
+                Move data
+              </button>
+              <button
+                type="button"
+                className="orca-btn"
+                onClick={() => handleMigrate("copy")}
+                disabled={disabled || isBusy || !destination.trim()}
+              >
+                Copy data
+              </button>
+              <button
+                type="button"
+                className="orca-btn"
+                onClick={() => handleMigrate("start_fresh")}
+                disabled={disabled || isBusy || !destination.trim()}
+              >
+                Start fresh
+              </button>
+            </div>
+
+            {progress && (
+              <div>
+                <p role="status" className="orca-hint" style={{ marginBottom: 6 }}>
+                  {progress.phase}: {progress.completed_files} / {progress.total_files}
+                  {progress.current_file ? ` — ${progress.current_file}` : ""}
+                </p>
+                <div className="orca-progress-track">
+                  <div className="orca-progress-fill" style={{ width: `${progressPct}%` }} />
+                </div>
+              </div>
+            )}
+
+            {migration?.mode === "move" && migration.verified && migration.switched && (
+              <div className="orca-settings-row">
+                <button
+                  type="button"
+                  className="orca-btn orca-btn-danger-outline"
+                  onClick={handleCleanup}
+                  disabled={disabled || isBusy}
+                >
+                  Permanently remove verified old folder
+                </button>
+              </div>
+            )}
+          </div>
         </>
       ) : (
-        <p>Loading storage locations...</p>
+        <p className="orca-hint">Loading storage locations...</p>
       )}
-      {message && <p role="status">{message}</p>}
+
+      {message && (
+        <p role="status" className="orca-banner orca-banner-info" style={{ margin: 0 }}>
+          {message}
+        </p>
+      )}
       {warnings.length > 0 && (
-        <ul aria-label="Storage location warnings">
-          {warnings.map((warning) => <li key={warning}>{warning}</li>)}
+        <ul
+          aria-label="Storage location warnings"
+          className="orca-banner orca-banner-warn"
+          style={{ margin: 0, paddingLeft: 28, display: "block" }}
+        >
+          {warnings.map((warning) => (
+            <li key={warning}>{warning}</li>
+          ))}
         </ul>
       )}
-      {error && <p role="alert" style={{ color: "#9b2c2c" }}>{error}</p>}
-      {isBusy && <p role="status">Storage operation in progress...</p>}
+      {error && (
+        <p role="alert" className="orca-banner orca-banner-error" style={{ margin: 0 }}>
+          {error}
+        </p>
+      )}
+      {isBusy && (
+        <p role="status" className="orca-hint">
+          Storage operation in progress...
+        </p>
+      )}
     </section>
   );
 }

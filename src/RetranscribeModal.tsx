@@ -6,6 +6,7 @@ import {
   type ModelInfoDto,
   type RetranscriptionProgressDto,
 } from "./api/recorder";
+import { IconClose, IconSparkles } from "./components/Icons";
 
 interface RetranscribeModalProps {
   meetingId: string;
@@ -36,16 +37,17 @@ export default function RetranscribeModal({
   onClose,
   onStarted,
 }: RetranscribeModalProps) {
-  const [models, setModels] = useState<ModelInfoDto[]>([]);
-  const [loadingModels, setLoadingModels] = useState(false);
+  const [models, setModels] = useState<ModelInfoDto[] | null>(null);
   const [selectedAsrId, setSelectedAsrId] = useState("");
   const [selectedDiarizeId, setSelectedDiarizeId] = useState("");
   const [speakersValue, setSpeakersValue] = useState("auto");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const asrModels = models.filter((m) => m.roles.includes("asr"));
-  const diarizeModels = models.filter((m) => m.roles.includes("diarize"));
+  const loadingModels = isOpen && models === null && error === null;
+  const modelList = models ?? [];
+  const asrModels = modelList.filter((m) => m.roles.includes("asr"));
+  const diarizeModels = modelList.filter((m) => m.roles.includes("diarize"));
   const selectedDiarizer = diarizeModels.find((m) => m.id === selectedDiarizeId) ?? null;
 
   const isRunning =
@@ -58,12 +60,11 @@ export default function RetranscribeModal({
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
-    setLoadingModels(true);
-    setError(null);
     listModels()
       .then((result) => {
         if (cancelled) return;
         setModels(result);
+        setError(null);
         const defaultAsr = result.find((m) => m.roles.includes("asr"));
         if (defaultAsr) {
           setSelectedAsrId((prev) => prev || defaultAsr.id);
@@ -75,9 +76,6 @@ export default function RetranscribeModal({
       })
       .catch((err) => {
         if (!cancelled) setError(String(err));
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingModels(false);
       });
     return () => {
       cancelled = true;
@@ -124,220 +122,165 @@ export default function RetranscribeModal({
 
   return (
     <div
+      className="orca-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label="Re-transcribe recording"
-      style={{
-        position: "fixed",
-        inset: 0,
-        backgroundColor: "rgba(0, 0, 0, 0.4)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        zIndex: 1000,
-      }}
     >
-      <div
-        style={{
-          backgroundColor: "white",
-          borderRadius: "10px",
-          padding: "24px",
-          width: "100%",
-          maxWidth: "480px",
-          boxShadow: "0 10px 25px rgba(0, 0, 0, 0.15)",
-        }}
-      >
-        <h3 style={{ marginTop: 0, marginBottom: "16px", fontSize: "18px" }}>
-          Re-transcribe Recording
-        </h3>
+      <div className="orca-modal">
+        <div className="orca-modal-header">
+          <div>
+            <h3 className="orca-modal-title">Re-transcribe Recording</h3>
+            <p className="orca-modal-desc">
+              Creates a new transcript version without modifying the original audio or earlier
+              versions.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="orca-btn orca-btn-sm orca-btn-icon"
+            onClick={onClose}
+            aria-label="Close modal"
+          >
+            <IconClose size={16} />
+          </button>
+        </div>
 
-        {loadingModels ? (
-          <p style={{ color: "#718096", fontSize: "14px" }}>Loading installed models...</p>
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-            <div>
-              <label
-                htmlFor="retranscribe-asr-model"
-                style={{ display: "block", fontSize: "13px", fontWeight: 600, marginBottom: "4px" }}
-              >
-                Transcription Model (ASR)
-              </label>
-              <select
-                id="retranscribe-asr-model"
-                value={selectedAsrId}
-                disabled={isRunning || asrModels.length === 0}
-                onChange={(e) => setSelectedAsrId(e.target.value)}
-                style={{
-                  width: "100%",
-                  padding: "8px",
-                  borderRadius: "4px",
-                  border: "1px solid #cbd5e0",
-                }}
-              >
-                {asrModels.length === 0 ? (
-                  <option value="">No ASR models found</option>
-                ) : (
-                  asrModels.map((model) => (
-                    <option key={model.id} value={model.id}>
-                      {model.name} ({formatSizeMb(model.size_bytes)}
-                      {model.is_bundled ? ", bundled" : ", local"})
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
-
-            <div>
-              <label
-                htmlFor="retranscribe-speakers"
-                style={{ display: "block", fontSize: "13px", fontWeight: 600, marginBottom: "4px" }}
-              >
-                Number of Speakers (Remote Audio)
-              </label>
-              <select
-                id="retranscribe-speakers"
-                value={speakersValue}
-                disabled={isRunning}
-                onChange={(e) => setSpeakersValue(e.target.value)}
-                style={{
-                  width: "100%",
-                  padding: "8px",
-                  borderRadius: "4px",
-                  border: "1px solid #cbd5e0",
-                }}
-              >
-                {SPEAKER_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label
-                htmlFor="retranscribe-diarizer"
-                style={{ display: "block", fontSize: "13px", fontWeight: 600, marginBottom: "4px" }}
-              >
-                Speaker Diarization Model
-              </label>
-              {diarizeModels.length > 0 ? (
+        <div className="orca-modal-body">
+          {loadingModels ? (
+            <p className="orca-hint">Loading installed models...</p>
+          ) : (
+            <>
+              <div className="orca-field">
+                <label htmlFor="retranscribe-asr-model" className="orca-label">
+                  Transcription Model (ASR)
+                </label>
                 <select
-                  id="retranscribe-diarizer"
-                  value={selectedDiarizeId}
-                  disabled={isRunning || requestedSpeakers === 1}
-                  onChange={(e) => setSelectedDiarizeId(e.target.value)}
-                  style={{
-                    width: "100%",
-                    padding: "8px",
-                    borderRadius: "4px",
-                    border: "1px solid #cbd5e0",
-                  }}
+                  id="retranscribe-asr-model"
+                  className="orca-select"
+                  value={selectedAsrId}
+                  disabled={isRunning || asrModels.length === 0}
+                  onChange={(e) => setSelectedAsrId(e.target.value)}
                 >
-                  <option value="">None (label remote audio as &quot;Remote&quot;)</option>
-                  {diarizeModels.map((model) => (
-                    <option key={model.id} value={model.id}>
-                      {model.name} ({formatSizeMb(model.size_bytes)}
-                      {model.max_speakers ? `, up to ${model.max_speakers} speakers` : ""})
+                  {asrModels.length === 0 ? (
+                    <option value="">No ASR models found</option>
+                  ) : (
+                    asrModels.map((model) => (
+                      <option key={model.id} value={model.id}>
+                        {model.name} ({formatSizeMb(model.size_bytes)}
+                        {model.is_bundled ? ", bundled" : ", local"})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              <div className="orca-field">
+                <label htmlFor="retranscribe-speakers" className="orca-label">
+                  Number of Speakers (Remote Audio)
+                </label>
+                <select
+                  id="retranscribe-speakers"
+                  className="orca-select"
+                  value={speakersValue}
+                  disabled={isRunning}
+                  onChange={(e) => setSpeakersValue(e.target.value)}
+                >
+                  {SPEAKER_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
                     </option>
                   ))}
                 </select>
-              ) : (
-                <p style={{ margin: 0, fontSize: "12px", color: "#718096" }}>
-                  No diarization model found in your models folder. Add a Sortformer{" "}
-                  <code>.gguf</code> model to enable multi-speaker separation on remote audio.
-                </p>
-              )}
-              {exceedsDiarizerLimit && (
-                <p style={{ margin: "6px 0 0", fontSize: "12px", color: "#975a16" }}>
-                  Selected model supports up to {selectedDiarizer.max_speakers} speakers; extra
-                  speakers may be grouped together.
-                </p>
-              )}
-            </div>
-          </div>
-        )}
+              </div>
 
-        {isRunning && progress && (
-          <div style={{ marginTop: "16px" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "13px", marginBottom: "4px" }}>
-              <span>Phase: {progress.phase.replace("_", " ")}</span>
-              <span>{Math.round(progress.progress * 100)}%</span>
-            </div>
-            <div style={{ height: "8px", backgroundColor: "#edf2f7", borderRadius: "4px", overflow: "hidden" }}>
+              <div className="orca-field">
+                <label htmlFor="retranscribe-diarizer" className="orca-label">
+                  Speaker Diarization Model
+                </label>
+                {diarizeModels.length > 0 ? (
+                  <select
+                    id="retranscribe-diarizer"
+                    className="orca-select"
+                    value={selectedDiarizeId}
+                    disabled={isRunning || requestedSpeakers === 1}
+                    onChange={(e) => setSelectedDiarizeId(e.target.value)}
+                  >
+                    <option value="">None (label remote audio as &quot;Remote&quot;)</option>
+                    {diarizeModels.map((model) => (
+                      <option key={model.id} value={model.id}>
+                        {model.name} ({formatSizeMb(model.size_bytes)}
+                        {model.max_speakers ? `, up to ${model.max_speakers} speakers` : ""})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <p className="orca-hint">
+                    No diarization model found in your models folder. Add a Sortformer{" "}
+                    <code>.gguf</code> model to enable multi-speaker separation on remote audio.
+                  </p>
+                )}
+                {exceedsDiarizerLimit && (
+                  <p className="orca-hint orca-hint-warn">
+                    Selected model supports up to {selectedDiarizer.max_speakers} speakers; extra
+                    speakers may be grouped together.
+                  </p>
+                )}
+              </div>
+            </>
+          )}
+
+          {isRunning && progress && (
+            <div>
               <div
                 style={{
-                  width: `${Math.min(100, Math.max(5, progress.progress * 100))}%`,
-                  height: "100%",
-                  backgroundColor: "#3182ce",
-                  transition: "width 0.2s ease",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  fontSize: "12.5px",
+                  marginBottom: "6px",
+                  color: "var(--text-secondary)",
                 }}
-              />
+              >
+                <span style={{ textTransform: "capitalize" }}>
+                  {progress.phase.replace("_", " ")}
+                </span>
+                <span style={{ fontFamily: "var(--font-mono)" }}>
+                  {Math.round(progress.progress * 100)}%
+                </span>
+              </div>
+              <div className="orca-progress-track">
+                <div
+                  className="orca-progress-fill"
+                  style={{ width: `${Math.min(100, Math.max(5, progress.progress * 100))}%` }}
+                />
+              </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {error && (
-          <div
-            style={{
-              marginTop: "14px",
-              padding: "10px",
-              backgroundColor: "#fed7d7",
-              color: "#9b2c2c",
-              borderRadius: "4px",
-              fontSize: "13px",
-            }}
-          >
-            {error}
-          </div>
-        )}
+          {error && <div className="orca-banner orca-banner-error">{error}</div>}
+        </div>
 
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "20px" }}>
-          {isRunning ? (
+        <div className="orca-modal-footer">
+          {isRunning && (
             <button
               type="button"
+              className="orca-btn orca-btn-danger-outline"
               onClick={handleCancel}
-              style={{
-                padding: "8px 16px",
-                borderRadius: "6px",
-                border: "1px solid #e53e3e",
-                backgroundColor: "white",
-                color: "#e53e3e",
-                cursor: "pointer",
-              }}
             >
               Cancel Job
             </button>
-          ) : null}
-          <button
-            type="button"
-            onClick={onClose}
-            style={{
-              padding: "8px 16px",
-              borderRadius: "6px",
-              border: "1px solid #cbd5e0",
-              backgroundColor: "white",
-              cursor: "pointer",
-            }}
-          >
+          )}
+          <button type="button" className="orca-btn" onClick={onClose}>
             Close
           </button>
           {!isRunning && (
             <button
               type="button"
+              className="orca-btn orca-btn-primary"
               disabled={!selectedAsrId || submitting || loadingModels}
               onClick={handleStart}
-              style={{
-                padding: "8px 16px",
-                borderRadius: "6px",
-                border: "none",
-                backgroundColor: "#3182ce",
-                color: "white",
-                fontWeight: 600,
-                cursor: !selectedAsrId || submitting ? "not-allowed" : "pointer",
-                opacity: !selectedAsrId || submitting ? 0.6 : 1,
-              }}
             >
+              <IconSparkles size={14} />
               {submitting ? "Starting..." : "Re-transcribe"}
             </button>
           )}
