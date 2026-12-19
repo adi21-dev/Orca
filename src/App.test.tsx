@@ -121,6 +121,15 @@ describe("App", () => {
 
   afterEach(() => cleanup());
 
+  it("does not replace the current transcript when another meeting finishes", async () => {
+    let onProgress: (value: recorder.RetranscriptionProgressDto) => void = () => {};
+    vi.mocked(recorder.subscribeToRetranscriptionProgress).mockImplementationOnce(async (handler) => { onProgress = handler; return () => {}; });
+    render(<App />);
+    await waitFor(() => expect(recorder.subscribeToRetranscriptionProgress).toHaveBeenCalled());
+    act(() => onProgress({ job_id: 12, meeting_id: "other", phase: "completed", progress: 1, version_id: 5, warning: null, error: null }));
+    expect(recorder.getMeetingTranscript).not.toHaveBeenCalled();
+  });
+
   it("persists the automatic transcription setting", async () => {
     vi.mocked(recorder.getAutomaticTranscription).mockResolvedValueOnce(true);
     render(<TranscriptionSettings />);

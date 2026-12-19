@@ -89,6 +89,8 @@ function App() {
   // Saved Meetings & Re-transcription
   const [meetings, setMeetings] = useState<MeetingSummaryDto[]>([]);
   const [selectedMeetingId, setSelectedMeetingId] = useState<string | null>(null);
+  const selectedMeetingIdRef = useRef<string | null>(null);
+  selectedMeetingIdRef.current = selectedMeetingId;
   const [transcriptDetail, setTranscriptDetail] = useState<TranscriptDetailDto | null>(null);
   const [isRetranscribeOpen, setIsRetranscribeOpen] = useState(false);
   const [retranscribeProgress, setRetranscribeProgress] =
@@ -227,9 +229,11 @@ function App() {
             ? `Re-transcription completed. Note: ${progress.warning}`
             : "Re-transcription completed.",
         );
-        setIsRetranscribeOpen(false);
         refreshMeetings();
-        loadTranscript(progress.meeting_id, progress.version_id);
+        if (selectedMeetingIdRef.current === progress.meeting_id) {
+          setIsRetranscribeOpen(false);
+          loadTranscript(progress.meeting_id, progress.version_id);
+        }
       } else if (progress.phase === "failed") {
         setError(
           progress.error ? `Re-transcription failed: ${progress.error}` : "Re-transcription failed.",
