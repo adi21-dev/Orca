@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import {
   cancelRetranscription,
+  getMeetingJobs,
+  type MeetingJob,
   listModels,
   startRetranscription,
   type ModelInfoDto,
@@ -37,6 +39,8 @@ export default function RetranscribeModal({
   onClose,
   onStarted,
 }: RetranscribeModalProps) {
+  const [jobs, setJobs] = useState<MeetingJob[] | null>(null);
+  const [jobsError, setJobsError] = useState(false);
   const [models, setModels] = useState<ModelInfoDto[] | null>(null);
   const [selectedAsrId, setSelectedAsrId] = useState("");
   const [selectedDiarizeId, setSelectedDiarizeId] = useState("");
@@ -81,6 +85,15 @@ export default function RetranscribeModal({
       cancelled = true;
     };
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    getMeetingJobs(meetingId).then((result) => {
+      if (active) { setJobs(result); setJobsError(false); }
+    }).catch(() => { if (active) setJobsError(true); });
+    return () => { active = false; };
+  }, [isOpen, meetingId, progress]);
 
   if (!isOpen) return null;
 
@@ -131,6 +144,12 @@ export default function RetranscribeModal({
         <div className="orca-modal-header">
           <div>
             <h3 className="orca-modal-title">Re-transcribe Recording</h3>
+            <details>
+              <summary>Processing history</summary>
+              {jobsError ? <p>Unable to load processing history.</p> : jobs === null ? <p>Loading history...</p> : jobs.length === 0 ? <p>No processing jobs yet.</p> : <ul>
+                {jobs.map(([id, kind, status, fraction]) => <li key={id}>{kind} - {status} ({Math.round(fraction * 100)}%)</li>)}
+              </ul>}
+            </details>
             <p className="orca-modal-desc">
               Creates a new transcript version without modifying the original audio or earlier
               versions.

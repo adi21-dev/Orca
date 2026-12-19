@@ -24,6 +24,7 @@ vi.mock("./api/recorder", () => ({
   getMeetingNotes: vi.fn().mockResolvedValue(""),
   saveMeetingNotes: vi.fn().mockResolvedValue(undefined),
   listModels: vi.fn(),
+  getMeetingJobs: vi.fn().mockResolvedValue([]),
   importModel: vi.fn(),
   getMeetingTranscript: vi.fn(),
   setActiveTranscriptVersion: vi.fn(),

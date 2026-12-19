@@ -605,6 +605,14 @@ impl Database {
         Ok(version_id)
     }
 
+    pub(crate) fn meeting_jobs(&self, meeting_id: &str) -> Result<Vec<(i64, String, String, f64, Option<String>)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, type, status, progress, error FROM jobs WHERE meeting_id=?1 ORDER BY id DESC LIMIT 50"
+        )?;
+        let rows = statement.query_map([meeting_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub(crate) fn create_job(&self, meeting_id: &str, job_type: &str) -> Result<i64> {
         let created_at_ms = current_time_ms()?;
         self.connection.execute(
