@@ -33,6 +33,15 @@ impl std::fmt::Display for LowDiskStop {
 }
 impl std::error::Error for LowDiskStop {}
 
+#[derive(Debug)]
+pub(crate) struct SleepInterrupted;
+impl std::fmt::Display for SleepInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Recording stopped after a system sleep or prolonged interruption")
+    }
+}
+impl std::error::Error for SleepInterrupted {}
+
 fn sleep_gap_detected(last_tick: std::time::Instant, now: std::time::Instant) -> bool {
     now.duration_since(last_tick) >= SLEEP_GAP_THRESHOLD
 }
@@ -357,7 +366,7 @@ pub(crate) fn run_pipeline(
                 last_heartbeat = now;
             }
             if sleep_gap_detected(last_tick, now) {
-                anyhow::bail!("system sleep or device interruption detected during recording");
+                return Err(SleepInterrupted.into());
             }
             last_tick = now;
             // Pause capture and time advancement.
@@ -538,6 +547,10 @@ pub(crate) fn run_pipeline(
     // 13. CHECK CLEANUP RESULTS
     // --------------------------------------------------
 
+    if capture_result.as_ref().err().is_some_and(|error| error.downcast_ref::<SleepInterrupted>().is_some()) {
+        meetings::update_status(&storage_paths, &meeting_id, "interrupted", Some(duration_ms));
+        return Err(SleepInterrupted.into());
+    }
     capture_result?;
     mic_flush_result?;
     sys_flush_result?;

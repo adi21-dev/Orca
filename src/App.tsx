@@ -35,6 +35,7 @@ import {
   subscribeToRetranscriptionProgress,
   subscribeToTranscripts,
   subscribeToLowDiskStop,
+  subscribeToSleepStop,
   subscribeToRecoveredRecordings,
   subscribeToRecordingFailure,
   type AudioDevice,
@@ -137,6 +138,7 @@ function App() {
   useEffect(() => {
     let unlistenFailure: (() => void) | undefined;
     let unlistenLowDisk: (() => void) | undefined;
+    let unlistenSleep: (() => void) | undefined;
     let unlistenRecovery: (() => void) | undefined;
     let unlistenTranscript: (() => void) | undefined;
     let unlistenRetranscribe: (() => void) | undefined;
@@ -180,6 +182,16 @@ function App() {
       if (!isUnmounted) refreshMeetings();
     }).then((stopListening) => { if (isUnmounted) stopListening(); else unlistenRecovery = stopListening; })
       .catch(() => {});
+
+    subscribeToSleepStop(() => {
+      if (isUnmounted) return;
+      recordingFailureCountRef.current += 1;
+      setIsRecording(false);
+      setIsPaused(false);
+      setError("Recording stopped after sleep or a prolonged interruption. Captured audio may be incomplete; start a new recording to continue.");
+      refreshMeetings();
+    }).then((stopListening) => { if (isUnmounted) stopListening(); else unlistenSleep = stopListening; })
+      .catch(() => { if (!isUnmounted) setError("Unable to monitor recording status."); });
 
     subscribeToLowDiskStop(() => {
       if (isUnmounted) return;
@@ -234,6 +246,7 @@ function App() {
       isUnmounted = true;
       unlistenFailure?.();
       unlistenLowDisk?.();
+      unlistenSleep?.();
       unlistenRecovery?.();
       unlistenTranscript?.();
       unlistenRetranscribe?.();

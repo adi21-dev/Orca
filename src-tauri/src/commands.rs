@@ -205,15 +205,17 @@ pub(crate) fn start_recording(
         );
         let failed = pipeline_result.is_err();
         let low_disk = pipeline_result.as_ref().err().is_some_and(|e| e.downcast_ref::<crate::audio::LowDiskStop>().is_some());
+        let sleep_interrupted = pipeline_result.as_ref().err().is_some_and(|e| e.downcast_ref::<crate::audio::SleepInterrupted>().is_some());
         if let Err(e) = pipeline_result {
             tracing::error!(error = %e, "recording pipeline stopped");
-            if !low_disk && let Ok(paths) = app.state::<StorageManager>().paths() {
+            if !low_disk && !sleep_interrupted && let Ok(paths) = app.state::<StorageManager>().paths() {
                 meetings::update_status(&paths, &meeting_id, "failed", None);
             }
         }
 
         recorder_state.finish(&meeting_id);
         if low_disk { let _ = app.emit("recording-low-disk", ()); }
+        else if sleep_interrupted { let _ = app.emit("recording-sleep-stop", ()); }
         else if failed { let _ = app.emit("recording-failed", ()); }
 
         tracing::info!("recording pipeline stopped");

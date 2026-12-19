@@ -11,6 +11,7 @@ vi.mock("./api/recorder", () => ({
   resumeRecording: vi.fn(),
   subscribeToTranscripts: vi.fn(),
   subscribeToLowDiskStop: vi.fn().mockResolvedValue(() => {}),
+  subscribeToSleepStop: vi.fn().mockResolvedValue(() => {}),
   subscribeToRecordingFailure: vi.fn().mockResolvedValue(() => {}),
   listMeetings: vi.fn(),
   editTranscriptSegment: vi.fn().mockResolvedValue(undefined),
@@ -137,6 +138,16 @@ describe("App", () => {
     act(() => onFailure());
     await act(async () => resolveStart("Recording started"));
     expect(screen.getByText(/Recording stopped unexpectedly/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /start recording/i })).toBeInTheDocument();
+  });
+
+  it("reports a sleep interruption and restores recording controls", async () => {
+    let onSleep: () => void = () => {};
+    vi.mocked(recorder.subscribeToSleepStop).mockImplementationOnce(async (handler) => { onSleep = handler; return () => {}; });
+    render(<App />);
+    await startRecording();
+    act(() => onSleep());
+    expect(screen.getByText(/Recording stopped after sleep or a prolonged interruption/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /start recording/i })).toBeInTheDocument();
   });
 

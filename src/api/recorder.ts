@@ -154,6 +154,10 @@ export function subscribeToRecoveredRecordings(handler: () => void): Promise<() 
   return listen("recordings-recovered", () => handler());
 }
 
+export function subscribeToSleepStop(handler: () => void): Promise<() => void> {
+  return listen("recording-sleep-stop", () => handler());
+}
+
 export function subscribeToLowDiskStop(handler: () => void): Promise<() => void> {
   return listen("recording-low-disk", () => handler());
 }
