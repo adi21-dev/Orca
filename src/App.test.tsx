@@ -10,6 +10,13 @@ vi.mock("./api/recorder", () => ({
   pauseRecording: vi.fn(),
   resumeRecording: vi.fn(),
   subscribeToTranscripts: vi.fn(),
+  listMeetings: vi.fn(),
+  listModels: vi.fn(),
+  getMeetingTranscript: vi.fn(),
+  setActiveTranscriptVersion: vi.fn(),
+  startRetranscription: vi.fn(),
+  cancelRetranscription: vi.fn(),
+  subscribeToRetranscriptionProgress: vi.fn(),
   checkStorageLocation: vi.fn(),
   getStorageSettings: vi.fn(),
   saveStorageSettings: vi.fn(),
@@ -55,6 +62,29 @@ describe("App", () => {
     vi.mocked(recorder.pauseRecording).mockReset().mockResolvedValue("Recording paused");
     vi.mocked(recorder.resumeRecording).mockReset().mockResolvedValue("Recording resumed");
     vi.mocked(recorder.subscribeToTranscripts).mockReset().mockResolvedValue(vi.fn());
+    vi.mocked(recorder.listMeetings).mockReset().mockResolvedValue([]);
+    vi.mocked(recorder.listModels).mockReset().mockResolvedValue([
+      {
+        id: "bundled:whisper-base.en-Q5_K_M.gguf",
+        name: "whisper-base.en-Q5_K_M",
+        file_name: "whisper-base.en-Q5_K_M.gguf",
+        size_bytes: 58_000_000,
+        is_bundled: true,
+        roles: ["asr"],
+        max_speakers: null,
+      },
+    ]);
+    vi.mocked(recorder.getMeetingTranscript).mockReset().mockResolvedValue({
+      meeting_id: "m1",
+      active_version_id: 1,
+      selected_version: null,
+      versions: [],
+      segments: [],
+    });
+    vi.mocked(recorder.setActiveTranscriptVersion).mockReset().mockResolvedValue(undefined);
+    vi.mocked(recorder.startRetranscription).mockReset().mockResolvedValue(42);
+    vi.mocked(recorder.cancelRetranscription).mockReset().mockResolvedValue(true);
+    vi.mocked(recorder.subscribeToRetranscriptionProgress).mockReset().mockResolvedValue(vi.fn());
     vi.mocked(recorder.checkStorageLocation).mockReset().mockImplementation(async (path) => ({
       path,
       available_bytes: "1073741824",
@@ -219,5 +249,94 @@ describe("App", () => {
     unmount();
     resolveListener(unlisten);
     await waitFor(() => expect(unlisten).toHaveBeenCalledOnce());
+  });
+
+  it("loads a saved meeting and starts re-transcription with chosen model and speakers", async () => {
+    vi.mocked(recorder.listMeetings).mockResolvedValue([
+      {
+        meeting_id: "m-1",
+        title: "Standup",
+        start_time_ms: 1_700_000_000_000,
+        duration_ms: 120_000,
+        status: "completed",
+        microphone_recording: "C:\\data\\m-1\\mic.flac",
+        system_recording: "C:\\data\\m-1\\sys.flac",
+        audio_codec: "flac",
+        total_size_bytes: 1_048_576,
+        active_version_id: 1,
+        version_count: 1,
+      },
+    ]);
+    vi.mocked(recorder.getMeetingTranscript).mockResolvedValue({
+      meeting_id: "m-1",
+      active_version_id: 1,
+      selected_version: {
+        id: 1,
+        meeting_id: "m-1",
+        created_at_ms: 1_700_000_000_000,
+        kind: "live",
+        reason: "live_capture",
+        model_id: "whisper-base.en-Q5_K_M.gguf",
+        model_name: "whisper-base.en-Q5_K_M.gguf",
+        diarization_model_id: null,
+        requested_speakers: null,
+        detected_speakers: null,
+        segment_count: 1,
+      },
+      versions: [
+        {
+          id: 1,
+          meeting_id: "m-1",
+          created_at_ms: 1_700_000_000_000,
+          kind: "live",
+          reason: "live_capture",
+          model_id: "whisper-base.en-Q5_K_M.gguf",
+          model_name: "whisper-base.en-Q5_K_M.gguf",
+          diarization_model_id: null,
+          requested_speakers: null,
+          detected_speakers: null,
+          segment_count: 1,
+        },
+      ],
+      segments: [
+        {
+          id: 10,
+          source: "system",
+          speaker: "Remote",
+          start_ms: 5_000,
+          end_ms: 10_000,
+          text: "Saved segment text",
+        },
+      ],
+    });
+
+    render(<App />);
+    await readyToRecord();
+
+    fireEvent.click(await screen.findByText("Standup"));
+    expect(await screen.findByText("Saved segment text")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Re-transcribe" }));
+    expect(await screen.findByRole("dialog", { name: "Re-transcribe recording" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByLabelText("Transcription Model (ASR)")).toHaveValue(
+        "bundled:whisper-base.en-Q5_K_M.gguf",
+      ),
+    );
+
+    fireEvent.change(screen.getByLabelText("Number of Speakers (Remote Audio)"), {
+      target: { value: "3" },
+    });
+    const dialog = screen.getByRole("dialog", { name: "Re-transcribe recording" });
+    fireEvent.click(dialog.querySelector("button:last-child")!);
+
+    await waitFor(() =>
+      expect(recorder.startRetranscription).toHaveBeenCalledWith({
+        meeting_id: "m-1",
+        asr_model_id: "bundled:whisper-base.en-Q5_K_M.gguf",
+        diarization_model_id: null,
+        num_speakers: 3,
+      }),
+    );
   });
 });
