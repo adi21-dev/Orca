@@ -32,6 +32,7 @@ import {
   subscribeToRetranscriptionProgress,
   subscribeToTranscripts,
   subscribeToLowDiskStop,
+  subscribeToRecordingFailure,
   type AudioDevice,
   type MeetingSummaryDto,
   type RetranscriptionProgressDto,
@@ -52,6 +53,7 @@ function speakerInitials(speaker: string): string {
 }
 
 function App() {
+  const recordingFailureCountRef = useRef(0);
   const playerRef = useRef<RecordingPlayerHandle>(null);
   const [speakerEdit, setSpeakerEdit] = useState<{ source: string; name: string } | null>(null);
   const [speakerDraft, setSpeakerDraft] = useState("");
@@ -129,6 +131,7 @@ function App() {
   }, []);
 
   useEffect(() => {
+    let unlistenFailure: (() => void) | undefined;
     let unlistenLowDisk: (() => void) | undefined;
     let unlistenTranscript: (() => void) | undefined;
     let unlistenRetranscribe: (() => void) | undefined;
@@ -158,8 +161,19 @@ function App() {
         // Non-fatal on initial load if storage is unavailable or empty in unit tests.
       });
 
+    subscribeToRecordingFailure(() => {
+      if (isUnmounted) return;
+      recordingFailureCountRef.current += 1;
+      setIsRecording(false);
+      setIsPaused(false);
+      setError("Recording stopped unexpectedly. Check your audio devices and available storage; any captured audio may be incomplete.");
+      refreshMeetings();
+    }).then((stopListening) => { if (isUnmounted) stopListening(); else unlistenFailure = stopListening; })
+      .catch(() => { if (!isUnmounted) setError("Unable to monitor recording status."); });
+
     subscribeToLowDiskStop(() => {
       if (isUnmounted) return;
+      recordingFailureCountRef.current += 1;
       setIsRecording(false);
       setIsPaused(false);
       setError("Recording stopped because disk space is low. Captured audio was saved as WAV; free space before recording again.");
@@ -208,6 +222,7 @@ function App() {
 
     return () => {
       isUnmounted = true;
+      unlistenFailure?.();
       unlistenLowDisk?.();
       unlistenTranscript?.();
       unlistenRetranscribe?.();
@@ -299,8 +314,9 @@ function App() {
         setSelectedMeetingId(null);
         setTranscriptDetail(null);
         setTranscripts([]);
+        const failureCount = recordingFailureCountRef.current;
         await startRecording(selectedMic, selectedSys);
-        setIsRecording(true);
+        if (recordingFailureCountRef.current === failureCount) setIsRecording(true);
       }
     } catch (err) {
       setError(String(err));

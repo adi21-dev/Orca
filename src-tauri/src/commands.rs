@@ -203,6 +203,7 @@ pub(crate) fn start_recording(
             thread_running.clone(),
             thread_paused.clone(),
         );
+        let failed = pipeline_result.is_err();
         let low_disk = pipeline_result.as_ref().err().is_some_and(|e| e.downcast_ref::<crate::audio::LowDiskStop>().is_some());
         if let Err(e) = pipeline_result {
             tracing::error!(error = %e, "recording pipeline stopped");
@@ -213,6 +214,7 @@ pub(crate) fn start_recording(
 
         recorder_state.finish(&meeting_id);
         if low_disk { let _ = app.emit("recording-low-disk", ()); }
+        else if failed { let _ = app.emit("recording-failed", ()); }
 
         tracing::info!("recording pipeline stopped");
     });

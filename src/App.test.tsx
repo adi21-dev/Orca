@@ -11,6 +11,7 @@ vi.mock("./api/recorder", () => ({
   resumeRecording: vi.fn(),
   subscribeToTranscripts: vi.fn(),
   subscribeToLowDiskStop: vi.fn().mockResolvedValue(() => {}),
+  subscribeToRecordingFailure: vi.fn().mockResolvedValue(() => {}),
   listMeetings: vi.fn(),
   editTranscriptSegment: vi.fn().mockResolvedValue(undefined),
   renameTranscriptSpeaker: vi.fn().mockResolvedValue(undefined),
@@ -109,6 +110,30 @@ describe("App", () => {
   });
 
   afterEach(() => cleanup());
+
+  it("shows an unexpected recording failure and restores controls", async () => {
+    let onFailure: () => void = () => {};
+    vi.mocked(recorder.subscribeToRecordingFailure).mockImplementationOnce(async (handler) => { onFailure = handler; return () => {}; });
+    render(<App />);
+    await startRecording();
+    act(() => onFailure());
+    expect(screen.getByText(/Recording stopped unexpectedly/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /start recording/i })).toBeInTheDocument();
+  });
+
+  it("does not show recording if failure arrives before start returns", async () => {
+    let onFailure: () => void = () => {};
+    let resolveStart: (value: string) => void = () => {};
+    vi.mocked(recorder.subscribeToRecordingFailure).mockImplementationOnce(async (handler) => { onFailure = handler; return () => {}; });
+    vi.mocked(recorder.startRecording).mockImplementationOnce(() => new Promise((resolve) => { resolveStart = resolve; }));
+    render(<App />);
+    await readyToRecord();
+    fireEvent.click(screen.getByRole("button", { name: /start recording/i }));
+    act(() => onFailure());
+    await act(async () => resolveStart("Recording started"));
+    expect(screen.getByText(/Recording stopped unexpectedly/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /start recording/i })).toBeInTheDocument();
+  });
 
   it("shows low disk stop and resets recording controls", async () => {
     let onLowDisk: () => void = () => {};
