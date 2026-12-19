@@ -443,6 +443,18 @@ impl Database {
         Ok(rows)
     }
 
+    pub(crate) fn edit_transcript_segment(&self, meeting_id: &str, version_id: i64, segment_id: i64, text: Option<&str>) -> Result<()> {
+        if let Some(value) = text {
+            anyhow::ensure!(!value.trim().is_empty() && value.len() <= 100_000, "Invalid transcript text");
+            let changed = self.connection.execute("UPDATE segments SET original_text = COALESCE(original_text, text), text = ?1, is_edited = CASE WHEN ?1 = COALESCE(original_text, text) THEN 0 ELSE 1 END WHERE meeting_id = ?2 AND version_id = ?3 AND id = ?4", params![value, meeting_id, version_id, segment_id])?;
+            anyhow::ensure!(changed == 1, "Segment not found");
+        } else {
+            let changed = self.connection.execute("UPDATE segments SET text = original_text, is_edited = 0 WHERE meeting_id = ?1 AND version_id = ?2 AND id = ?3 AND original_text IS NOT NULL", params![meeting_id, version_id, segment_id])?;
+            anyhow::ensure!(changed == 1, "Original text not found");
+        }
+        Ok(())
+    }
+
     pub(crate) fn get_meeting_transcript(
         &self,
         meeting_id: &str,
@@ -468,7 +480,7 @@ impl Database {
 
         let segments = if let Some(version) = &selected_version {
             let mut stmt = self.connection.prepare(
-                "SELECT id, source, speaker_label, start_ms, end_ms, text
+                "SELECT id, source, speaker_label, start_ms, end_ms, text, is_edited
                  FROM segments
                  WHERE meeting_id=?1 AND version_id=?2
                  ORDER BY start_ms ASC, id ASC",
@@ -482,6 +494,7 @@ impl Database {
                         start_ms: row.get::<_, i64>(3)?.max(0) as u64,
                         end_ms: row.get::<_, i64>(4)?.max(0) as u64,
                         text: row.get(5)?,
+                        is_edited: row.get(6)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1050,6 +1063,20 @@ pub(crate) fn available_space(_path: &Path) -> std::io::Result<u64> {
 mod tests {
     use super::{Database, MIN_FREE_SPACE_BYTES, has_sufficient_space, meeting_recording_paths};
     use crate::models::MeetingMetadata;
+
+    #[test]
+    fn transcript_edits_preserve_and_restore_original_per_version() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        db.connection.execute("INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test','')", []).expect("version");
+        db.connection.execute("INSERT INTO segments(id,meeting_id,version_id,start_ms,end_ms,text) VALUES (1,'m',1,0,1,'original')", []).expect("segment");
+        db.edit_transcript_segment("m", 1, 1, Some("first")).expect("edit");
+        db.edit_transcript_segment("m", 1, 1, Some("second")).expect("edit again");
+        assert!(db.edit_transcript_segment("m", 2, 1, Some("wrong version")).is_err());
+        db.edit_transcript_segment("m", 1, 1, None).expect("restore");
+        let result: (String, bool) = db.connection.query_row("SELECT text, is_edited FROM segments WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?))).expect("read");
+        assert_eq!(result, ("original".into(), false));
+    }
 
     #[test]
     fn sqlite_migrations_create_schema_and_indexes() {

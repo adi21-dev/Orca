@@ -19,6 +19,7 @@ import {
 } from "./components/Icons";
 import {
   getAudioDevices,
+  editTranscriptSegment,
   getMeetingTranscript,
   listMeetings,
   pauseRecording,
@@ -50,6 +51,9 @@ function speakerInitials(speaker: string): string {
 
 function App() {
   const playerRef = useRef<RecordingPlayerHandle>(null);
+  const [editingSegment, setEditingSegment] = useState<number | null>(null);
+  const [segmentDraft, setSegmentDraft] = useState("");
+  const [segmentSaving, setSegmentSaving] = useState(false);
   const [activeView, setActiveView] = useState<ActiveView>("studio");
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -197,6 +201,7 @@ function App() {
   const handleSelectMeeting = (meetingId: string) => {
     setActiveView("studio");
     setEditingTitle(false);
+    setEditingSegment(null);
     setSelectedMeetingId(meetingId);
     setNotice(null);
     loadTranscript(meetingId);
@@ -218,8 +223,21 @@ function App() {
     finally { setSavingTitle(false); }
   };
 
+  const saveSegment = async (segmentId: number, text: string | null) => {
+    const versionId = transcriptDetail?.selected_version?.id;
+    if (!selectedMeetingId || versionId == null) return;
+    setSegmentSaving(true);
+    try {
+      await editTranscriptSegment(selectedMeetingId, versionId, segmentId, text);
+      setEditingSegment(null);
+      loadTranscript(selectedMeetingId, versionId);
+    } catch (err) { setError(`Failed to update transcript: ${String(err)}`); }
+    finally { setSegmentSaving(false); }
+  };
+
   const handleSelectVersion = async (versionId: number) => {
     if (!selectedMeetingId) return;
+    setEditingSegment(null);
     try {
       await setActiveTranscriptVersion(selectedMeetingId, versionId);
       loadTranscript(selectedMeetingId, versionId);
@@ -602,7 +620,8 @@ function App() {
                     </p>
                   </div>
                 ) : (
-                  transcripts.map((t) => {
+                  transcripts.map((t, index) => {
+                    const segment = !isRecording && transcriptDetail?.meeting_id === selectedMeetingId ? transcriptDetail.segments[index] : undefined;
                     const isMic = t.source === "microphone";
                     return (
                       <article
@@ -621,7 +640,18 @@ function App() {
                               {isMic ? "Microphone" : "System Audio"})
                             </span>
                           </div>
-                          <p className="orca-segment-text">{t.text}</p>
+                          {segment && editingSegment === segment.id ? (
+                            <form onSubmit={(event) => { event.preventDefault(); void saveSegment(segment.id, segmentDraft); }}>
+                              <label htmlFor={`edit-segment-${segment.id}`}>Edit transcript segment</label>
+                              <textarea id={`edit-segment-${segment.id}`} className="orca-input" value={segmentDraft} onChange={(event) => setSegmentDraft(event.target.value)} disabled={segmentSaving} />
+                              <button type="submit" disabled={segmentSaving || !segmentDraft.trim()}>Save</button>
+                              <button type="button" disabled={segmentSaving} onClick={() => setEditingSegment(null)}>Cancel</button>
+                            </form>
+                          ) : <p className="orca-segment-text">{t.text}</p>}
+                          {segment && editingSegment !== segment.id && <div>
+                            <button type="button" className="orca-btn orca-btn-sm" disabled={segmentSaving} onClick={() => { setEditingSegment(segment.id); setSegmentDraft(segment.text); }}>Edit</button>
+                            {segment.is_edited && <button type="button" className="orca-btn orca-btn-sm" disabled={segmentSaving} onClick={() => void saveSegment(segment.id, null)}>Restore original</button>}
+                          </div>}
                         </div>
                       </article>
                     );

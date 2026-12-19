@@ -292,6 +292,12 @@ pub(crate) fn recording_playback_path(app: tauri::AppHandle, storage: tauri::Sta
 }
 
 #[tauri::command]
+pub(crate) fn edit_transcript_segment(storage: tauri::State<'_, StorageManager>, meeting_id: String, version_id: i64, segment_id: i64, text: Option<String>) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> { Database::open(&storage.paths()?.data_root)?.edit_transcript_segment(&meeting_id, version_id, segment_id, text.as_deref()) })()
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "edit_transcript_segment", error))
+}
+
+#[tauri::command]
 pub(crate) fn list_models(
     app: tauri::AppHandle,
 ) -> std::result::Result<Vec<ModelInfoDto>, CommandError> {

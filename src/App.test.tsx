@@ -11,6 +11,7 @@ vi.mock("./api/recorder", () => ({
   resumeRecording: vi.fn(),
   subscribeToTranscripts: vi.fn(),
   listMeetings: vi.fn(),
+  editTranscriptSegment: vi.fn().mockResolvedValue(undefined),
   recordingPlaybackPath: vi.fn().mockResolvedValue("C:/recording.flac"),
   listMeetingTags: vi.fn().mockResolvedValue([]),
   addMeetingTag: vi.fn(),
@@ -313,6 +314,7 @@ describe("App", () => {
           start_ms: 5_000,
           end_ms: 10_000,
           text: "Saved segment text",
+          is_edited: false,
         },
       ],
     });
@@ -322,6 +324,11 @@ describe("App", () => {
 
     fireEvent.click(await screen.findByText("Standup"));
     expect(await screen.findByText("Saved segment text")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByLabelText("Edit transcript segment"), { target: { value: "Corrected text" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(recorder.editTranscriptSegment).toHaveBeenCalledWith("m-1", 1, 10, "Corrected text"));
+
 
     fireEvent.click(screen.getByRole("button", { name: "Re-transcribe" }));
     expect(await screen.findByRole("dialog", { name: "Re-transcribe recording" })).toBeInTheDocument();

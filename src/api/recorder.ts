@@ -83,7 +83,8 @@ const isTranscriptSegment = (value: unknown): value is TranscriptSegmentDto =>
   typeof value.speaker === "string" &&
   typeof value.start_ms === "number" &&
   typeof value.end_ms === "number" &&
-  typeof value.text === "string";
+  typeof value.text === "string" &&
+  typeof value.is_edited === "boolean";
 const isTranscriptDetail = (value: unknown): value is TranscriptDetailDto =>
   isRecord(value) &&
   typeof value.meeting_id === "string" &&
@@ -205,6 +206,11 @@ export async function recordingPlaybackPath(meetingId: string, source: "micropho
     if (typeof result !== "string") throw new Error("Invalid recording path.");
     return result;
   } catch (error) { return rethrow(error); }
+}
+
+export async function editTranscriptSegment(meetingId: string, versionId: number, segmentId: number, text: string | null): Promise<void> {
+  try { await invoke("edit_transcript_segment", { meetingId, versionId, segmentId, text }); }
+  catch (error) { return rethrow(error); }
 }
 
 export async function listModels(): Promise<ModelInfoDto[]> {

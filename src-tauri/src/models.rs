@@ -107,6 +107,7 @@ pub(crate) struct TranscriptSegmentDto {
     #[ts(type = "number")]
     pub end_ms: u64,
     pub text: String,
+    pub is_edited: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, TS)]
