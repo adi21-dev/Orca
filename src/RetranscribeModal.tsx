@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   cancelRetranscription,
   getMeetingJobs,
@@ -40,6 +40,7 @@ export default function RetranscribeModal({
   onClose,
   onStarted,
 }: RetranscribeModalProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
   const [jobs, setJobs] = useState<MeetingJob[] | null>(null);
   const [jobsError, setJobsError] = useState(false);
   const [models, setModels] = useState<ModelInfoDto[] | null>(null);
@@ -96,6 +97,13 @@ export default function RetranscribeModal({
     return () => { active = false; };
   }, [isOpen, meetingId, progress]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.focus();
+    return () => { if (previous?.isConnected) previous.focus(); };
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   const requestedSpeakers = speakersValue === "auto" ? null : Number(speakersValue);
@@ -149,6 +157,28 @@ export default function RetranscribeModal({
       role="dialog"
       aria-modal="true"
       aria-label="Re-transcribe recording"
+      ref={dialogRef}
+      tabIndex={-1}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          onClose();
+        } else if (event.key === "Tab") {
+          const focusable = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), select:not(:disabled), input:not(:disabled), textarea:not(:disabled), summary, a[href], [tabindex]:not([tabindex="-1"])',
+          )).filter((element) => {
+            const closedDetails = element.closest("details:not([open])");
+            return !closedDetails || element.tagName === "SUMMARY";
+          });
+          if (focusable.length === 0) { event.preventDefault(); return; }
+          const current = focusable.indexOf(document.activeElement as HTMLElement);
+          if (event.shiftKey && current <= 0) {
+            event.preventDefault(); focusable[focusable.length - 1].focus();
+          } else if (!event.shiftKey && (current === -1 || current === focusable.length - 1)) {
+            event.preventDefault(); focusable[0].focus();
+          }
+        }
+      }}
     >
       <div className="orca-modal">
         <div className="orca-modal-header">

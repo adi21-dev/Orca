@@ -378,8 +378,18 @@ describe("App", () => {
     await waitFor(() => expect(recorder.editTranscriptSegment).toHaveBeenCalledWith("m-1", 1, 10, "Corrected text"));
 
 
+    screen.getByRole("button", { name: "Re-transcribe" }).focus();
     fireEvent.click(screen.getByRole("button", { name: "Re-transcribe" }));
     expect(await screen.findByRole("dialog", { name: "Re-transcribe recording" })).toBeInTheDocument();
+    const openedDialog = screen.getByRole("dialog", { name: "Re-transcribe recording" });
+    expect(openedDialog).toHaveFocus();
+    fireEvent.keyDown(openedDialog, { key: "Tab" });
+    expect(screen.getByText("Processing history")).toHaveFocus();
+    fireEvent.keyDown(openedDialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Re-transcribe recording" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Re-transcribe" })).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Re-transcribe" }));
+
     await waitFor(() =>
       expect(screen.getByLabelText("Transcription Model (ASR)")).toHaveValue(
         "bundled:whisper-base.en-Q5_K_M.gguf",
