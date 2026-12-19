@@ -153,6 +153,7 @@ export default function MeetingsList({
                 <div className="orca-meeting-meta">{formatDateShort(meeting.start_time_ms)}</div>
                 {query && matches.filter((match) => match[0] === meeting.meeting_id).slice(0, 1).map((match) => <div className="orca-meeting-meta" key={match[1]}>{match[1]}: …{match[2]}…</div>)}
                 <div className="orca-meeting-badges">
+                  {(meeting.status === "interrupted" || meeting.status === "failed") && <span className="orca-badge is-warning">{meeting.status === "interrupted" ? "Interrupted" : "Failed"}</span>}
                   <span className="orca-badge is-codec">{codecLabel}</span>
                   <span className="orca-badge">{formatBytes(meeting.total_size_bytes)}</span>
                   <span className="orca-badge">

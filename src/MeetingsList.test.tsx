@@ -22,3 +22,16 @@ it("filters meeting titles case-insensitively and restores the list when cleared
   fireEvent.change(search, { target: { value: "" } });
   expect(screen.getByText("Weekly review")).toBeInTheDocument();
 });
+
+
+it("marks interrupted and failed recordings in the list", () => {
+  const meeting = (id: string, status: string): MeetingSummaryDto => ({
+    meeting_id: id, title: id, start_time_ms: 0, duration_ms: 0, status,
+    microphone_recording: null, system_recording: null, audio_codec: null,
+    total_size_bytes: 0, active_version_id: null, version_count: 0,
+  });
+  render(<MeetingsList meetings={[meeting("a", "interrupted"), meeting("b", "failed"), meeting("c", "completed")]} selectedMeetingId={null} onSelect={vi.fn()} onRefresh={vi.fn()} />);
+  expect(screen.getByText("Interrupted")).toBeInTheDocument();
+  expect(screen.getByText("Failed")).toBeInTheDocument();
+  expect(screen.getAllByText(/Interrupted|Failed/)).toHaveLength(2);
+});

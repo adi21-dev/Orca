@@ -591,6 +591,12 @@ function App() {
             )}
 
             {/* Transcript Card */}
+            {selectedMeeting && !isRecording && (selectedMeeting.status === "interrupted" || selectedMeeting.status === "failed") && (
+              <div className="orca-recovery-notice" role="status">
+                <strong>{selectedMeeting.status === "interrupted" ? "Recording interrupted" : "Recording failed"}</strong>
+                <p>Audio and transcript data may be incomplete. Check the recording and transcript below; available audio can be re-transcribed.</p>
+              </div>
+            )}
             {selectedMeeting && !isRecording && <RecordingPlayer key={selectedMeeting.meeting_id} meeting={selectedMeeting} playerRef={playerRef} />}
             <section className="orca-card" aria-label="Transcript workspace">
               <div className="orca-card-header">
