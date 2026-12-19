@@ -20,6 +20,16 @@ pub(crate) struct Database {
     connection: Connection,
 }
 
+pub(crate) struct JobChunkCheckpoint {
+    pub source: String,
+    pub chunk_index: usize,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub speaker_label: String,
+    pub text: Option<String>,
+}
+
+
 impl Database {
     pub(crate) fn open(data_root: &Path) -> Result<Self> {
         let database_dir = data_root.join("database");
@@ -631,6 +641,8 @@ impl Database {
             "UPDATE meetings SET active_version_id=?2 WHERE id=?1",
             params![meeting_id, version_id],
         )?;
+        tx.execute("DELETE FROM job_checkpoints WHERE job_id=?1", [job_id])?;
+        tx.execute("DELETE FROM job_checkpoint_metadata WHERE job_id=?1", [job_id])?;
         tx.commit()?;
         Ok(version_id)
     }
@@ -695,6 +707,49 @@ impl Database {
         Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='cancelling')", [job_id], |row| row.get(0))?)
     }
 
+    pub(crate) fn checkpoint_metadata(&self, job_id: i64) -> Result<Option<(String, String)>> {
+        Ok(self.connection.query_row(
+            "SELECT identity_json, diarization_json FROM job_checkpoint_metadata WHERE job_id=?1", [job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?)
+    }
+
+    pub(crate) fn save_checkpoint_metadata(&self, job_id: i64, identity: &str, diarization: &str) -> Result<()> {
+        let changed = self.connection.execute(
+            "INSERT INTO job_checkpoint_metadata(job_id,identity_json,diarization_json) SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='running')",
+            params![job_id, identity, diarization],
+        )?;
+        anyhow::ensure!(changed == 1, "job is no longer running");
+        Ok(())
+    }
+
+    pub(crate) fn job_checkpoints(&self, job_id: i64) -> Result<Vec<JobChunkCheckpoint>> {
+        let mut statement = self.connection.prepare(
+            "SELECT source, chunk_index, start_ms, end_ms, speaker_label, text FROM job_checkpoints WHERE job_id=?1 ORDER BY source, chunk_index",
+        )?;
+        let rows = statement.query_map([job_id], |row| Ok(JobChunkCheckpoint {
+            source: row.get(0)?, chunk_index: row.get(1)?, start_ms: row.get(2)?,
+            end_ms: row.get(3)?, speaker_label: row.get(4)?, text: row.get(5)?,
+        }))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub(crate) fn save_job_checkpoint(&self, job_id: i64, chunk: &JobChunkCheckpoint) -> Result<()> {
+        let changed = self.connection.execute(
+            "INSERT INTO job_checkpoints(job_id,source,chunk_index,start_ms,end_ms,speaker_label,text) SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='running')",
+            params![job_id, chunk.source, chunk.chunk_index as i64, chunk.start_ms as i64, chunk.end_ms as i64, chunk.speaker_label, chunk.text],
+        )?;
+        anyhow::ensure!(changed == 1, "job is no longer running");
+        Ok(())
+    }
+
+    pub(crate) fn requeue_job(&self, meeting_id: &str, job_id: i64) -> Result<bool> {
+        Ok(self.connection.execute(
+            "UPDATE jobs SET status='queued', error=NULL WHERE id=?1 AND meeting_id=?2 AND queue_managed=1 AND status IN ('failed','interrupted','cancelled') AND request_json IS NOT NULL",
+            params![job_id, meeting_id],
+        )? == 1)
+    }
+
     pub(crate) fn retry_job_request(&self, meeting_id: &str, job_id: i64) -> Result<String> {
         Ok(self.connection.query_row(
             "SELECT request_json FROM jobs WHERE id=?1 AND meeting_id=?2 AND type='retranscribe' AND status IN ('failed','interrupted','cancelled') AND request_json IS NOT NULL",
@@ -704,7 +759,7 @@ impl Database {
 
     pub(crate) fn update_job_progress(&self, job_id: i64, progress: f32) -> Result<()> {
         self.connection.execute(
-            "UPDATE jobs SET progress=?2 WHERE id=?1",
+            "UPDATE jobs SET progress=MAX(progress, ?2) WHERE id=?1 AND status='running'",
             params![job_id, f64::from(progress.clamp(0.0, 1.0))],
         )?;
         Ok(())
@@ -1247,6 +1302,30 @@ mod tests {
         db.finish_job_error(first, "failed", "test").expect("finish");
         assert_eq!(db.claim_queued_job().expect("claim").expect("job").0, third);
         assert!(db.claim_queued_job().expect("empty").is_none());
+    }
+
+    #[test]
+    fn checkpoints_survive_retry_and_are_removed_only_after_success() {
+        let mut db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        let job = db.enqueue_job("m", "{}").expect("enqueue");
+        db.claim_queued_job().expect("claim");
+        db.save_checkpoint_metadata(job, "identity", "diarization").expect("metadata");
+        let checkpoint = super::JobChunkCheckpoint { source: "microphone".into(), chunk_index: 0, start_ms: 0, end_ms: 30_000, speaker_label: "You".into(), text: Some("first".into()) };
+        db.save_job_checkpoint(job, &checkpoint).expect("checkpoint");
+        db.finish_job_error(job, "failed", "failure").expect("failure");
+        assert!(db.save_job_checkpoint(job, &checkpoint).is_err());
+        assert!(db.requeue_job("m", job).expect("retry"));
+        assert_eq!(db.claim_queued_job().expect("claim").expect("job").0, job);
+        assert_eq!(db.checkpoint_metadata(job).expect("metadata").expect("saved").0, "identity");
+        let chunks = db.job_checkpoints(job).expect("checkpoints");
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].text.as_deref(), Some("first"));
+        let segment = crate::models::NewSegment { source: "microphone".into(), speaker_label: "You".into(), start_ms: 0, end_ms: 30_000, text: "first".into() };
+        db.save_retranscription_result("m", job, "model", "model", None, None, None, "{}", &[segment]).expect("publish");
+        assert!(db.job_checkpoints(job).expect("checkpoints").is_empty());
+        assert!(db.checkpoint_metadata(job).expect("metadata").is_none());
+        assert!(!db.requeue_job("m", job).expect("completed"));
     }
 
     #[test]

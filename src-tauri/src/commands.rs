@@ -398,7 +398,12 @@ pub(crate) fn start_retranscription(
 pub(crate) fn retry_retranscription(app: tauri::AppHandle, manager: tauri::State<'_, RetranscriptionManager>, meeting_id: String, job_id: i64) -> Result<i64, CommandError> {
     (|| -> anyhow::Result<i64> {
         let paths = app.state::<StorageManager>().paths()?;
-        let json = Database::open(&paths.data_root)?.retry_job_request(&meeting_id, job_id)?;
+        let db = Database::open(&paths.data_root)?;
+        if db.requeue_job(&meeting_id, job_id)? {
+            retranscribe::emit_progress(&app, job_id, &meeting_id, "queued", 0.0, None, None, None);
+            return Ok(job_id);
+        }
+        let json = db.retry_job_request(&meeting_id, job_id)?;
         let request: RetranscribeRequestDto = serde_json::from_str(&json)?;
         anyhow::ensure!(request.meeting_id == meeting_id, "invalid job meeting");
         retranscribe::start(app, manager.inner().clone(), request)
