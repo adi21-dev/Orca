@@ -154,6 +154,18 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn search_meeting_content(&self, query: &str) -> Result<Vec<(String, String, String)>> {
+        let query = query.trim();
+        if query.is_empty() { return Ok(Vec::new()); }
+        let mut stmt = self.connection.prepare(
+            "SELECT m.id, 'Notes', substr(m.notes, max(1, instr(lower(m.notes), lower(?1)) - 40), 120) FROM meetings m WHERE m.deleted_at_ms IS NULL AND instr(lower(m.notes), lower(?1)) > 0
+             UNION ALL
+             SELECT m.id, 'Transcript', substr(s.text, max(1, instr(lower(s.text), lower(?1)) - 40), 120) FROM meetings m JOIN segments s ON s.meeting_id=m.id AND (s.version_id=m.active_version_id OR (m.active_version_id IS NULL AND s.version_id IS NULL)) WHERE m.deleted_at_ms IS NULL AND instr(lower(s.text), lower(?1)) > 0 ORDER BY 1 LIMIT 500"
+        )?;
+        let rows = stmt.query_map([query], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub(crate) fn meeting_summaries(&self) -> Result<Vec<MeetingSummaryDto>> {
         let mut statement = self.connection.prepare(
             "SELECT id, title, start_time_ms, duration_ms, status, active_version_id,

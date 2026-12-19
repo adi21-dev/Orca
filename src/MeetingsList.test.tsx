@@ -1,11 +1,12 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import MeetingsList from "./MeetingsList";
+vi.mock("./api/recorder", () => ({ searchMeetingContent: vi.fn().mockResolvedValue([]) }));
 import type { MeetingSummaryDto } from "./api/recorder";
 
 afterEach(cleanup);
 
-it("filters meeting titles case-insensitively and restores the list when cleared", () => {
+it("filters meeting titles case-insensitively and restores the list when cleared", async () => {
   const meeting = (id: string, title: string): MeetingSummaryDto => ({
     meeting_id: id, title, start_time_ms: 0, duration_ms: 0, status: "completed",
     microphone_recording: null, system_recording: null, audio_codec: null,
@@ -17,7 +18,7 @@ it("filters meeting titles case-insensitively and restores the list when cleared
   expect(screen.getByText("Project Alpha")).toBeInTheDocument();
   expect(screen.queryByText("Weekly review")).not.toBeInTheDocument();
   fireEvent.change(search, { target: { value: "missing" } });
-  expect(screen.getByRole("status")).toHaveTextContent("No meetings match your search.");
+  await waitFor(() => expect(screen.getByText("No meetings match your search.")).toBeInTheDocument());
   fireEvent.change(search, { target: { value: "" } });
   expect(screen.getByText("Weekly review")).toBeInTheDocument();
 });

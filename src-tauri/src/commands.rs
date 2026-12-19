@@ -257,6 +257,12 @@ pub(crate) fn save_meeting_notes(storage: tauri::State<'_, StorageManager>, meet
 }
 
 #[tauri::command]
+pub(crate) fn search_meeting_content(storage: tauri::State<'_, StorageManager>, query: String) -> Result<Vec<(String, String, String)>, CommandError> {
+    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.search_meeting_content(&query) })()
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "search_meeting_content", error))
+}
+
+#[tauri::command]
 pub(crate) fn list_models(
     app: tauri::AppHandle,
 ) -> std::result::Result<Vec<ModelInfoDto>, CommandError> {

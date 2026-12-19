@@ -177,6 +177,14 @@ export async function saveMeetingNotes(meetingId: string, notes: string): Promis
   catch (error) { return rethrow(error); }
 }
 
+export async function searchMeetingContent(query: string): Promise<[string, string, string][]> {
+  try {
+    const result: unknown = await invoke("search_meeting_content", { query });
+    if (!Array.isArray(result) || !result.every((row) => Array.isArray(row) && row.length === 3 && row.every((item) => typeof item === "string"))) throw new Error("Invalid search response.");
+    return result as [string, string, string][];
+  } catch (error) { return rethrow(error); }
+}
+
 export async function listModels(): Promise<ModelInfoDto[]> {
   try {
     const result: unknown = await invoke("list_models");
