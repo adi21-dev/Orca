@@ -882,6 +882,10 @@ impl Database {
         )?)
     }
 
+    pub(crate) fn has_active_recording(&self) -> Result<bool> {
+        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM meetings WHERE status='recording' AND deleted_at_ms IS NULL)", [], |row| row.get(0))?)
+    }
+
     pub(crate) fn recording_candidates(&self) -> Result<Vec<(String, Option<i64>)>> {
         let mut statement = self.connection.prepare(
             "SELECT id, heartbeat_at_ms FROM meetings WHERE status='recording' AND deleted_at_ms IS NULL",
@@ -1302,6 +1306,17 @@ mod tests {
         db.finish_job_error(first, "failed", "test").expect("finish");
         assert_eq!(db.claim_queued_job().expect("claim").expect("job").0, third);
         assert!(db.claim_queued_job().expect("empty").is_none());
+    }
+
+    #[test]
+    fn detects_recordings_before_scheduling_processing() {
+        let db = Database::in_memory().expect("database");
+        assert!(!db.has_active_recording().expect("none"));
+        let meeting = crate::models::MeetingMetadata { meeting_id: "m".into(), title: "meeting".into(), start_time_ms: 1, duration_ms: 0, mic_device: "m".into(), sys_device: "s".into(), status: "recording".into() };
+        db.upsert_meeting(&meeting).expect("meeting");
+        assert!(db.has_active_recording().expect("active"));
+        db.connection.execute("UPDATE meetings SET status='completed' WHERE id='m'", []).expect("stop");
+        assert!(!db.has_active_recording().expect("completed"));
     }
 
     #[test]

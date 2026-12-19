@@ -116,6 +116,8 @@ pub(crate) fn spawn_scheduler(app: tauri::AppHandle, manager: RetranscriptionMan
 fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> Result<()> {
     use fs2::FileExt;
     let storage = app.state::<StorageManager>();
+    // Do not add inference load while capture or its finalization is active.
+    if storage.has_active_recordings() { return Ok(()); }
     let _guard = storage.begin_recording()?;
     let paths = storage.paths()?;
     let lease = lease_file(&paths.data_root)?;
@@ -125,6 +127,7 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
         Err(error) => return Err(error.into()),
     }
     let db = Database::open(&paths.data_root)?;
+    if db.has_active_recording()? { return Ok(()); }
     db.recover_queue()?;
     if manager.stopping.load(Ordering::SeqCst) { return Ok(()); }
     let Some((job_id, meeting_id, request_json)) = db.claim_queued_job()? else { return Ok(()); };

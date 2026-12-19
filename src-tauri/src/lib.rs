@@ -44,7 +44,6 @@ pub fn run() {
             let storage = StorageManager::open(&config_dir, &data_dir)?;
             let paths = storage.paths()?;
             app.manage(storage);
-            transcription::retranscribe::spawn_scheduler(app.handle().clone(), app.state::<RetranscriptionManager>().inner().clone());
 
             if paths.data_root.is_dir() {
                 match storage::Database::open(&paths.data_root) {
@@ -60,6 +59,8 @@ pub fn run() {
             } else {
                 tracing::warn!(path = %paths.data_root.display(), "configured data directory is unavailable");
             }
+            transcription::retranscribe::spawn_scheduler(app.handle().clone(), app.state::<RetranscriptionManager>().inner().clone());
+
             // Recheck legacy heartbeats and recordings whose capture thread was
             // still flushing during startup. Never hold up the UI or a migration.
             let handle = app.handle().clone();

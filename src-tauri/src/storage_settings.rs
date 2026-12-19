@@ -236,6 +236,10 @@ impl StorageManager {
         Ok(self.settings()?.resolved_paths())
     }
 
+    pub(crate) fn has_active_recordings(&self) -> bool {
+        self.active_recordings.load(Ordering::SeqCst) != 0
+    }
+
     pub(crate) fn begin_recording(&self) -> Result<RecordingStorageGuard> {
         let _operation = self
             .operation_lock
