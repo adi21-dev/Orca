@@ -82,9 +82,26 @@ fn data_dir_db(paths: &StoragePaths) -> anyhow::Result<Database> {
     Database::open(&paths.data_root)
 }
 
-pub(crate) fn recover_recording_audio(paths: &StoragePaths, db: &Database) -> Result<()> {
+pub(crate) fn recover_recording_audio(paths: &StoragePaths, db: &Database) -> Result<usize> {
+    let mut recovered_count = 0;
     let root = paths.recordings.canonicalize()?;
     for (meeting_id, source, path) in db.interrupted_sources()? {
+        // Shutdown can mark a meeting interrupted while its capture thread is still
+        // flushing. Do not inspect or repair its WAV until that thread releases it.
+        let recording = match meeting_recording_paths_at(&paths.recordings, &meeting_id) {
+            Ok(path) => path,
+            Err(_) => continue,
+        };
+        let _lease = match std::fs::OpenOptions::new().read(true).write(true)
+            .open(recording.directory.join(LEASE_NAME)) {
+            Ok(file) => match file.try_lock_exclusive() {
+                Ok(()) => Some(file),
+                Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => continue,
+                Err(error) => { tracing::warn!(%error, "cannot lock recording for repair"); continue; }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => { tracing::warn!(%error, "cannot open recording lease for repair"); continue; }
+        };
         let Ok(path) = path.canonicalize() else { continue };
         if !path.starts_with(&root) || path.extension().and_then(|v| v.to_str()) != Some("wav") {
             continue;
@@ -104,10 +121,11 @@ pub(crate) fn recover_recording_audio(paths: &StoragePaths, db: &Database) -> Re
         if let Ok(reader) = hound::WavReader::open(&recovered) {
             if reader.duration() > 0 {
                 db.finalize_recording_source(&meeting_id, &source, &recovered, "wav", recovered.metadata()?.len(), None, None)?;
+                recovered_count += 1;
             }
         }
     }
-    Ok(())
+    Ok(recovered_count)
 }
 
 pub(crate) fn heartbeat(paths: &StoragePaths, meeting_id: &str) {
@@ -224,6 +242,37 @@ mod tests {
         assert_eq!(super::recover_abandoned(&paths, &db, 30_100).expect("crash recovery"), 1);
         assert_eq!(db.recording_candidates().expect("candidates").len(), 1);
         assert_eq!(super::recover_abandoned(&paths, &db, 30_101).expect("legacy recovery"), 1);
+        drop(db);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn repair_waits_for_recording_thread_to_release_lease() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("orca-repair-{}", uuid::Uuid::new_v4()));
+        let paths = StoragePaths {
+            database: root.join("database/meetings.db"), recordings: root.join("recordings"),
+            transcripts: root.join("transcripts"), models: root.join("models"),
+            trash: root.join("trash"), backups: root.join("backups"), data_root: root.clone(),
+        };
+        super::initialize(&paths, "meeting", "mic", "sys").expect("meeting");
+        let recording = crate::storage::meeting_recording_paths_at(&paths.recordings, "meeting").expect("paths");
+        let lease = super::acquire_recording_lease(&recording.directory).expect("lease");
+        let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut writer = hound::WavWriter::create(&recording.microphone, spec).expect("writer");
+        writer.write_sample(1i16).expect("sample");
+        writer.finalize().expect("finalize");
+        std::fs::OpenOptions::new().append(true).open(&recording.microphone).expect("open")
+            .write_all(&2i16.to_le_bytes()).expect("append");
+        let db = crate::storage::Database::open(&root).expect("database");
+        db.interrupt_recording("meeting").expect("interrupt");
+        assert_eq!(super::recover_recording_audio(&paths, &db).expect("locked"), 0);
+        drop(lease);
+        assert_eq!(super::recover_recording_audio(&paths, &db).expect("unlocked"), 1);
+        let source = db.get_recording_source_paths("meeting").expect("sources").remove("microphone").expect("mic");
+        let samples = hound::WavReader::open(source).expect("reader").samples::<i16>()
+            .collect::<Result<Vec<_>, _>>().expect("samples");
+        assert_eq!(samples, vec![1, 2]);
         drop(db);
         std::fs::remove_dir_all(root).expect("cleanup");
     }

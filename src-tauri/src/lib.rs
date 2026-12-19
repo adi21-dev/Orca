@@ -65,21 +65,23 @@ pub fn run() {
             } else {
                 tracing::warn!(path = %paths.data_root.display(), "configured data directory is unavailable");
             }
-            // Older versions did not create recording leases. Recheck them after the
-            // heartbeat grace period without blocking startup or the UI.
+            // Recheck legacy heartbeats and recordings whose capture thread was
+            // still flushing during startup. Never hold up the UI or a migration.
             let handle = app.handle().clone();
-            std::thread::spawn(move || {
+            std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(31));
                 let result = (|| -> anyhow::Result<usize> {
-                    let paths = handle.state::<StorageManager>().paths()?;
+                    let storage = handle.state::<StorageManager>();
+                    let _guard = storage.begin_recording()?;
+                    let paths = storage.paths()?;
                     let database = storage::Database::open(&paths.data_root)?;
                     let count = meetings::recover_abandoned(&paths, &database, current_time_ms())?;
-                    if count > 0 { meetings::recover_recording_audio(&paths, &database)?; }
-                    Ok(count)
+                    let repaired = meetings::recover_recording_audio(&paths, &database)?;
+                    Ok(count + repaired)
                 })();
                 match result {
                     Ok(count) if count > 0 => { let _ = handle.emit("recordings-recovered", ()); }
-                    Err(error) => tracing::warn!(%error, "delayed recording recovery failed"),
+                    Err(error) => tracing::debug!(%error, "recording recovery check deferred"),
                     _ => {}
                 }
             });
@@ -139,7 +141,7 @@ pub fn run() {
                     let state = app_handle.state::<RecorderState>();
                     if let Some(meeting_id) = state.stop_for_lifecycle() {
                         if let Ok(paths) = app_handle.state::<StorageManager>().paths() {
-                            meetings::update_status(&paths, &meeting_id, "failed", None);
+                            meetings::update_status(&paths, &meeting_id, "interrupted", None);
                         }
                         tracing::warn!(meeting_id = %meeting_id, "recording stopped during application shutdown; partial recording preserved");
                     }
