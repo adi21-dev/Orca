@@ -767,6 +767,20 @@ impl Database {
         )?)
     }
 
+    pub(crate) fn recording_candidates(&self) -> Result<Vec<(String, Option<i64>)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, heartbeat_at_ms FROM meetings WHERE status='recording' AND deleted_at_ms IS NULL",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub(crate) fn interrupt_recording(&self, id: &str) -> Result<usize> {
+        Ok(self.connection.execute(
+            "UPDATE meetings SET status='interrupted' WHERE id=?1 AND status='recording'", [id],
+        )?)
+    }
+
     pub(crate) fn interrupted_sources(&self) -> Result<Vec<(String, String, PathBuf)>> {
         let mut statement = self.connection.prepare(
             "SELECT s.meeting_id, s.source, s.file_path FROM recording_sources s JOIN meetings m ON m.id=s.meeting_id WHERE m.status='interrupted' AND m.deleted_at_ms IS NULL"

@@ -35,6 +35,7 @@ import {
   subscribeToRetranscriptionProgress,
   subscribeToTranscripts,
   subscribeToLowDiskStop,
+  subscribeToRecoveredRecordings,
   subscribeToRecordingFailure,
   type AudioDevice,
   type MeetingSummaryDto,
@@ -136,6 +137,7 @@ function App() {
   useEffect(() => {
     let unlistenFailure: (() => void) | undefined;
     let unlistenLowDisk: (() => void) | undefined;
+    let unlistenRecovery: (() => void) | undefined;
     let unlistenTranscript: (() => void) | undefined;
     let unlistenRetranscribe: (() => void) | undefined;
     let isUnmounted = false;
@@ -173,6 +175,11 @@ function App() {
       refreshMeetings();
     }).then((stopListening) => { if (isUnmounted) stopListening(); else unlistenFailure = stopListening; })
       .catch(() => { if (!isUnmounted) setError("Unable to monitor recording status."); });
+
+    subscribeToRecoveredRecordings(() => {
+      if (!isUnmounted) refreshMeetings();
+    }).then((stopListening) => { if (isUnmounted) stopListening(); else unlistenRecovery = stopListening; })
+      .catch(() => {});
 
     subscribeToLowDiskStop(() => {
       if (isUnmounted) return;
@@ -227,6 +234,7 @@ function App() {
       isUnmounted = true;
       unlistenFailure?.();
       unlistenLowDisk?.();
+      unlistenRecovery?.();
       unlistenTranscript?.();
       unlistenRetranscribe?.();
     };

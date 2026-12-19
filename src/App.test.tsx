@@ -31,6 +31,7 @@ vi.mock("./api/recorder", () => ({
   startRetranscription: vi.fn(),
   retryRetranscription: vi.fn(),
   cancelRetranscription: vi.fn(),
+  subscribeToRecoveredRecordings: vi.fn().mockResolvedValue(() => {}),
   subscribeToRetranscriptionProgress: vi.fn(),
   checkStorageLocation: vi.fn(),
   getStorageSettings: vi.fn(),

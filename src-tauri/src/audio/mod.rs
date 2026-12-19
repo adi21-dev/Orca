@@ -101,6 +101,8 @@ pub(crate) fn run_pipeline(
     }
     let recording_paths = meeting_recording_paths_at(&storage_paths.recordings, &meeting_id)?;
     std::fs::create_dir_all(&recording_paths.directory)?;
+    // Hold a cross-process lease until capture and finalization have finished.
+    let _recording_lease = meetings::acquire_recording_lease(&recording_paths.directory)?;
     let free_space = available_space(&recording_paths.directory)?;
     if !has_sufficient_space(free_space) {
         anyhow::bail!(

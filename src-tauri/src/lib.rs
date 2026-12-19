@@ -19,8 +19,13 @@ use commands::{
 };
 use state::RecorderState;
 use storage_settings::StorageManager;
-use tauri::{Manager, RunEvent};
+use tauri::{Emitter, Manager, RunEvent};
 use transcription::retranscribe::RetranscriptionManager;
+fn current_time_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64).unwrap_or(0)
+}
+
 // TAURI APPLICATION ENTRY POINT
 // --------------------------------------------------
 
@@ -46,7 +51,7 @@ pub fn run() {
                         if let Err(error) = transcription::retranscribe::recover_abandoned(&paths.data_root, &database) {
                             tracing::warn!(%error, "failed to recover abandoned jobs");
                         }
-                        if let Err(error) = database.recover_interrupted() {
+                        if let Err(error) = meetings::recover_abandoned(&paths, &database, current_time_ms()) {
                             tracing::warn!(error = %error, "failed to mark interrupted recordings");
                         }
                         if let Err(error) = meetings::recover_recording_audio(&paths, &database) {
@@ -60,6 +65,24 @@ pub fn run() {
             } else {
                 tracing::warn!(path = %paths.data_root.display(), "configured data directory is unavailable");
             }
+            // Older versions did not create recording leases. Recheck them after the
+            // heartbeat grace period without blocking startup or the UI.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(31));
+                let result = (|| -> anyhow::Result<usize> {
+                    let paths = handle.state::<StorageManager>().paths()?;
+                    let database = storage::Database::open(&paths.data_root)?;
+                    let count = meetings::recover_abandoned(&paths, &database, current_time_ms())?;
+                    if count > 0 { meetings::recover_recording_audio(&paths, &database)?; }
+                    Ok(count)
+                })();
+                match result {
+                    Ok(count) if count > 0 => { let _ = handle.emit("recordings-recovered", ()); }
+                    Err(error) => tracing::warn!(%error, "delayed recording recovery failed"),
+                    _ => {}
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

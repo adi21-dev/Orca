@@ -2,6 +2,44 @@ use crate::models::MeetingMetadata;
 use crate::storage::{Database, meeting_recording_paths_at};
 use crate::storage_settings::StoragePaths;
 use anyhow::Result;
+use fs2::FileExt;
+
+const LEASE_NAME: &str = ".recording.lock";
+
+pub(crate) fn acquire_recording_lease(directory: &std::path::Path) -> Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).open(directory.join(LEASE_NAME))?;
+    file.try_lock_exclusive()?;
+    Ok(file)
+}
+
+/// Recover abandoned recordings without disturbing capture in another process.
+pub(crate) fn recover_abandoned(paths: &StoragePaths, db: &Database, now_ms: i64) -> Result<usize> {
+    let mut recovered = 0;
+    for (id, heartbeat) in db.recording_candidates()? {
+        let recording = match meeting_recording_paths_at(&paths.recordings, &id) {
+            Ok(path) => path,
+            Err(error) => { tracing::warn!(%error, "invalid recording identifier"); continue; }
+        };
+        let lease_path = recording.directory.join(LEASE_NAME);
+        let lease = match std::fs::OpenOptions::new().read(true).write(true).open(&lease_path) {
+            Ok(file) => match file.try_lock_exclusive() {
+                Ok(()) => Some(file),
+                Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => continue,
+                Err(error) => { tracing::warn!(%error, "cannot check recording lease"); continue; }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Older recordings have no lease and retain the heartbeat grace period.
+                if heartbeat.is_some_and(|value| now_ms.saturating_sub(value) <= crate::storage::RECORDING_HEARTBEAT_TIMEOUT_MS) { continue; }
+                None
+            }
+            Err(error) => { tracing::warn!(%error, "cannot open recording lease"); continue; }
+        };
+        recovered += db.interrupt_recording(&id)?;
+        drop(lease);
+    }
+    Ok(recovered)
+}
 
 pub(crate) fn initialize(
     paths: &StoragePaths,
@@ -163,6 +201,29 @@ fn with_status(
 mod tests {
     use crate::models::MeetingMetadata;
     use crate::storage_settings::StoragePaths;
+
+    #[test]
+    fn recovery_respects_leases_and_legacy_heartbeats() {
+        let root = std::env::temp_dir().join(format!("orca-lease-{}", uuid::Uuid::new_v4()));
+        let paths = StoragePaths {
+            database: root.join("database/meetings.db"), recordings: root.join("recordings"),
+            transcripts: root.join("transcripts"), models: root.join("models"),
+            trash: root.join("trash"), backups: root.join("backups"), data_root: root.clone(),
+        };
+        std::fs::create_dir_all(paths.recordings.join("active")).expect("directory");
+        let lease = super::acquire_recording_lease(&paths.recordings.join("active")).expect("lease");
+        super::initialize(&paths, "active", "mic", "sys").expect("meeting");
+        super::initialize(&paths, "legacy", "mic", "sys").expect("legacy meeting");
+        let db = crate::storage::Database::open(&root).expect("database");
+        db.heartbeat("legacy", 100).expect("heartbeat");
+        assert_eq!(super::recover_abandoned(&paths, &db, 30_100).expect("active recovery"), 0);
+        drop(lease);
+        assert_eq!(super::recover_abandoned(&paths, &db, 30_100).expect("crash recovery"), 1);
+        assert_eq!(db.recording_candidates().expect("candidates").len(), 1);
+        assert_eq!(super::recover_abandoned(&paths, &db, 30_101).expect("legacy recovery"), 1);
+        drop(db);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
 
     #[test]
     fn status_transition_updates_status_and_duration() {

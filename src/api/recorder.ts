@@ -150,6 +150,10 @@ export function subscribeToRecordingFailure(handler: () => void): Promise<() => 
   return listen("recording-failed", () => handler());
 }
 
+export function subscribeToRecoveredRecordings(handler: () => void): Promise<() => void> {
+  return listen("recordings-recovered", () => handler());
+}
+
 export function subscribeToLowDiskStop(handler: () => void): Promise<() => void> {
   return listen("recording-low-disk", () => handler());
 }
