@@ -26,6 +26,13 @@ const RESAMPLE_CHUNK: usize = 1024;
 const TRANSCRIBE_CHUNK: usize = 16000 * 5;
 const SLEEP_GAP_THRESHOLD: Duration = Duration::from_secs(2);
 
+#[derive(Debug)]
+pub(crate) struct LowDiskStop;
+impl std::fmt::Display for LowDiskStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Recording stopped because disk space is low") }
+}
+impl std::error::Error for LowDiskStop {}
+
 fn sleep_gap_detected(last_tick: std::time::Instant, now: std::time::Instant) -> bool {
     now.duration_since(last_tick) >= SLEEP_GAP_THRESHOLD
 }
@@ -329,12 +336,18 @@ pub(crate) fn run_pipeline(
     // 8. CAPTURE LOOP
     // --------------------------------------------------
 
+    let mut low_disk = false;
     let capture_result: Result<()> = (|| {
         let mut last_tick = std::time::Instant::now();
         let mut last_heartbeat = std::time::Instant::now();
         while running.load(Ordering::SeqCst) {
             let now = std::time::Instant::now();
             if now.duration_since(last_heartbeat) >= Duration::from_secs(5) {
+                match available_space(&recording_paths.directory) {
+                    Ok(bytes) if !has_sufficient_space(bytes) => { low_disk = true; break; }
+                    Err(error) => tracing::warn!(%error, "unable to check recording disk space"),
+                    _ => {}
+                }
                 meetings::heartbeat(&storage_paths, &meeting_id);
                 last_heartbeat = now;
             }
@@ -527,6 +540,19 @@ pub(crate) fn run_pipeline(
         tracing::error!(error = %error, "system WAV finalization failed");
         error
     })?;
+
+    if low_disk {
+        if let Ok(db) = Database::open(&storage_paths.data_root) {
+            for (source, path) in [("microphone", &mic_path), ("system", &sys_path)] {
+                if let Ok(metadata) = std::fs::metadata(path) {
+                    let _ = db.finalize_recording_source(&meeting_id, source, path, "wav", metadata.len(), Some(metadata.len()), None);
+                }
+            }
+        }
+        let duration_ms = mic_state.time_ms.max(sys_state.time_ms);
+        meetings::update_status(&storage_paths, &meeting_id, "interrupted", Some(duration_ms));
+        return Err(LowDiskStop.into());
+    }
 
     worker_result?;
 
