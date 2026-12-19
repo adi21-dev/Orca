@@ -29,6 +29,7 @@ vi.mock("./api/recorder", () => ({
   getMeetingTranscript: vi.fn(),
   setActiveTranscriptVersion: vi.fn(),
   startRetranscription: vi.fn(),
+  retryRetranscription: vi.fn(),
   cancelRetranscription: vi.fn(),
   subscribeToRetranscriptionProgress: vi.fn(),
   checkStorageLocation: vi.fn(),

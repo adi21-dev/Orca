@@ -325,7 +325,7 @@ pub(crate) async fn import_model(app: tauri::AppHandle, source_path: String) -> 
 }
 
 #[tauri::command]
-pub(crate) fn meeting_jobs(storage: tauri::State<'_, StorageManager>, meeting_id: String) -> Result<Vec<(i64, String, String, f64, Option<String>)>, CommandError> {
+pub(crate) fn meeting_jobs(storage: tauri::State<'_, StorageManager>, meeting_id: String) -> Result<Vec<(i64, String, String, f64, Option<String>, bool)>, CommandError> {
     (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.meeting_jobs(&meeting_id) })()
         .map_err(|error| CommandError::from_error(ErrorCode::Storage, "meeting_jobs", error))
 }
@@ -385,6 +385,17 @@ pub(crate) fn start_retranscription(
     retranscribe::start(app, manager.inner().clone(), request).map_err(|error| {
         CommandError::from_error(ErrorCode::Recording, "start_retranscription", error)
     })
+}
+
+#[tauri::command]
+pub(crate) fn retry_retranscription(app: tauri::AppHandle, manager: tauri::State<'_, RetranscriptionManager>, meeting_id: String, job_id: i64) -> Result<i64, CommandError> {
+    (|| -> anyhow::Result<i64> {
+        let paths = app.state::<StorageManager>().paths()?;
+        let json = Database::open(&paths.data_root)?.retry_job_request(&meeting_id, job_id)?;
+        let request: RetranscribeRequestDto = serde_json::from_str(&json)?;
+        anyhow::ensure!(request.meeting_id == meeting_id, "invalid job meeting");
+        retranscribe::start(app, manager.inner().clone(), request)
+    })().map_err(|error| CommandError::from_error(ErrorCode::Recording, "retry_retranscription", error))
 }
 
 #[tauri::command]

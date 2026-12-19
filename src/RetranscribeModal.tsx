@@ -5,6 +5,7 @@ import {
   type MeetingJob,
   listModels,
   startRetranscription,
+  retryRetranscription,
   type ModelInfoDto,
   type RetranscriptionProgressDto,
 } from "./api/recorder";
@@ -124,6 +125,15 @@ export default function RetranscribeModal({
     }
   };
 
+  const handleRetry = async (jobId: number) => {
+    if (submitting || isRunning) return;
+    setSubmitting(true);
+    setError(null);
+    try { onStarted(await retryRetranscription(meetingId, jobId)); }
+    catch (cause) { setError(`Unable to retry processing: ${String(cause)}`); }
+    finally { setSubmitting(false); }
+  };
+
   const handleCancel = async () => {
     if (!progress || !isRunning) return;
     try {
@@ -147,7 +157,10 @@ export default function RetranscribeModal({
             <details>
               <summary>Processing history</summary>
               {jobsError ? <p>Unable to load processing history.</p> : jobs === null ? <p>Loading history...</p> : jobs.length === 0 ? <p>No processing jobs yet.</p> : <ul>
-                {jobs.map(([id, kind, status, fraction]) => <li key={id}>{kind} - {status} ({Math.round(fraction * 100)}%)</li>)}
+                {jobs.map(([id, kind, status, fraction, , canRetry]) => <li key={id}>
+                  {kind} - {status} ({Math.round(fraction * 100)}%)
+                  {canRetry && ["failed", "interrupted", "cancelled"].includes(status) && <button type="button" disabled={submitting || isRunning} onClick={() => void handleRetry(id)}>Retry</button>}
+                </li>)}
               </ul>}
             </details>
             <p className="orca-modal-desc">

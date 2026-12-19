@@ -82,7 +82,8 @@ pub(crate) fn start(
         _ => None,
     };
 
-    let job_id = db.create_job(&request.meeting_id, "retranscribe")?;
+    let request_json = serde_json::to_string(&request)?;
+    let job_id = db.create_job(&request.meeting_id, "retranscribe", Some(&request_json))?;
     let cancel_token = CancelToken::new();
     manager.register(job_id, cancel_token.clone());
 

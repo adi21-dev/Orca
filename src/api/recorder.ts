@@ -236,13 +236,21 @@ export async function importModel(sourcePath: string): Promise<void> {
   catch (error) { return rethrow(error); }
 }
 
-export type MeetingJob = [number, string, string, number, string | null];
+export type MeetingJob = [number, string, string, number, string | null, boolean];
 
 export async function getMeetingJobs(meetingId: string): Promise<MeetingJob[]> {
   try {
     const result: unknown = await invoke("meeting_jobs", { meetingId });
-    if (!Array.isArray(result) || !result.every((row) => Array.isArray(row) && row.length === 5 && typeof row[0] === "number" && typeof row[1] === "string" && typeof row[2] === "string" && typeof row[3] === "number" && (row[4] === null || typeof row[4] === "string"))) throw new Error("Invalid job history response.");
+    if (!Array.isArray(result) || !result.every((row) => Array.isArray(row) && row.length === 6 && typeof row[5] === "boolean" && typeof row[0] === "number" && typeof row[1] === "string" && typeof row[2] === "string" && typeof row[3] === "number" && (row[4] === null || typeof row[4] === "string"))) throw new Error("Invalid job history response.");
     return result as MeetingJob[];
+  } catch (error) { return rethrow(error); }
+}
+
+export async function retryRetranscription(meetingId: string, jobId: number): Promise<number> {
+  try {
+    const result: unknown = await invoke("retry_retranscription", { meetingId, jobId });
+    if (typeof result !== "number") throw new Error("Invalid retry response.");
+    return result;
   } catch (error) { return rethrow(error); }
 }
 

@@ -14,7 +14,7 @@ pub(crate) const MODEL_RESOURCE: &str = "models/whisper-base.en-Q5_K_M.gguf";
 
 pub(crate) const MIN_FREE_SPACE_BYTES: u64 = 100 * 1024 * 1024;
 pub(crate) const RECORDING_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
-const CURRENT_SCHEMA_VERSION: i64 = 4;
+const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 pub(crate) struct Database {
     connection: Connection,
@@ -88,6 +88,9 @@ impl Database {
         }
         if version < 4 {
             Self::apply_migration(&mut connection, 4, M4_SCHEMA)?;
+        }
+        if version < 5 {
+            Self::apply_migration(&mut connection, 5, "ALTER TABLE jobs ADD COLUMN request_json TEXT;")?;
         }
         Ok(Self { connection })
     }
@@ -605,22 +608,29 @@ impl Database {
         Ok(version_id)
     }
 
-    pub(crate) fn meeting_jobs(&self, meeting_id: &str) -> Result<Vec<(i64, String, String, f64, Option<String>)>> {
+    pub(crate) fn meeting_jobs(&self, meeting_id: &str) -> Result<Vec<(i64, String, String, f64, Option<String>, bool)>> {
         let mut statement = self.connection.prepare(
-            "SELECT id, type, status, progress, error FROM jobs WHERE meeting_id=?1 ORDER BY id DESC LIMIT 50"
+            "SELECT id, type, status, progress, error, request_json IS NOT NULL FROM jobs WHERE meeting_id=?1 ORDER BY id DESC LIMIT 50"
         )?;
-        let rows = statement.query_map([meeting_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
+        let rows = statement.query_map([meeting_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    pub(crate) fn create_job(&self, meeting_id: &str, job_type: &str) -> Result<i64> {
+    pub(crate) fn create_job(&self, meeting_id: &str, job_type: &str, request_json: Option<&str>) -> Result<i64> {
         let created_at_ms = current_time_ms()?;
         self.connection.execute(
-            "INSERT INTO jobs(meeting_id, type, status, progress, attempts, created_at_ms)
-             VALUES (?1, ?2, 'running', 0.0, 1, ?3)",
-            params![meeting_id, job_type, created_at_ms],
+            "INSERT INTO jobs(meeting_id, type, status, progress, attempts, created_at_ms, request_json)
+             VALUES (?1, ?2, 'running', 0.0, 1, ?3, ?4)",
+            params![meeting_id, job_type, created_at_ms, request_json],
         )?;
         Ok(self.connection.last_insert_rowid())
+    }
+
+    pub(crate) fn retry_job_request(&self, meeting_id: &str, job_id: i64) -> Result<String> {
+        Ok(self.connection.query_row(
+            "SELECT request_json FROM jobs WHERE id=?1 AND meeting_id=?2 AND type='retranscribe' AND status IN ('failed','interrupted','cancelled') AND request_json IS NOT NULL",
+            params![job_id, meeting_id], |row| row.get(0),
+        )?)
     }
 
     pub(crate) fn update_job_progress(&self, job_id: i64, progress: f32) -> Result<()> {
@@ -1111,11 +1121,25 @@ mod tests {
     use crate::models::MeetingMetadata;
 
     #[test]
+    fn retry_requires_saved_request_and_terminal_status() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        let id = db.create_job("m", "retranscribe", Some("saved request")).expect("job");
+        assert!(db.retry_job_request("m", id).is_err());
+        db.finish_job_error(id, "failed", "error").expect("fail");
+        assert_eq!(db.retry_job_request("m", id).expect("request"), "saved request");
+        assert!(db.retry_job_request("another meeting", id).is_err());
+        let old = db.create_job("m", "retranscribe", None).expect("legacy job");
+        db.finish_job_error(old, "failed", "error").expect("fail");
+        assert!(db.retry_job_request("m", old).is_err());
+    }
+
+    #[test]
     fn shutdown_interrupts_only_running_job_and_preserves_interrupted_status() {
         let db = Database::in_memory().expect("database");
         db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
-        let running = db.create_job("m", "retranscribe").expect("job");
-        let completed = db.create_job("m", "retranscribe").expect("job");
+        let running = db.create_job("m", "retranscribe", None).expect("job");
+        let completed = db.create_job("m", "retranscribe", None).expect("job");
         db.connection.execute("UPDATE jobs SET status='completed' WHERE id=?1", [completed]).expect("complete");
         db.interrupt_running_job(running).expect("interrupt");
         db.interrupt_running_job(completed).expect("ignore completed");
@@ -1164,7 +1188,7 @@ mod tests {
     #[test]
     fn sqlite_migrations_create_schema_and_indexes() {
         let db = Database::in_memory().expect("database");
-        assert_eq!(db.schema_version().expect("version"), 4);
+        assert_eq!(db.schema_version().expect("version"), 5);
         assert!(db.table_exists("meetings").expect("table"));
         assert!(
             db.index_exists("idx_transcript_segments_meeting_time")
@@ -1253,7 +1277,7 @@ mod tests {
 
         let db = Database::from_connection(connection).expect("migrate v2 database");
 
-        assert_eq!(db.schema_version().expect("version"), 4);
+        assert_eq!(db.schema_version().expect("version"), 5);
         assert_eq!(
             db.meeting_status("legacy-1").expect("legacy meeting"),
             Some("completed".to_string())
