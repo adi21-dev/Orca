@@ -356,7 +356,7 @@ function App() {
     }
   };
 
-  const handleExport = (format: "json" | "txt") => {
+  const handleExport = (format: "json" | "txt" | "md") => {
     if (transcripts.length === 0) return;
 
     const { content, mimeType, extension } =
@@ -365,6 +365,12 @@ function App() {
             content: JSON.stringify(transcripts, null, 2),
             mimeType: "application/json",
             extension: "json",
+          }
+        : format === "md"
+        ? {
+            content: transcripts.map((t) => `**[${formatTime(t.time_ms)}] ${t.speaker.replace(/[\\*_[\]]/g, "\\$&")}** (${t.source})\n\n${t.text}\n`).join("\n"),
+            mimeType: "text/markdown",
+            extension: "md",
           }
         : {
             content: transcripts
@@ -662,6 +668,9 @@ function App() {
                       >
                         <IconDownload size={13} />
                         Export TXT
+                      </button>
+                      <button type="button" className="orca-btn orca-btn-sm" onClick={() => handleExport("md")}>
+                        <IconDownload size={13} /> Export Markdown
                       </button>
                       <button
                         type="button"

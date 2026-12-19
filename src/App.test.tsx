@@ -236,7 +236,7 @@ describe("App", () => {
     expect(screen.getByText("[01:05] You (Microphone)")).toBeInTheDocument();
   });
 
-  it("exports populated transcripts as TXT and JSON", async () => {
+  it("exports populated transcripts as TXT, JSON and Markdown", async () => {
     let onTranscript: ((event: recorder.TranscriptEvent) => void) | undefined;
     vi.mocked(recorder.subscribeToTranscripts).mockImplementation(async (handler) => {
       onTranscript = handler;
@@ -252,9 +252,11 @@ describe("App", () => {
     expect(await screen.findByRole("button", { name: "Export TXT" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Export TXT" }));
     fireEvent.click(screen.getByRole("button", { name: "Export JSON" }));
-    expect(BlobConstructor).toHaveBeenCalledTimes(2);
-    expect(createObjectURL).toHaveBeenCalledTimes(2);
-    expect(click).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("button", { name: "Export Markdown" }));
+    expect(BlobConstructor).toHaveBeenCalledWith([expect.stringContaining("**[01:05] You**")], { type: "text/markdown" });
+    expect(BlobConstructor).toHaveBeenCalledTimes(3);
+    expect(createObjectURL).toHaveBeenCalledTimes(3);
+    expect(click).toHaveBeenCalledTimes(3);
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:test");
     BlobConstructor.mockRestore();
     createObjectURL.mockRestore();
