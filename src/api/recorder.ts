@@ -3,14 +3,30 @@ import { listen } from "@tauri-apps/api/event";
 import type { CommandError } from "./bindings/BackendError";
 import type { AudioDevice } from "./bindings/AudioDevice";
 import type { MeetingSummaryDto } from "./bindings/MeetingSummaryDto";
+import type { ModelInfoDto } from "./bindings/ModelInfoDto";
+import type { RetranscribeRequestDto } from "./bindings/RetranscribeRequestDto";
+import type { RetranscriptionProgressDto } from "./bindings/RetranscriptionProgressDto";
 import type { StorageMigrationMode } from "./bindings/StorageMigrationMode";
 import type { StorageMigrationProgressDto } from "./bindings/StorageMigrationProgressDto";
 import type { StorageMigrationStateDto } from "./bindings/StorageMigrationStateDto";
 import type { StorageLocationValidationDto } from "./bindings/StorageLocationValidationDto";
 import type { StorageSettingsDto } from "./bindings/StorageSettingsDto";
+import type { TranscriptDetailDto } from "./bindings/TranscriptDetailDto";
 import type { TranscriptEvent } from "./bindings/TranscriptEvent";
+import type { TranscriptSegmentDto } from "./bindings/TranscriptSegmentDto";
+import type { TranscriptVersionDto } from "./bindings/TranscriptVersionDto";
 
-export type { AudioDevice, TranscriptEvent, MeetingSummaryDto };
+export type {
+  AudioDevice,
+  TranscriptEvent,
+  MeetingSummaryDto,
+  ModelInfoDto,
+  RetranscribeRequestDto,
+  RetranscriptionProgressDto,
+  TranscriptDetailDto,
+  TranscriptSegmentDto,
+  TranscriptVersionDto,
+};
 export type {
   StorageMigrationMode,
   StorageMigrationProgressDto,
@@ -24,7 +40,68 @@ export interface AudioDevices { microphones: AudioDevice[]; systems: AudioDevice
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
 const isAudioDevice = (value: unknown): value is AudioDevice => isRecord(value) && typeof value.id === "string" && typeof value.name === "string" && typeof value.is_default === "boolean";
 const isTranscriptEvent = (value: unknown): value is TranscriptEvent => isRecord(value) && typeof value.time_ms === "number" && typeof value.source === "string" && typeof value.speaker === "string" && typeof value.text === "string";
-const isMeetingSummary = (value: unknown): value is MeetingSummaryDto => isRecord(value) && typeof value.meeting_id === "string" && typeof value.title === "string" && typeof value.start_time_ms === "number" && typeof value.duration_ms === "number" && typeof value.status === "string" && (value.microphone_recording === null || typeof value.microphone_recording === "string") && (value.system_recording === null || typeof value.system_recording === "string");
+const isMeetingSummary = (value: unknown): value is MeetingSummaryDto =>
+  isRecord(value) &&
+  typeof value.meeting_id === "string" &&
+  typeof value.title === "string" &&
+  typeof value.start_time_ms === "number" &&
+  typeof value.duration_ms === "number" &&
+  typeof value.status === "string" &&
+  (value.microphone_recording === null || typeof value.microphone_recording === "string") &&
+  (value.system_recording === null || typeof value.system_recording === "string") &&
+  (value.audio_codec === null || typeof value.audio_codec === "string") &&
+  typeof value.total_size_bytes === "number" &&
+  (value.active_version_id === null || typeof value.active_version_id === "number") &&
+  typeof value.version_count === "number";
+const isModelInfo = (value: unknown): value is ModelInfoDto =>
+  isRecord(value) &&
+  typeof value.id === "string" &&
+  typeof value.name === "string" &&
+  typeof value.file_name === "string" &&
+  typeof value.size_bytes === "number" &&
+  typeof value.is_bundled === "boolean" &&
+  Array.isArray(value.roles) &&
+  value.roles.every((r) => typeof r === "string") &&
+  (value.max_speakers === null || typeof value.max_speakers === "number");
+const isTranscriptVersion = (value: unknown): value is TranscriptVersionDto =>
+  isRecord(value) &&
+  typeof value.id === "number" &&
+  typeof value.meeting_id === "string" &&
+  typeof value.created_at_ms === "number" &&
+  typeof value.kind === "string" &&
+  typeof value.reason === "string" &&
+  (value.model_id === null || typeof value.model_id === "string") &&
+  (value.model_name === null || typeof value.model_name === "string") &&
+  (value.diarization_model_id === null || typeof value.diarization_model_id === "string") &&
+  (value.requested_speakers === null || typeof value.requested_speakers === "number") &&
+  (value.detected_speakers === null || typeof value.detected_speakers === "number") &&
+  typeof value.segment_count === "number";
+const isTranscriptSegment = (value: unknown): value is TranscriptSegmentDto =>
+  isRecord(value) &&
+  typeof value.id === "number" &&
+  typeof value.source === "string" &&
+  typeof value.speaker === "string" &&
+  typeof value.start_ms === "number" &&
+  typeof value.end_ms === "number" &&
+  typeof value.text === "string";
+const isTranscriptDetail = (value: unknown): value is TranscriptDetailDto =>
+  isRecord(value) &&
+  typeof value.meeting_id === "string" &&
+  (value.active_version_id === null || typeof value.active_version_id === "number") &&
+  (value.selected_version === null || isTranscriptVersion(value.selected_version)) &&
+  Array.isArray(value.versions) &&
+  value.versions.every(isTranscriptVersion) &&
+  Array.isArray(value.segments) &&
+  value.segments.every(isTranscriptSegment);
+const isRetranscriptionProgress = (value: unknown): value is RetranscriptionProgressDto =>
+  isRecord(value) &&
+  typeof value.job_id === "number" &&
+  typeof value.meeting_id === "string" &&
+  typeof value.phase === "string" &&
+  typeof value.progress === "number" &&
+  (value.version_id === null || typeof value.version_id === "number") &&
+  (value.warning === null || typeof value.warning === "string") &&
+  (value.error === null || typeof value.error === "string");
 const isStorageSettings = (value: unknown): value is StorageSettingsDto => isRecord(value) && typeof value.data_root === "string" && (value.recordings_root === null || typeof value.recordings_root === "string") && (value.models_root === null || typeof value.models_root === "string");
 const isMigrationMode = (value: unknown): value is StorageMigrationMode => value === "move" || value === "copy" || value === "start_fresh";
 const isMigrationProgress = (value: unknown): value is StorageMigrationProgressDto => isRecord(value) && typeof value.completed_files === "number" && typeof value.total_files === "number" && (value.current_file === null || typeof value.current_file === "string") && (value.phase === "copying" || value.phase === "verifying" || value.phase === "switching");
@@ -80,6 +157,63 @@ export async function listMeetings(): Promise<MeetingSummaryDto[]> {
     if (!Array.isArray(result) || !result.every(isMeetingSummary)) throw new Error("Invalid meeting list response.");
     return result;
   } catch (error) { return rethrow(error); }
+}
+
+export async function listModels(): Promise<ModelInfoDto[]> {
+  try {
+    const result: unknown = await invoke("list_models");
+    if (!Array.isArray(result) || !result.every(isModelInfo)) throw new Error("Invalid model list response.");
+    return result;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function getMeetingTranscript(
+  meetingId: string,
+  versionId?: number | null,
+): Promise<TranscriptDetailDto> {
+  if (!meetingId.trim()) throw new Error("A meeting ID is required.");
+  try {
+    const result: unknown = await invoke("get_meeting_transcript", {
+      meetingId,
+      versionId: versionId ?? null,
+    });
+    if (!isTranscriptDetail(result)) throw new Error("Invalid transcript response.");
+    return result;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function setActiveTranscriptVersion(
+  meetingId: string,
+  versionId: number,
+): Promise<void> {
+  try {
+    await invoke("set_active_transcript_version", { meetingId, versionId });
+  } catch (error) { return rethrow(error); }
+}
+
+export async function startRetranscription(
+  request: RetranscribeRequestDto,
+): Promise<number> {
+  try {
+    const result: unknown = await invoke("start_retranscription", { request });
+    if (typeof result !== "number") throw new Error("Invalid start_retranscription response.");
+    return result;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function cancelRetranscription(jobId: number): Promise<boolean> {
+  try {
+    const result: unknown = await invoke("cancel_retranscription", { jobId });
+    return Boolean(result);
+  } catch (error) { return rethrow(error); }
+}
+
+export function subscribeToRetranscriptionProgress(
+  handler: (progress: RetranscriptionProgressDto) => void,
+): Promise<() => void> {
+  return listen<unknown>("retranscription-progress", (event) => {
+    if (isRetranscriptionProgress(event.payload)) handler(event.payload);
+  });
 }
 
 export async function getStorageSettings(): Promise<StorageSettingsDto> {
