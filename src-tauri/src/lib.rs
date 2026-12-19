@@ -99,6 +99,16 @@ pub fn run() {
         .map(|app| {
             app.run(|app_handle, event| {
                 if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+                    if let Ok(paths) = app_handle.state::<StorageManager>().paths() {
+                        match storage::Database::open(&paths.data_root) {
+                            Ok(database) => {
+                                if let Err(error) = app_handle.state::<RetranscriptionManager>().interrupt_all(&database) {
+                                    tracing::warn!(%error, "failed to interrupt processing jobs");
+                                }
+                            }
+                            Err(error) => tracing::warn!(%error, "failed to open job database during shutdown"),
+                        }
+                    }
                     let state = app_handle.state::<RecorderState>();
                     if let Some(meeting_id) = state.stop_for_lifecycle() {
                         if let Ok(paths) = app_handle.state::<StorageManager>().paths() {

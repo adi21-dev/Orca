@@ -631,9 +631,17 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn interrupt_running_job(&self, job_id: i64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE jobs SET status='interrupted', error='Application closed during processing' WHERE id=?1 AND status='running'",
+            [job_id],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn finish_job_error(&self, job_id: i64, status: &str, error: &str) -> Result<()> {
         self.connection.execute(
-            "UPDATE jobs SET status=?2, error=?3 WHERE id=?1",
+            "UPDATE jobs SET status=?2, error=?3 WHERE id=?1 AND status='running'",
             params![job_id, status, error],
         )?;
         Ok(())
@@ -1101,6 +1109,21 @@ pub(crate) fn available_space(_path: &Path) -> std::io::Result<u64> {
 mod tests {
     use super::{Database, MIN_FREE_SPACE_BYTES, has_sufficient_space, meeting_recording_paths};
     use crate::models::MeetingMetadata;
+
+    #[test]
+    fn shutdown_interrupts_only_running_job_and_preserves_interrupted_status() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        let running = db.create_job("m", "retranscribe").expect("job");
+        let completed = db.create_job("m", "retranscribe").expect("job");
+        db.connection.execute("UPDATE jobs SET status='completed' WHERE id=?1", [completed]).expect("complete");
+        db.interrupt_running_job(running).expect("interrupt");
+        db.interrupt_running_job(completed).expect("ignore completed");
+        db.finish_job_error(running, "cancelled", "cancelled").expect("finish");
+        let jobs = db.meeting_jobs("m").expect("jobs");
+        assert_eq!(jobs.iter().find(|job| job.0 == running).expect("running").2, "interrupted");
+        assert_eq!(jobs.iter().find(|job| job.0 == completed).expect("completed").2, "completed");
+    }
 
     #[test]
     fn speaker_rename_is_scoped_and_prevents_merges() {

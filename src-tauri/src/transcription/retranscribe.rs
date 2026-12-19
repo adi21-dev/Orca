@@ -42,6 +42,15 @@ impl RetranscriptionManager {
         }
     }
 
+    pub(crate) fn interrupt_all(&self, db: &Database) -> Result<()> {
+        let guard = self.tokens.lock().map_err(|_| anyhow::anyhow!("job manager unavailable"))?;
+        for (job_id, token) in guard.iter() {
+            token.cancel();
+            db.interrupt_running_job(*job_id)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn remove(&self, job_id: i64) {
         if let Ok(mut guard) = self.tokens.lock() {
             guard.remove(&job_id);
@@ -95,8 +104,6 @@ pub(crate) fn start(
             &cancel_token,
         );
 
-        manager_clone.remove(job_id);
-
         match result {
             Ok((version_id, warning)) => {
                 emit_progress(
@@ -134,6 +141,7 @@ pub(crate) fn start(
                 );
             }
         }
+        manager_clone.remove(job_id);
     });
 
     Ok(job_id)
