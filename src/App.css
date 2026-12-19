@@ -1102,3 +1102,6 @@ input:focus-visible {
 .orca-meeting-tags form { display: flex; gap: 6px; margin-top: 6px; }
 .orca-meeting-tags input { min-width: 0; flex: 1; }
 .orca-meeting-tags .orca-badge { cursor: pointer; margin: 0 4px 4px 0; }
+
+.orca-recording-player { padding: 16px; margin-bottom: 16px; }
+.orca-recording-player audio { display: block; width: 100%; margin-top: 12px; }

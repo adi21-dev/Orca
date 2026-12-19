@@ -199,6 +199,14 @@ export async function removeMeetingTag(meetingId: string, name: string): Promise
   try { await invoke("remove_meeting_tag", { meetingId, name }); } catch (error) { return rethrow(error); }
 }
 
+export async function recordingPlaybackPath(meetingId: string, source: "microphone" | "system"): Promise<string> {
+  try {
+    const result: unknown = await invoke("recording_playback_path", { meetingId, source });
+    if (typeof result !== "string") throw new Error("Invalid recording path.");
+    return result;
+  } catch (error) { return rethrow(error); }
+}
+
 export async function listModels(): Promise<ModelInfoDto[]> {
   try {
     const result: unknown = await invoke("list_models");

@@ -276,6 +276,22 @@ pub(crate) fn remove_meeting_tag(storage: tauri::State<'_, StorageManager>, meet
 }
 
 #[tauri::command]
+pub(crate) fn recording_playback_path(app: tauri::AppHandle, storage: tauri::State<'_, StorageManager>, meeting_id: String, source: String) -> Result<String, CommandError> {
+    (|| -> anyhow::Result<String> {
+        anyhow::ensure!(source == "microphone" || source == "system", "Invalid source");
+        let paths = storage.paths()?;
+        let database = Database::open(&paths.data_root)?;
+        let sources = database.get_recording_source_paths(&meeting_id)?;
+        let path = sources.get(&source).ok_or_else(|| anyhow::anyhow!("Recording unavailable"))?.canonicalize()?;
+        let root = paths.recordings.canonicalize()?;
+        anyhow::ensure!(path.starts_with(root) && path.is_file(), "Recording outside storage root");
+        anyhow::ensure!(path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("flac") || ext.eq_ignore_ascii_case("wav")), "Unsupported audio format");
+        app.asset_protocol_scope().allow_file(&path)?;
+        Ok(path.to_string_lossy().into_owned())
+    })().map_err(|error| CommandError::from_error(ErrorCode::Storage, "recording_playback_path", error))
+}
+
+#[tauri::command]
 pub(crate) fn list_models(
     app: tauri::AppHandle,
 ) -> std::result::Result<Vec<ModelInfoDto>, CommandError> {

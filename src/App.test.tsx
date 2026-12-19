@@ -11,6 +11,7 @@ vi.mock("./api/recorder", () => ({
   resumeRecording: vi.fn(),
   subscribeToTranscripts: vi.fn(),
   listMeetings: vi.fn(),
+  recordingPlaybackPath: vi.fn().mockResolvedValue("C:/recording.flac"),
   listMeetingTags: vi.fn().mockResolvedValue([]),
   addMeetingTag: vi.fn(),
   removeMeetingTag: vi.fn(),

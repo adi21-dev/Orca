@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import StorageSettingsPanel from "./StorageSettingsPanel";
 import MeetingsList from "./MeetingsList";
+import RecordingPlayer from "./RecordingPlayer";
 import MeetingNotes from "./MeetingNotes";
 import RetranscribeModal from "./RetranscribeModal";
 import {
@@ -519,6 +520,7 @@ function App() {
             )}
 
             {/* Transcript Card */}
+            {selectedMeeting && !isRecording && <RecordingPlayer key={selectedMeeting.meeting_id} meeting={selectedMeeting} />}
             <section className="orca-card" aria-label="Transcript workspace">
               <div className="orca-card-header">
                 <div className="orca-card-title-group">
