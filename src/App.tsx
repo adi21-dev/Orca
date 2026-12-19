@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import StorageSettingsPanel from "./StorageSettingsPanel";
 import InstalledModels from "./InstalledModels";
+import TranscriptionSettings from "./TranscriptionSettings";
 import MeetingsList from "./MeetingsList";
 import { subtitles } from "./subtitles";
 import RecordingPlayer, { type RecordingPlayerHandle } from "./RecordingPlayer";
@@ -509,6 +510,7 @@ function App() {
           <>
             <StorageSettingsPanel disabled={isRecording || isBusy} />
             <InstalledModels />
+            <TranscriptionSettings />
           </>
         ) : (
           <>

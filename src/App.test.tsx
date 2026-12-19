@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import RetranscribeModal from "./RetranscribeModal";
+import TranscriptionSettings from "./TranscriptionSettings";
 import * as recorder from "./api/recorder";
 
 vi.mock("./api/recorder", () => ({
@@ -27,6 +28,8 @@ vi.mock("./api/recorder", () => ({
   saveMeetingNotes: vi.fn().mockResolvedValue(undefined),
   listModels: vi.fn(),
   getMeetingJobs: vi.fn().mockResolvedValue([]),
+  getAutomaticTranscription: vi.fn().mockResolvedValue(true),
+  setAutomaticTranscription: vi.fn().mockResolvedValue(undefined),
   importModel: vi.fn(),
   getMeetingTranscript: vi.fn(),
   setActiveTranscriptVersion: vi.fn(),
@@ -117,6 +120,16 @@ describe("App", () => {
   });
 
   afterEach(() => cleanup());
+
+  it("persists the automatic transcription setting", async () => {
+    vi.mocked(recorder.getAutomaticTranscription).mockResolvedValueOnce(true);
+    render(<TranscriptionSettings />);
+    const checkbox = await screen.findByRole("checkbox", { name: /automatically transcribe new recordings/i });
+    await waitFor(() => expect(checkbox).toBeChecked());
+    fireEvent.click(checkbox);
+    await waitFor(() => expect(recorder.setAutomaticTranscription).toHaveBeenCalledWith(false));
+    await waitFor(() => expect(checkbox).not.toBeChecked());
+  });
 
   it("shows queued position and cancels a queued job from history", async () => {
     vi.mocked(recorder.getMeetingJobs).mockResolvedValueOnce([[12, "retranscribe", "queued", 0, null, true, 2]])

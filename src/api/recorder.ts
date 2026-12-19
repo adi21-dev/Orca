@@ -244,6 +244,19 @@ export async function importModel(sourcePath: string): Promise<void> {
   catch (error) { return rethrow(error); }
 }
 
+export async function getAutomaticTranscription(): Promise<boolean> {
+  try {
+    const result: unknown = await invoke("get_automatic_transcription");
+    if (typeof result !== "boolean") throw new Error("Invalid automatic transcription setting.");
+    return result;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function setAutomaticTranscription(enabled: boolean): Promise<void> {
+  try { await invoke("set_automatic_transcription", { enabled }); }
+  catch (error) { return rethrow(error); }
+}
+
 export type MeetingJob = [number, string, string, number, string | null, boolean, number | null];
 
 export async function getMeetingJobs(meetingId: string): Promise<MeetingJob[]> {

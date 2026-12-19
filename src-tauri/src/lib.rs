@@ -13,6 +13,7 @@ mod transcription;
 use commands::{
     reassign_segment_speaker, rename_transcript_speaker, edit_transcript_segment, recording_playback_path, list_meeting_tags, add_meeting_tag, remove_meeting_tag, search_meeting_content, cancel_retranscription, check_storage_location, confirm_storage_move_cleanup, get_meeting_notes, save_meeting_notes,
     get_audio_devices, get_meeting_transcript, get_storage_migration_state, get_storage_settings,
+    get_automatic_transcription, set_automatic_transcription,
     retry_retranscription, meeting_jobs, import_model, list_meetings, list_models, migrate_storage, pause_recording, rename_meeting, resume_recording,
     save_storage_settings, set_active_transcript_version, start_recording, start_retranscription,
     stop_recording,
@@ -85,6 +86,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_audio_devices,
+            get_automatic_transcription,
+            set_automatic_transcription,
             start_recording,
             stop_recording,
             pause_recording,

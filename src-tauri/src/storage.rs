@@ -126,6 +126,12 @@ impl Database {
                 CREATE INDEX idx_jobs_queue ON jobs(queue_managed, status, id);
             "#)?;
         }
+        // Automatic processing applies only to recordings started after this
+        // setting is initialized or re-enabled, never to a pre-existing library.
+        connection.execute(
+            "INSERT OR IGNORE INTO settings(key,value) VALUES ('automatic_transcription_since',?1)",
+            [current_time_ms()?.to_string()],
+        )?;
         Ok(Self { connection })
     }
 
@@ -669,6 +675,34 @@ impl Database {
             params![meeting_id, job_type, created_at_ms, request_json],
         )?;
         Ok(self.connection.last_insert_rowid())
+    }
+
+    pub(crate) fn automatic_transcription_enabled(&self) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT CAST(value AS INTEGER) >= 0 FROM settings WHERE key='automatic_transcription_since'", [], |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn set_automatic_transcription(&self, enabled: bool) -> Result<()> {
+        let since = if enabled { current_time_ms()? } else { -1 };
+        self.connection.execute(
+            "INSERT INTO settings(key,value) VALUES ('automatic_transcription_since',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [since.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_automatic_meeting(&self) -> Result<Option<String>> {
+        Ok(self.connection.query_row(
+            "SELECT m.id FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' WHERE CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND m.status='completed' AND m.deleted_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='retranscribe') AND NOT EXISTS(SELECT 1 FROM transcript_versions v WHERE v.meeting_id=m.id AND v.kind='retranscribe') ORDER BY m.start_time_ms,m.id LIMIT 1", [], |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(crate) fn enqueue_automatic_job(&self, meeting_id: &str, request_json: &str) -> Result<Option<i64>> {
+        let changed = self.connection.execute(
+            "INSERT INTO jobs(meeting_id,type,status,progress,attempts,created_at_ms,request_json,has_process_lease,queue_managed) SELECT m.id,'retranscribe','queued',0.0,0,?2,?3,1,1 FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' WHERE m.id=?1 AND m.status='completed' AND m.deleted_at_ms IS NULL AND CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='retranscribe') AND NOT EXISTS(SELECT 1 FROM transcript_versions v WHERE v.meeting_id=m.id AND v.kind='retranscribe')",
+            params![meeting_id, current_time_ms()?, request_json],
+        )?;
+        Ok((changed == 1).then(|| self.connection.last_insert_rowid()))
     }
 
     pub(crate) fn enqueue_job(&self, meeting_id: &str, request_json: &str) -> Result<i64> {
@@ -1306,6 +1340,23 @@ mod tests {
         db.finish_job_error(first, "failed", "test").expect("finish");
         assert_eq!(db.claim_queued_job().expect("claim").expect("job").0, third);
         assert!(db.claim_queued_job().expect("empty").is_none());
+    }
+
+    #[test]
+    fn automatic_jobs_apply_only_to_new_recordings_and_enqueue_once() {
+        let db = Database::in_memory().expect("database");
+        db.set_automatic_transcription(true).expect("enable");
+        let now = super::current_time_ms().expect("time");
+        for (id, start) in [("old", now - 10_000), ("new", now + 1)] {
+            let meeting = crate::models::MeetingMetadata { meeting_id: id.into(), title: "meeting".into(), start_time_ms: start as u64, duration_ms: 1, mic_device: "m".into(), sys_device: "s".into(), status: "completed".into() };
+            db.upsert_meeting(&meeting).expect("meeting");
+        }
+        assert_eq!(db.pending_automatic_meeting().expect("pending").as_deref(), Some("new"));
+        assert!(db.enqueue_automatic_job("new", "{}").expect("enqueue").is_some());
+        assert!(db.enqueue_automatic_job("new", "{}").expect("duplicate").is_none());
+        assert!(db.pending_automatic_meeting().expect("none").is_none());
+        db.set_automatic_transcription(false).expect("disable");
+        assert!(!db.automatic_transcription_enabled().expect("disabled"));
     }
 
     #[test]

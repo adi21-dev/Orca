@@ -129,7 +129,7 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
     use fs2::FileExt;
     let storage = app.state::<StorageManager>();
     // Do not add inference load while capture or its finalization is active.
-    if storage.has_active_recordings() || low_battery() { return Ok(()); }
+    if storage.has_active_recordings() { return Ok(()); }
     let _guard = storage.begin_recording()?;
     let paths = storage.paths()?;
     let lease = lease_file(&paths.data_root)?;
@@ -140,6 +140,15 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
     }
     let db = Database::open(&paths.data_root)?;
     if db.has_active_recording()? { return Ok(()); }
+    if let Some(meeting_id) = db.pending_automatic_meeting()?
+        && let Some(model) = models_catalog::list_models(app)?.into_iter().find(|model| model.roles.iter().any(|role| role == "asr"))
+    {
+        let request = RetranscribeRequestDto { meeting_id: meeting_id.clone(), asr_model_id: model.id, diarization_model_id: None, num_speakers: None };
+        if let Some(id) = db.enqueue_automatic_job(&meeting_id, &serde_json::to_string(&request)?)? {
+            emit_progress(app, id, &meeting_id, "queued", 0.0, None, None, None);
+        }
+    }
+    if low_battery() { return Ok(()); }
     db.recover_queue()?;
     if manager.stopping.load(Ordering::SeqCst) { return Ok(()); }
     let Some((job_id, meeting_id, request_json)) = db.claim_queued_job()? else { return Ok(()); };

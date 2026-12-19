@@ -327,6 +327,18 @@ pub(crate) async fn import_model(app: tauri::AppHandle, source_path: String) -> 
 }
 
 #[tauri::command]
+pub(crate) fn get_automatic_transcription(storage: tauri::State<'_, StorageManager>) -> Result<bool, CommandError> {
+    (|| -> anyhow::Result<bool> { Database::open(&storage.paths()?.data_root)?.automatic_transcription_enabled() })()
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_automatic_transcription", error))
+}
+
+#[tauri::command]
+pub(crate) fn set_automatic_transcription(storage: tauri::State<'_, StorageManager>, enabled: bool) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> { Database::open(&storage.paths()?.data_root)?.set_automatic_transcription(enabled) })()
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "set_automatic_transcription", error))
+}
+
+#[tauri::command]
 pub(crate) fn meeting_jobs(storage: tauri::State<'_, StorageManager>, meeting_id: String) -> Result<Vec<(i64, String, String, f64, Option<String>, bool, Option<i64>)>, CommandError> {
     (|| -> anyhow::Result<_> {
         let paths = storage.paths()?;
