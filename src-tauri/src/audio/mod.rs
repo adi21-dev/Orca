@@ -350,6 +350,9 @@ pub(crate) fn run_pipeline(
                     Err(error) => tracing::warn!(%error, "unable to check recording disk space"),
                     _ => {}
                 }
+                // Checkpoint headers and buffered audio before advertising the heartbeat.
+                mic_writer.flush().context("failed to checkpoint microphone WAV")?;
+                sys_writer.flush().context("failed to checkpoint system WAV")?;
                 meetings::heartbeat(&storage_paths, &meeting_id);
                 last_heartbeat = now;
             }

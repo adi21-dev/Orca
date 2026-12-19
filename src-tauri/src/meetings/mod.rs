@@ -89,8 +89,11 @@ pub(crate) fn recover_recording_audio(paths: &StoragePaths, db: &Database) -> Re
         if !path.starts_with(&root) || path.extension().and_then(|v| v.to_str()) != Some("wav") {
             continue;
         }
-        let Ok(mut reader) = hound::WavReader::open(&path) else { continue };
-        if reader.duration() > 0 && reader.samples::<i16>().all(|sample| sample.is_ok()) { continue; }
+        match crate::audio::codec::wav_needs_recovery(&path) {
+            Ok(false) => continue,
+            Ok(true) => {},
+            Err(error) => { tracing::warn!(%error, meeting_id, source, "cannot inspect WAV"); continue; }
+        }
         let recovered = path.with_file_name(format!("{}-recovered.wav", source));
         if !recovered.exists() {
             if let Err(error) = crate::audio::codec::recover_interrupted_wav(&path, &recovered) {

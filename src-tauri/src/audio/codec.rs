@@ -28,6 +28,19 @@ pub(crate) struct CompressedAudioInfo {
     pub(crate) checksum: String,
 }
 
+/// Detect unfinished or truncated files written by the recording pipeline.
+pub(crate) fn wav_needs_recovery(path: &Path) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header)?;
+    anyhow::ensure!(&header[..4] == b"RIFF" && &header[8..] == b"WAVE", "invalid WAV header");
+    let declared = u32::from_le_bytes(header[4..8].try_into()?) as u64 + 8;
+    if len != declared { return Ok(true); }
+    let reader = WavReader::open(path)?;
+    Ok(reader.duration() == 0)
+}
+
 /// Recover a copy of an unfinished PCM WAV with a stale data chunk length.
 pub(crate) fn recover_interrupted_wav(source: &Path, destination: &Path) -> Result<()> {
     use std::io::{Seek, SeekFrom};
@@ -352,6 +365,28 @@ mod tests {
         assert_eq!(std::fs::read(&source).expect("read"), original);
         let samples: Vec<i16> = hound::WavReader::open(&output).expect("open recovered").samples::<i16>().map(|v| v.expect("sample")).collect();
         assert_eq!(samples, vec![1234]);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn detects_and_recovers_audio_appended_after_a_checkpoint() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("orca-checkpoint-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("directory");
+        let source = dir.join("source.wav");
+        let output = dir.join("recovered.wav");
+        let spec = WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: SampleFormat::Int };
+        let mut writer = WavWriter::create(&source, spec).expect("writer");
+        writer.write_sample(100i16).expect("sample");
+        writer.finalize().expect("checkpoint");
+        assert!(!super::wav_needs_recovery(&source).expect("valid"));
+        std::fs::OpenOptions::new().append(true).open(&source).expect("open")
+            .write_all(&200i16.to_le_bytes()).expect("append");
+        assert!(super::wav_needs_recovery(&source).expect("stale"));
+        super::recover_interrupted_wav(&source, &output).expect("recover");
+        let samples = hound::WavReader::open(output).expect("reader").samples::<i16>()
+            .collect::<Result<Vec<_>, _>>().expect("samples");
+        assert_eq!(samples, vec![100, 200]);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
