@@ -1,0 +1,320 @@
+use anyhow::{Context, Result};
+use claxon::FlacReader;
+use flacenc::bitsink::ByteSink;
+use flacenc::component::BitRepr;
+use flacenc::config;
+use flacenc::error::Verify;
+use flacenc::source::MemSource;
+use hound::{SampleFormat, WavReader};
+use rubato::{
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::Path;
+
+pub(crate) const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompressedAudioInfo {
+    pub(crate) codec: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) sample_rate: u32,
+    #[allow(dead_code)]
+    pub(crate) channels: u16,
+    pub(crate) original_size_bytes: u64,
+    pub(crate) compressed_size_bytes: u64,
+    pub(crate) checksum: String,
+}
+
+/// Computes the hex-encoded SHA-256 checksum of a file on disk.
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
+    let mut file =
+        File::open(path).with_context(|| format!("failed to open {} for hashing", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Encodes a WAV file into a verified FLAC file atomically.
+/// Leaves the source WAV intact so the caller can decide when to remove it.
+pub(crate) fn compress_wav_to_flac(wav_path: &Path, flac_path: &Path) -> Result<CompressedAudioInfo> {
+    let original_size_bytes = fs::metadata(wav_path)
+        .with_context(|| format!("failed to stat {}", wav_path.display()))?
+        .len();
+
+    let mut reader = WavReader::open(wav_path)
+        .with_context(|| format!("failed to open WAV {}", wav_path.display()))?;
+    let spec = reader.spec();
+    let channels = spec.channels as usize;
+    let sample_rate = spec.sample_rate;
+    if channels == 0 || sample_rate == 0 {
+        anyhow::bail!("invalid WAV format: channels={channels}, sample_rate={sample_rate}");
+    }
+
+    let bits_per_sample: usize = 16;
+    let samples_i32: Vec<i32> = match (spec.sample_format, spec.bits_per_sample) {
+        (SampleFormat::Int, 16) => reader
+            .samples::<i16>()
+            .map(|s| s.map(i32::from))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        (SampleFormat::Int, 24) => reader
+            .samples::<i32>()
+            .map(|s| s.map(|v| (v >> 8).clamp(i16::MIN as i32, i16::MAX as i32)))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        (SampleFormat::Int, 32) => reader
+            .samples::<i32>()
+            .map(|s| s.map(|v| (v >> 16).clamp(i16::MIN as i32, i16::MAX as i32)))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        (SampleFormat::Float, 32) => reader
+            .samples::<f32>()
+            .map(|s| s.map(|v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i32))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        (fmt, bits) => anyhow::bail!("unsupported WAV format for FLAC compression: {fmt:?} {bits}-bit"),
+    };
+
+    if samples_i32.is_empty() {
+        anyhow::bail!("cannot compress an empty WAV file");
+    }
+
+    let encoder_config = config::Encoder::default()
+        .into_verified()
+        .map_err(|(_, err)| anyhow::anyhow!("invalid FLAC encoder config: {err:?}"))?;
+
+    let source = MemSource::from_samples(
+        &samples_i32,
+        channels,
+        bits_per_sample,
+        sample_rate as usize,
+    );
+    let flac_stream = flacenc::encode_with_fixed_block_size(
+        &encoder_config,
+        source,
+        encoder_config.block_size,
+    )
+    .map_err(|err| anyhow::anyhow!("FLAC encoding failed: {err:?}"))?;
+
+    let mut sink = ByteSink::new();
+    flac_stream
+        .write(&mut sink)
+        .map_err(|err| anyhow::anyhow!("failed to serialize FLAC stream: {err:?}"))?;
+
+    let parent = flac_path
+        .parent()
+        .context("FLAC output path has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let tmp_path = flac_path.with_file_name(format!(
+        "{}.tmp",
+        flac_path
+            .file_name()
+            .context("FLAC output path has no file name")?
+            .to_string_lossy()
+    ));
+
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp_path)
+        .with_context(|| format!("failed to create temporary FLAC {}", tmp_path.display()))?;
+    out.write_all(sink.as_slice())?;
+    out.sync_all()?;
+    drop(out);
+
+    // Verify the encoded FLAC can be opened and its sample count matches.
+    let verify_reader = FlacReader::open(&tmp_path)
+        .with_context(|| format!("FLAC verification failed for {}", tmp_path.display()))?;
+    let expected_frames = (samples_i32.len() / channels) as u64;
+    if let Some(actual_frames) = verify_reader.streaminfo().samples
+        && actual_frames != expected_frames
+    {
+        let _ = fs::remove_file(&tmp_path);
+        anyhow::bail!(
+            "FLAC frame count mismatch: expected {expected_frames}, got {actual_frames}"
+        );
+    }
+    drop(verify_reader);
+
+    let checksum = sha256_file(&tmp_path)?;
+    let compressed_size_bytes = fs::metadata(&tmp_path)?.len();
+
+    if flac_path.exists() {
+        fs::remove_file(flac_path)?;
+    }
+    fs::rename(&tmp_path, flac_path)?;
+
+    Ok(CompressedAudioInfo {
+        codec: "flac",
+        sample_rate,
+        channels: spec.channels,
+        original_size_bytes,
+        compressed_size_bytes,
+        checksum,
+    })
+}
+
+/// Loads a `.flac` or `.wav` file and returns 16 kHz mono `f32` samples in `[-1.0, 1.0]`.
+pub(crate) fn load_audio_pcm_16k(path: &Path) -> Result<Vec<f32>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let (mono, sample_rate) = match ext.as_str() {
+        "flac" => load_flac_mono(path)?,
+        "wav" => load_wav_mono(path)?,
+        other => anyhow::bail!("unsupported audio file extension '{other}' for {}", path.display()),
+    };
+
+    if sample_rate == TARGET_SAMPLE_RATE_HZ || mono.is_empty() {
+        return Ok(mono);
+    }
+
+    resample_to_16k(&mono, sample_rate)
+}
+
+fn load_flac_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
+    let mut reader = FlacReader::open(path)
+        .with_context(|| format!("failed to open FLAC {}", path.display()))?;
+    let info = reader.streaminfo();
+    let channels = info.channels as usize;
+    let sample_rate = info.sample_rate;
+    let bits = info.bits_per_sample;
+    if channels == 0 || sample_rate == 0 || bits == 0 || bits > 32 {
+        anyhow::bail!("invalid FLAC stream info in {}", path.display());
+    }
+    let scale = (1u64 << (bits - 1)) as f32;
+
+    let mut mono = Vec::with_capacity(info.samples.unwrap_or(0) as usize);
+    let mut frame_sum = 0.0f32;
+    let mut ch_idx = 0usize;
+
+    for sample in reader.samples() {
+        let s = sample.with_context(|| format!("failed to decode FLAC sample in {}", path.display()))?;
+        frame_sum += (s as f32) / scale;
+        ch_idx += 1;
+        if ch_idx == channels {
+            mono.push((frame_sum / channels as f32).clamp(-1.0, 1.0));
+            frame_sum = 0.0;
+            ch_idx = 0;
+        }
+    }
+
+    Ok((mono, sample_rate))
+}
+
+fn load_wav_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
+    let mut reader = WavReader::open(path)
+        .with_context(|| format!("failed to open WAV {}", path.display()))?;
+    let spec = reader.spec();
+    let channels = spec.channels as usize;
+    let sample_rate = spec.sample_rate;
+    if channels == 0 || sample_rate == 0 {
+        anyhow::bail!("invalid WAV spec in {}", path.display());
+    }
+
+    let raw: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (SampleFormat::Float, 32) => reader
+            .samples::<f32>()
+            .map(|s| s.map(|v| v.clamp(-1.0, 1.0)))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        (SampleFormat::Int, 16) => reader
+            .samples::<i16>()
+            .map(|s| s.map(|v| v as f32 / 32768.0))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        (SampleFormat::Int, 24) => reader
+            .samples::<i32>()
+            .map(|s| s.map(|v| (v as f32 / 8_388_608.0).clamp(-1.0, 1.0)))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        (SampleFormat::Int, 32) => reader
+            .samples::<i32>()
+            .map(|s| s.map(|v| v as f32 / 2_147_483_648.0))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        (fmt, bits) => anyhow::bail!("unsupported WAV format: {fmt:?} {bits}-bit"),
+    };
+
+    let mono = raw
+        .chunks(channels)
+        .map(|frame| frame.iter().sum::<f32>() / frame.len() as f32)
+        .collect();
+    Ok((mono, sample_rate))
+}
+
+fn resample_to_16k(input: &[f32], source_rate: u32) -> Result<Vec<f32>> {
+    const CHUNK: usize = 1024;
+    let ratio = f64::from(TARGET_SAMPLE_RATE_HZ) / f64::from(source_rate);
+    let params = SincInterpolationParameters {
+        sinc_len: 256,
+        f_cutoff: 0.95,
+        interpolation: SincInterpolationType::Linear,
+        oversampling_factor: 128,
+        window: WindowFunction::BlackmanHarris2,
+    };
+    let mut resampler = SincFixedIn::<f32>::new(ratio, 2.0, params, CHUNK, 1)?;
+    let mut output = Vec::with_capacity((input.len() as f64 * ratio) as usize + CHUNK);
+
+    for chunk in input.chunks(CHUNK) {
+        let mut buf = chunk.to_vec();
+        if buf.len() < CHUNK {
+            buf.resize(CHUNK, 0.0);
+        }
+        let processed = resampler.process(&[buf], None)?;
+        output.extend_from_slice(&processed[0]);
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compress_wav_to_flac, load_audio_pcm_16k};
+    use hound::{SampleFormat, WavSpec, WavWriter};
+    use std::f32::consts::PI;
+
+    #[test]
+    fn compresses_wav_to_flac_losslessly_and_reduces_size() {
+        let dir = std::env::temp_dir().join(format!("orca-flac-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let wav_path = dir.join("sample.wav");
+        let flac_path = dir.join("sample.flac");
+
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut writer = WavWriter::create(&wav_path, spec).expect("wav writer");
+        let expected_samples: Vec<i16> = (0..32_000)
+            .map(|i| ((2.0 * PI * 440.0 * i as f32 / 16_000.0).sin() * 12_000.0) as i16)
+            .collect();
+        for &s in &expected_samples {
+            writer.write_sample(s).expect("write sample");
+        }
+        writer.finalize().expect("finalize wav");
+
+        let info = compress_wav_to_flac(&wav_path, &flac_path).expect("compress flac");
+        assert_eq!(info.codec, "flac");
+        assert_eq!(info.sample_rate, 16_000);
+        assert!(info.compressed_size_bytes < info.original_size_bytes);
+        assert!(!info.checksum.is_empty());
+        assert!(flac_path.is_file());
+
+        let decoded_flac = load_audio_pcm_16k(&flac_path).expect("load flac");
+        let decoded_wav = load_audio_pcm_16k(&wav_path).expect("load wav");
+        assert_eq!(decoded_flac.len(), decoded_wav.len());
+        for (a, b) in decoded_flac.iter().zip(decoded_wav.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+}

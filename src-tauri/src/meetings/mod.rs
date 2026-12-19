@@ -87,10 +87,12 @@ pub(crate) fn update_status(
         if let Err(error) = db.upsert_meeting(&metadata) {
             tracing::warn!(error = %error, "failed to update meeting status in the database");
         }
-        for (source, path) in [
+        let existing_paths = db.get_recording_source_paths(meeting_id).unwrap_or_default();
+        for (source, fallback_path) in [
             ("microphone", &recording_paths.microphone),
             ("system", &recording_paths.system),
         ] {
+            let path = existing_paths.get(source).unwrap_or(fallback_path);
             let file = std::fs::metadata(path);
             let (source_status, size_bytes) = match file {
                 Ok(file) => ("available", file.len()),

@@ -1,7 +1,10 @@
+pub(crate) mod codec;
+
 use crate::meetings;
 use crate::models::{AudioMessage, StreamState};
 use crate::storage::{
-    MIN_FREE_SPACE_BYTES, available_space, has_sufficient_space, meeting_recording_paths_at,
+    Database, MIN_FREE_SPACE_BYTES, available_space, has_sufficient_space,
+    meeting_recording_paths_at,
 };
 use crate::storage_settings::StorageManager;
 use crate::transcription;
@@ -101,6 +104,41 @@ pub(crate) fn run_pipeline(
     meetings::initialize(&storage_paths, &meeting_id, &mic_id, &sys_id)?;
     let mic_path = recording_paths.microphone;
     let sys_path = recording_paths.system;
+    let mic_flac_path = recording_paths.microphone_flac;
+    let sys_flac_path = recording_paths.system_flac;
+
+    let live_version_id = match Database::open(&storage_paths.data_root) {
+        Ok(db) => {
+            let model_name = std::path::Path::new(crate::storage::MODEL_RESOURCE)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| crate::storage::MODEL_RESOURCE.to_string());
+            match db.create_transcript_version(
+                &meeting_id,
+                "live",
+                "live_capture",
+                Some(&model_name),
+                Some(&model_name),
+                None,
+                None,
+                None,
+                "{}",
+            ) {
+                Ok(version_id) => {
+                    let _ = db.set_active_version_if_unset(&meeting_id, version_id);
+                    Some(version_id)
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "failed to create live transcript version");
+                    None
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to open database for live transcript version");
+            None
+        }
+    };
 
     // --------------------------------------------------
     // 2. INITIALIZE COM AND DEVICES
@@ -188,6 +226,9 @@ pub(crate) fn run_pipeline(
     let transcription_finished = Arc::new(AtomicBool::new(false));
     let transcribe_thread = transcription::spawn(
         app,
+        meeting_id.clone(),
+        storage_paths.data_root.clone(),
+        live_version_id,
         rx,
         paused.clone(),
         running.clone(),
@@ -494,8 +535,71 @@ pub(crate) fn run_pipeline(
     }
 
     // --------------------------------------------------
-    // 14. UPDATE MEETING METADATA
+    // 14. COMPRESS RECORDINGS TO FLAC & UPDATE METADATA
     // --------------------------------------------------
+
+    if let Ok(db) = Database::open(&storage_paths.data_root) {
+        for (source, wav_path, flac_path) in [
+            ("microphone", &mic_path, &mic_flac_path),
+            ("system", &sys_path, &sys_flac_path),
+        ] {
+            if !wav_path.is_file() {
+                continue;
+            }
+            match codec::compress_wav_to_flac(wav_path, flac_path) {
+                Ok(info) => {
+                    if let Err(error) = db.finalize_recording_source(
+                        &meeting_id,
+                        source,
+                        flac_path,
+                        info.codec,
+                        info.compressed_size_bytes,
+                        Some(info.original_size_bytes),
+                        Some(&info.checksum),
+                    ) {
+                        tracing::error!(
+                            error = %error,
+                            source,
+                            "failed to update compressed recording source in database; keeping WAV"
+                        );
+                    } else if let Err(error) = std::fs::remove_file(wav_path) {
+                        tracing::warn!(
+                            error = %error,
+                            path = %wav_path.display(),
+                            "failed to remove temporary WAV after verified FLAC compression"
+                        );
+                    } else {
+                        tracing::info!(
+                            source,
+                            original_bytes = info.original_size_bytes,
+                            compressed_bytes = info.compressed_size_bytes,
+                            "recording compressed to FLAC"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        source,
+                        "FLAC compression failed; keeping original WAV"
+                    );
+                    let wav_size = std::fs::metadata(wav_path).map(|m| m.len()).unwrap_or(0);
+                    let checksum = codec::sha256_file(wav_path).ok();
+                    let _ = db.finalize_recording_source(
+                        &meeting_id,
+                        source,
+                        wav_path,
+                        "wav",
+                        wav_size,
+                        Some(wav_size),
+                        checksum.as_deref(),
+                    );
+                }
+            }
+        }
+    } else {
+        tracing::warn!("failed to open database for post-recording compression update");
+    }
 
     let duration_ms = mic_state.time_ms.max(sys_state.time_ms);
 

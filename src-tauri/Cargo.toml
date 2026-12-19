@@ -28,6 +28,8 @@ ts-rs = { version = "12", features = ["serde-compat"] }
 
 wasapi = "0.27.0"
 hound = "3.5.1"
+claxon = "0.4"
+flacenc = "0.5.1"
 anyhow = "1.0"
 rubato = "0.15.0"
 transcribe-cpp = "0.5"
