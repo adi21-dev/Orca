@@ -73,7 +73,8 @@ pub(crate) fn recover_interrupted_wav(source: &Path, destination: &Path) -> Resu
     let align = block_align.filter(|v| *v > 0).context("invalid WAV block alignment")?;
     let data_len = (len - data_offset) / align * align;
     anyhow::ensure!(data_len > 0 && data_offset + data_len >= 8, "no recoverable audio");
-    let tmp = destination.with_extension("wav.tmp");
+    // A crash during a previous repair must not block the next attempt.
+    let tmp = destination.with_extension(format!("wav.{}.tmp", uuid::Uuid::new_v4()));
     anyhow::ensure!(!destination.exists(), "recovery file already exists");
     let mut output = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let result = (|| -> Result<()> {
@@ -361,6 +362,8 @@ mod tests {
         file.write_all(&0u32.to_le_bytes()).expect("stale header");
         drop(file);
         let original = std::fs::read(&source).expect("read");
+        // An orphan from an interrupted earlier repair must not block retry.
+        std::fs::write(output.with_extension("wav.tmp"), b"partial").expect("orphan");
         super::recover_interrupted_wav(&source, &output).expect("recover");
         assert_eq!(std::fs::read(&source).expect("read"), original);
         let samples: Vec<i16> = hound::WavReader::open(&output).expect("open recovered").samples::<i16>().map(|v| v.expect("sample")).collect();
