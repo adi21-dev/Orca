@@ -101,6 +101,18 @@ pub(crate) fn start(
     Ok(job_id)
 }
 
+fn should_defer_for_power(ac_status: u8, battery_percent: u8) -> bool {
+    ac_status == 0 && battery_percent <= 20
+}
+
+fn low_battery() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: status points to writable storage of the expected Windows structure.
+    let ok = unsafe { GetSystemPowerStatus(&mut status) };
+    ok != 0 && should_defer_for_power(status.ACLineStatus, status.BatteryLifePercent)
+}
+
 /// A single scheduler per application, with a cross-process lease per data root.
 pub(crate) fn spawn_scheduler(app: tauri::AppHandle, manager: RetranscriptionManager) {
     std::thread::spawn(move || {
@@ -117,7 +129,7 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
     use fs2::FileExt;
     let storage = app.state::<StorageManager>();
     // Do not add inference load while capture or its finalization is active.
-    if storage.has_active_recordings() { return Ok(()); }
+    if storage.has_active_recordings() || low_battery() { return Ok(()); }
     let _guard = storage.begin_recording()?;
     let paths = storage.paths()?;
     let lease = lease_file(&paths.data_root)?;
@@ -533,6 +545,14 @@ pub(crate) fn emit_progress(
 mod tests {
     use super::{assign_speaker_for_window, reconcile_speaker_count};
     use transcribe_cpp::SpeakerSegment;
+
+    #[test]
+    fn defers_on_low_battery_but_not_on_ac_or_unknown_power() {
+        assert!(super::should_defer_for_power(0, 20));
+        assert!(!super::should_defer_for_power(0, 21));
+        assert!(!super::should_defer_for_power(1, 10));
+        assert!(!super::should_defer_for_power(255, 255));
+    }
 
     #[test]
     fn completed_chunk_is_reused_after_interruption() {

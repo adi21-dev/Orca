@@ -191,6 +191,7 @@ export default function RetranscribeModal({
               {jobsError ? <p>Unable to load processing history.</p> : jobs === null ? <p>Loading history...</p> : jobs.length === 0 ? <p>No processing jobs yet.</p> : <ul>
                 {jobs.map(([id, kind, status, fraction, , canRetry, position]) => <li key={id}>
                   {kind} - {status} ({Math.round(fraction * 100)}%){position !== null && ` · queue position ${position}`}
+                  {status === "queued" && <span> (waits during recording or when battery is at 20% or less)</span>}
                   {["queued", "running"].includes(status) && <button type="button" onClick={() => void cancelRetranscription(id).then(() => getMeetingJobs(meetingId)).then(setJobs).catch((cause) => setError(String(cause)))}>Cancel</button>}
                   {canRetry && ["failed", "interrupted", "cancelled"].includes(status) && <button type="button" disabled={submitting || isRunning} onClick={() => void handleRetry(id)}>Retry</button>}
                 </li>)}
