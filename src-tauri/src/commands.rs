@@ -327,7 +327,7 @@ pub(crate) async fn import_model(app: tauri::AppHandle, source_path: String) -> 
 }
 
 #[tauri::command]
-pub(crate) fn meeting_jobs(storage: tauri::State<'_, StorageManager>, meeting_id: String) -> Result<Vec<(i64, String, String, f64, Option<String>, bool)>, CommandError> {
+pub(crate) fn meeting_jobs(storage: tauri::State<'_, StorageManager>, meeting_id: String) -> Result<Vec<(i64, String, String, f64, Option<String>, bool, Option<i64>)>, CommandError> {
     (|| -> anyhow::Result<_> {
         let paths = storage.paths()?;
         let db = Database::open(&paths.data_root)?;
@@ -407,10 +407,21 @@ pub(crate) fn retry_retranscription(app: tauri::AppHandle, manager: tauri::State
 
 #[tauri::command]
 pub(crate) fn cancel_retranscription(
+    app: tauri::AppHandle,
     manager: tauri::State<'_, RetranscriptionManager>,
+    storage: tauri::State<'_, StorageManager>,
     job_id: i64,
 ) -> std::result::Result<bool, CommandError> {
-    Ok(manager.cancel(job_id))
+    (|| -> anyhow::Result<bool> {
+        let db = Database::open(&storage.paths()?.data_root)?;
+        let Some((meeting_id, status)) = db.request_job_cancel(job_id)? else { return Ok(false); };
+        if status == "cancelled" {
+            retranscribe::emit_progress(&app, job_id, &meeting_id, "cancelled", 0.0, None, None, None);
+        } else {
+            manager.cancel(job_id);
+        }
+        Ok(true)
+    })().map_err(|error| CommandError::from_error(ErrorCode::Recording, "cancel_retranscription", error))
 }
 
 #[tauri::command]

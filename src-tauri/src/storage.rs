@@ -641,11 +641,11 @@ impl Database {
         )?)
     }
 
-    pub(crate) fn meeting_jobs(&self, meeting_id: &str) -> Result<Vec<(i64, String, String, f64, Option<String>, bool)>> {
+    pub(crate) fn meeting_jobs(&self, meeting_id: &str) -> Result<Vec<(i64, String, String, f64, Option<String>, bool, Option<i64>)>> {
         let mut statement = self.connection.prepare(
-            "SELECT id, type, status, progress, error, request_json IS NOT NULL FROM jobs WHERE meeting_id=?1 ORDER BY id DESC LIMIT 50"
+            "SELECT j.id, j.type, j.status, j.progress, j.error, j.request_json IS NOT NULL, CASE WHEN j.status='queued' AND j.queue_managed=1 THEN (SELECT COUNT(*) FROM jobs q WHERE q.queue_managed=1 AND q.status='queued' AND q.id<=j.id) ELSE NULL END FROM jobs j WHERE j.meeting_id=?1 ORDER BY j.id DESC LIMIT 50"
         )?;
-        let rows = statement.query_map([meeting_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))?;
+        let rows = statement.query_map([meeting_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -669,6 +669,7 @@ impl Database {
 
     /// The caller must hold the exclusive process lease for this data root.
     pub(crate) fn recover_queue(&self) -> Result<usize> {
+        self.connection.execute("UPDATE jobs SET status='cancelled' WHERE queue_managed=1 AND status='cancelling'", [])?;
         Ok(self.connection.execute(
             "UPDATE jobs SET status='queued', error=NULL WHERE queue_managed=1 AND status IN ('running','interrupted')", [],
         )?)
@@ -683,10 +684,15 @@ impl Database {
         ).optional()?)
     }
 
-    pub(crate) fn cancel_queued_job(&self, job_id: i64) -> Result<bool> {
-        Ok(self.connection.execute(
-            "UPDATE jobs SET status='cancelled', error='Cancelled by user' WHERE id=?1 AND queue_managed=1 AND status='queued'", [job_id],
-        )? == 1)
+    pub(crate) fn request_job_cancel(&self, job_id: i64) -> Result<Option<(String, String)>> {
+        Ok(self.connection.query_row(
+            "UPDATE jobs SET status=CASE status WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END, error='Cancelled by user' WHERE id=?1 AND queue_managed=1 AND status IN ('queued','running') RETURNING meeting_id, status", [job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?)
+    }
+
+    pub(crate) fn job_cancellation_requested(&self, job_id: i64) -> Result<bool> {
+        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='cancelling')", [job_id], |row| row.get(0))?)
     }
 
     pub(crate) fn retry_job_request(&self, meeting_id: &str, job_id: i64) -> Result<String> {
@@ -714,7 +720,7 @@ impl Database {
 
     pub(crate) fn finish_job_error(&self, job_id: i64, status: &str, error: &str) -> Result<()> {
         self.connection.execute(
-            "UPDATE jobs SET status=?2, error=?3 WHERE id=?1 AND status='running'",
+            "UPDATE jobs SET status=?2, error=?3 WHERE id=?1 AND status IN ('running','cancelling')",
             params![job_id, status, error],
         )?;
         Ok(())
@@ -1233,14 +1239,32 @@ mod tests {
         let first = db.enqueue_job("m", "one").expect("enqueue");
         let second = db.enqueue_job("m", "two").expect("enqueue");
         let third = db.enqueue_job("m", "three").expect("enqueue");
-        assert!(db.cancel_queued_job(second).expect("cancel"));
+        assert!(db.request_job_cancel(second).expect("cancel").is_some());
         assert_eq!(db.claim_queued_job().expect("claim").expect("job").0, first);
-        assert!(!db.cancel_queued_job(first).expect("cannot cancel running"));
+
         assert_eq!(db.recover_queue().expect("recover"), 1);
         assert_eq!(db.claim_queued_job().expect("reclaim").expect("job").0, first);
         db.finish_job_error(first, "failed", "test").expect("finish");
         assert_eq!(db.claim_queued_job().expect("claim").expect("job").0, third);
         assert!(db.claim_queued_job().expect("empty").is_none());
+    }
+
+    #[test]
+    fn queue_positions_and_running_cancellation_are_persistent() {
+        let mut db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        let first = db.enqueue_job("m", "first").expect("enqueue");
+        let second = db.enqueue_job("m", "second").expect("enqueue");
+        let jobs = db.meeting_jobs("m").expect("jobs");
+        assert_eq!(jobs.iter().find(|row| row.0 == second).expect("second").6, Some(2));
+        db.claim_queued_job().expect("claim");
+        let jobs = db.meeting_jobs("m").expect("jobs");
+        assert_eq!(jobs.iter().find(|row| row.0 == second).expect("second").6, Some(1));
+        assert_eq!(db.request_job_cancel(first).expect("request").expect("running").1, "cancelling");
+        assert!(db.job_cancellation_requested(first).expect("requested"));
+        assert!(db.save_retranscription_result("m", first, "model", "model", None, None, None, "{}", &[]).is_err());
+        db.recover_queue().expect("recover");
+        assert_eq!(db.meeting_jobs("m").expect("jobs").iter().find(|row| row.0 == first).expect("first").2, "cancelled");
     }
 
     #[test]

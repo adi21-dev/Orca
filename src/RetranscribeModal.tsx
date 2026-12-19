@@ -91,10 +91,12 @@ export default function RetranscribeModal({
   useEffect(() => {
     if (!isOpen) return;
     let active = true;
-    getMeetingJobs(meetingId).then((result) => {
+    const refresh = () => getMeetingJobs(meetingId).then((result) => {
       if (active) { setJobs(result); setJobsError(false); }
     }).catch(() => { if (active) setJobsError(true); });
-    return () => { active = false; };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 2000);
+    return () => { active = false; window.clearInterval(timer); };
   }, [isOpen, meetingId, progress]);
 
   useEffect(() => {
@@ -187,8 +189,9 @@ export default function RetranscribeModal({
             <details>
               <summary>Processing history</summary>
               {jobsError ? <p>Unable to load processing history.</p> : jobs === null ? <p>Loading history...</p> : jobs.length === 0 ? <p>No processing jobs yet.</p> : <ul>
-                {jobs.map(([id, kind, status, fraction, , canRetry]) => <li key={id}>
-                  {kind} - {status} ({Math.round(fraction * 100)}%)
+                {jobs.map(([id, kind, status, fraction, , canRetry, position]) => <li key={id}>
+                  {kind} - {status} ({Math.round(fraction * 100)}%){position !== null && ` · queue position ${position}`}
+                  {["queued", "running"].includes(status) && <button type="button" onClick={() => void cancelRetranscription(id).then(() => getMeetingJobs(meetingId)).then(setJobs).catch((cause) => setError(String(cause)))}>Cancel</button>}
                   {canRetry && ["failed", "interrupted", "cancelled"].includes(status) && <button type="button" disabled={submitting || isRunning} onClick={() => void handleRetry(id)}>Retry</button>}
                 </li>)}
               </ul>}

@@ -6,6 +6,8 @@ use crate::storage_settings::StorageManager;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tauri::{Emitter, Manager};
 use transcribe_cpp::{CancelToken, DiarizeOptions, Model, Role, RunOptions, SpeakerSegment};
 
@@ -34,6 +36,7 @@ pub(crate) fn recover_abandoned(data_root: &std::path::Path, db: &Database) -> R
 #[derive(Clone, Default)]
 pub(crate) struct RetranscriptionManager {
     tokens: Arc<Mutex<HashMap<i64, CancelToken>>>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl RetranscriptionManager {
@@ -41,10 +44,12 @@ impl RetranscriptionManager {
         Self::default()
     }
 
-    pub(crate) fn register(&self, job_id: i64, token: CancelToken) {
+    pub(crate) fn register(&self, job_id: i64, token: CancelToken) -> bool {
         if let Ok(mut guard) = self.tokens.lock() {
+            if self.stopping.load(Ordering::SeqCst) { return false; }
             guard.insert(job_id, token);
-        }
+            true
+        } else { false }
     }
 
     pub(crate) fn cancel(&self, job_id: i64) -> bool {
@@ -60,6 +65,7 @@ impl RetranscriptionManager {
     }
 
     pub(crate) fn interrupt_all(&self, db: &Database) -> Result<()> {
+        self.stopping.store(true, Ordering::SeqCst);
         let guard = self.tokens.lock().map_err(|_| anyhow::anyhow!("job manager unavailable"))?;
         for (job_id, token) in guard.iter() {
             token.cancel();
@@ -77,95 +83,96 @@ impl RetranscriptionManager {
 
 pub(crate) fn start(
     app: tauri::AppHandle,
-    manager: RetranscriptionManager,
+    _manager: RetranscriptionManager,
     request: RetranscribeRequestDto,
 ) -> Result<i64> {
-    let storage = app.state::<StorageManager>().inner().clone();
+    let storage = app.state::<StorageManager>();
+    let _guard = storage.begin_recording()?;
     let paths = storage.paths()?;
     let db = Database::open(&paths.data_root)?;
-
-    // Validate audio files exist before creating a job.
-    let source_paths = db.get_recording_source_paths(&request.meeting_id)?;
-    let has_mic = source_paths.get("microphone").is_some_and(|p| p.is_file());
-    let has_sys = source_paths.get("system").is_some_and(|p| p.is_file());
-    if !has_mic && !has_sys {
-        anyhow::bail!("no recording audio files found for this meeting");
+    let sources = db.get_recording_source_paths(&request.meeting_id)?;
+    anyhow::ensure!(sources.values().any(|path| path.is_file()), "no recording audio files found for this meeting");
+    models_catalog::resolve_model_by_id(&app, &request.asr_model_id)?;
+    if let Some(id) = request.diarization_model_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        models_catalog::resolve_model_by_id(&app, id)?;
     }
-
-    // Validate selected ASR model (and optional diarization model).
-    let asr_model = models_catalog::resolve_model_by_id(&app, &request.asr_model_id)?;
-    let diarizer_model = match request.diarization_model_id.as_deref() {
-        Some(id) if !id.trim().is_empty() => Some(models_catalog::resolve_model_by_id(&app, id)?),
-        _ => None,
-    };
-
-    let lease = lease_file(&paths.data_root)?;
-    fs2::FileExt::lock_shared(&lease)?;
-    let request_json = serde_json::to_string(&request)?;
-    let job_id = db.create_job(&request.meeting_id, "retranscribe", Some(&request_json))?;
-    let cancel_token = CancelToken::new();
-    manager.register(job_id, cancel_token.clone());
-
-    let app_handle = app.clone();
-    let manager_clone = manager.clone();
-    let data_root = paths.data_root.clone();
-    let meeting_id = request.meeting_id.clone();
-
-    std::thread::spawn(move || {
-        let _lease = lease;
-        let result = run_job(
-            &app_handle,
-            &data_root,
-            job_id,
-            &meeting_id,
-            &source_paths,
-            &asr_model,
-            diarizer_model.as_ref(),
-            request.num_speakers,
-            &cancel_token,
-        );
-
-        match result {
-            Ok((version_id, warning)) => {
-                emit_progress(
-                    &app_handle,
-                    job_id,
-                    &meeting_id,
-                    "completed",
-                    1.0,
-                    Some(version_id),
-                    warning,
-                    None,
-                );
-            }
-            Err(error) => {
-                let is_cancelled = cancel_token.is_cancelled();
-                let (phase, status) = if is_cancelled {
-                    ("cancelled", "cancelled")
-                } else {
-                    ("failed", "failed")
-                };
-                let message = error.to_string();
-                if let Ok(db) = Database::open(&data_root) {
-                    let _ = db.finish_job_error(job_id, status, &message);
-                }
-                tracing::warn!(job_id, meeting_id = %meeting_id, status, error = %message, "re-transcription did not complete");
-                emit_progress(
-                    &app_handle,
-                    job_id,
-                    &meeting_id,
-                    phase,
-                    0.0,
-                    None,
-                    None,
-                    Some(message),
-                );
-            }
-        }
-        manager_clone.remove(job_id);
-    });
-
+    let job_id = db.enqueue_job(&request.meeting_id, &serde_json::to_string(&request)?)?;
+    emit_progress(&app, job_id, &request.meeting_id, "queued", 0.0, None, None, None);
     Ok(job_id)
+}
+
+/// A single scheduler per application, with a cross-process lease per data root.
+pub(crate) fn spawn_scheduler(app: tauri::AppHandle, manager: RetranscriptionManager) {
+    std::thread::spawn(move || {
+        while !manager.stopping.load(Ordering::SeqCst) {
+            if let Err(error) = scheduler_step(&app, &manager) {
+                tracing::warn!(%error, "transcription queue scheduler failed");
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
+
+fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> Result<()> {
+    use fs2::FileExt;
+    let storage = app.state::<StorageManager>();
+    let _guard = storage.begin_recording()?;
+    let paths = storage.paths()?;
+    let lease = lease_file(&paths.data_root)?;
+    match lease.try_lock_exclusive() {
+        Ok(()) => {},
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let db = Database::open(&paths.data_root)?;
+    db.recover_queue()?;
+    if manager.stopping.load(Ordering::SeqCst) { return Ok(()); }
+    let Some((job_id, meeting_id, request_json)) = db.claim_queued_job()? else { return Ok(()); };
+    let token = CancelToken::new();
+    if !manager.register(job_id, token.clone()) {
+        db.interrupt_running_job(job_id)?;
+        return Ok(());
+    }
+    let watcher_done = Arc::new(AtomicBool::new(false));
+    let done = watcher_done.clone();
+    let watcher_token = token.clone();
+    let watcher_root = paths.data_root.clone();
+    let watcher = std::thread::spawn(move || {
+        while !done.load(Ordering::SeqCst) {
+            if Database::open(&watcher_root).and_then(|db| db.job_cancellation_requested(job_id)).unwrap_or(false) {
+                watcher_token.cancel();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
+        let request: RetranscribeRequestDto = serde_json::from_str(&request_json)?;
+        anyhow::ensure!(request.meeting_id == meeting_id, "job meeting mismatch");
+        let sources = db.get_recording_source_paths(&meeting_id)?;
+        anyhow::ensure!(sources.values().any(|path| path.is_file()), "recording audio is unavailable");
+        let asr = models_catalog::resolve_model_by_id(app, &request.asr_model_id)?;
+        let diarizer = request.diarization_model_id.as_deref().filter(|id| !id.trim().is_empty())
+            .map(|id| models_catalog::resolve_model_by_id(app, id)).transpose()?;
+        run_job(app, &paths.data_root, job_id, &meeting_id, &sources, &asr, diarizer.as_ref(), request.num_speakers, &token)
+    })).unwrap_or_else(|_| Err(anyhow::anyhow!("transcription worker panicked")));
+    watcher_done.store(true, Ordering::SeqCst);
+    let _ = watcher.join();
+    match result {
+        Ok((version_id, warning)) => emit_progress(app, job_id, &meeting_id, "completed", 1.0, Some(version_id), warning, None),
+        Err(error) => {
+            let cancelled = token.is_cancelled() || db.job_cancellation_requested(job_id).unwrap_or(false);
+            let (phase, status) = if cancelled { ("cancelled", "cancelled") } else { ("failed", "failed") };
+            let message = error.to_string();
+            if let Err(update_error) = db.finish_job_error(job_id, status, &message) {
+                tracing::error!(%update_error, job_id, "failed to persist job failure");
+            }
+            emit_progress(app, job_id, &meeting_id, phase, 0.0, None, None, Some(message));
+        }
+    }
+    manager.remove(job_id);
+    drop(lease);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -449,7 +456,7 @@ pub(crate) fn assign_speaker_for_window(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_progress(
+pub(crate) fn emit_progress(
     app: &tauri::AppHandle,
     job_id: i64,
     meeting_id: &str,

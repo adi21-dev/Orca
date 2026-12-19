@@ -44,6 +44,7 @@ pub fn run() {
             let storage = StorageManager::open(&config_dir, &data_dir)?;
             let paths = storage.paths()?;
             app.manage(storage);
+            transcription::retranscribe::spawn_scheduler(app.handle().clone(), app.state::<RetranscriptionManager>().inner().clone());
 
             if paths.data_root.is_dir() {
                 match storage::Database::open(&paths.data_root) {

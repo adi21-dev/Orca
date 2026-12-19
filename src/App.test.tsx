@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import RetranscribeModal from "./RetranscribeModal";
 import * as recorder from "./api/recorder";
 
 vi.mock("./api/recorder", () => ({
@@ -116,6 +117,17 @@ describe("App", () => {
   });
 
   afterEach(() => cleanup());
+
+  it("shows queued position and cancels a queued job from history", async () => {
+    vi.mocked(recorder.getMeetingJobs).mockResolvedValueOnce([[12, "retranscribe", "queued", 0, null, true, 2]])
+      .mockResolvedValueOnce([[12, "retranscribe", "cancelled", 0, null, true, null]]);
+    vi.mocked(recorder.cancelRetranscription).mockResolvedValueOnce(true);
+    render(<RetranscribeModal meetingId="m" isOpen progress={null} onClose={() => {}} onStarted={() => {}} />);
+    expect(await screen.findByText(/queue position 2/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(recorder.cancelRetranscription).toHaveBeenCalledWith(12));
+    expect(await screen.findByText(/retranscribe - cancelled/)).toBeInTheDocument();
+  });
 
   it("shows an unexpected recording failure and restores controls", async () => {
     let onFailure: () => void = () => {};
