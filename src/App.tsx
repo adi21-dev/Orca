@@ -3,6 +3,19 @@ import StorageSettingsPanel from "./StorageSettingsPanel";
 import MeetingsList from "./MeetingsList";
 import RetranscribeModal from "./RetranscribeModal";
 import {
+  IconClose,
+  IconDownload,
+  IconFolder,
+  IconMic,
+  IconPause,
+  IconPlay,
+  IconSparkles,
+  IconSpeaker,
+  IconStop,
+  IconTranscript,
+  IconWaveform,
+} from "./components/Icons";
+import {
   getAudioDevices,
   getMeetingTranscript,
   listMeetings,
@@ -20,7 +33,20 @@ import {
   type TranscriptEvent,
 } from "./api/recorder";
 
+type ActiveView = "studio" | "settings";
+
+function speakerInitials(speaker: string): string {
+  const cleaned = speaker.trim();
+  if (!cleaned) return "?";
+  const parts = cleaned.split(/\s+/);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return cleaned.slice(0, 2).toUpperCase();
+}
+
 function App() {
+  const [activeView, setActiveView] = useState<ActiveView>("studio");
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
@@ -43,6 +69,8 @@ function App() {
   const [isRetranscribeOpen, setIsRetranscribeOpen] = useState(false);
   const [retranscribeProgress, setRetranscribeProgress] =
     useState<RetranscriptionProgressDto | null>(null);
+
+  const selectedMeeting = meetings.find((m) => m.meeting_id === selectedMeetingId) ?? null;
 
   const loadDevices = useCallback(() => {
     setIsLoadingDevices(true);
@@ -85,12 +113,33 @@ function App() {
   }, []);
 
   useEffect(() => {
-    loadDevices();
-    refreshMeetings();
-
     let unlistenTranscript: (() => void) | undefined;
     let unlistenRetranscribe: (() => void) | undefined;
     let isUnmounted = false;
+
+    getAudioDevices()
+      .then(({ microphones: mics, systems }) => {
+        if (isUnmounted) return;
+        setMicDevices(mics);
+        setSysDevices(systems);
+        if (mics.length > 0) setSelectedMic(mics.find((d) => d.is_default)?.id || mics[0].id);
+        if (systems.length > 0)
+          setSelectedSys(systems.find((d) => d.is_default)?.id || systems[0].id);
+      })
+      .catch((err) => {
+        if (!isUnmounted) setDeviceError(`Failed to load devices: ${String(err)}`);
+      })
+      .finally(() => {
+        if (!isUnmounted) setIsLoadingDevices(false);
+      });
+
+    listMeetings()
+      .then((result) => {
+        if (!isUnmounted) setMeetings(result);
+      })
+      .catch(() => {
+        // Non-fatal on initial load if storage is unavailable or empty in unit tests.
+      });
 
     subscribeToTranscripts((event) => {
       setTranscripts((prev) => [...prev, event]);
@@ -116,7 +165,9 @@ function App() {
         refreshMeetings();
         loadTranscript(progress.meeting_id, progress.version_id);
       } else if (progress.phase === "failed") {
-        setError(progress.error ? `Re-transcription failed: ${progress.error}` : "Re-transcription failed.");
+        setError(
+          progress.error ? `Re-transcription failed: ${progress.error}` : "Re-transcription failed.",
+        );
       } else if (progress.phase === "cancelled") {
         setNotice("Re-transcription cancelled.");
       }
@@ -134,9 +185,10 @@ function App() {
       unlistenTranscript?.();
       unlistenRetranscribe?.();
     };
-  }, [loadDevices, loadTranscript, refreshMeetings]);
+  }, [loadTranscript, refreshMeetings]);
 
   const handleSelectMeeting = (meetingId: string) => {
+    setActiveView("studio");
     setSelectedMeetingId(meetingId);
     setNotice(null);
     loadTranscript(meetingId);
@@ -165,6 +217,7 @@ function App() {
         setIsPaused(false);
         setTimeout(refreshMeetings, 600);
       } else {
+        setActiveView("studio");
         setSelectedMeetingId(null);
         setTranscriptDetail(null);
         setTranscripts([]);
@@ -210,8 +263,7 @@ function App() {
         : {
             content: transcripts
               .map(
-                (t) =>
-                  `[${formatTime(t.time_ms)}] ${t.speaker} (${t.source}):\n${t.text}\n`,
+                (t) => `[${formatTime(t.time_ms)}] ${t.speaker} (${t.source}):\n${t.text}\n`,
               )
               .join("\n"),
             mimeType: "text/plain",
@@ -236,319 +288,308 @@ function App() {
     return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
   };
 
+  const activeTitle = isRecording
+    ? "Live Transcript"
+    : selectedMeeting
+      ? selectedMeeting.title
+      : "Live Transcript";
+
   return (
-    <div style={{ padding: "24px", fontFamily: "system-ui, sans-serif", maxWidth: "900px", margin: "0 auto" }}>
-      <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
-        <h1 style={{ margin: 0 }}>
-          Orca <span style={{ fontSize: "0.5em", color: "#718096" }}>v1.0</span>
-        </h1>
-        {isRecording && (
-          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <span
-              style={{
-                width: "12px",
-                height: "12px",
-                borderRadius: "50%",
-                backgroundColor: isPaused ? "#d69e2e" : "#e53e3e",
-                animation: isPaused ? "none" : "pulse 1.5s infinite",
-              }}
-            ></span>
-            <span style={{ fontWeight: "bold", color: isPaused ? "#d69e2e" : "#e53e3e" }}>
-              {isPaused ? "PAUSED" : "RECORDING"}
-            </span>
+    <div className="orca-shell">
+      {/* Left Sidebar */}
+      <aside className="orca-sidebar">
+        <div className="orca-brand">
+          <div className="orca-brand-left">
+            <div className="orca-brand-mark">
+              <IconWaveform size={18} />
+            </div>
+            <div>
+              <h1 className="orca-brand-title">Orca</h1>
+              <div className="orca-brand-sub">Local Meeting Studio</div>
+            </div>
           </div>
-        )}
-      </header>
-
-      <StorageSettingsPanel disabled={isRecording || isBusy} />
-
-      {/* Device Selection */}
-      {!isRecording && isLoadingDevices && <p>Loading audio devices...</p>}
-      {!isRecording && deviceError && (
-        <div
-          style={{
-            padding: "12px",
-            marginBottom: "16px",
-            backgroundColor: "#fed7d7",
-            color: "#9b2c2c",
-            borderRadius: "6px",
-            border: "1px solid #fc8181",
-          }}
-        >
-          <span>{deviceError}</span>
-          <button onClick={loadDevices} style={{ marginLeft: "12px" }}>
-            Retry device loading
-          </button>
+          {isRecording && (
+            <div className={`orca-live-pill${isPaused ? " is-paused" : ""}`}>
+              <span className="orca-live-dot" />
+              <span>{isPaused ? "PAUSED" : "RECORDING"}</span>
+            </div>
+          )}
         </div>
-      )}
-      {!isRecording && !isLoadingDevices && !deviceError && micDevices.length === 0 && sysDevices.length === 0 && (
-        <p>No audio devices available.</p>
-      )}
-      {!isRecording && !isLoadingDevices && !deviceError && (micDevices.length > 0 || sysDevices.length > 0) && (
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "1fr 1fr",
-            gap: "16px",
-            marginBottom: "24px",
-            padding: "16px",
-            backgroundColor: "#f7fafc",
-            borderRadius: "8px",
-          }}
-        >
-          <div>
-            <label style={{ display: "block", fontSize: "14px", fontWeight: "600", marginBottom: "4px" }}>
-              Microphone Input
-            </label>
-            <select
-              value={selectedMic}
-              onChange={(e) => setSelectedMic(e.target.value)}
-              style={{ width: "100%", padding: "8px", borderRadius: "4px", border: "1px solid #cbd5e0" }}
-            >
-              {micDevices.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name} {d.is_default ? "(Default)" : ""}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label style={{ display: "block", fontSize: "14px", fontWeight: "600", marginBottom: "4px" }}>
-              System Audio (Loopback)
-            </label>
-            <select
-              value={selectedSys}
-              onChange={(e) => setSelectedSys(e.target.value)}
-              style={{ width: "100%", padding: "8px", borderRadius: "4px", border: "1px solid #cbd5e0" }}
-            >
-              {sysDevices.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name} {d.is_default ? "(Default)" : ""}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-      )}
 
-      {/* Controls */}
-      <div style={{ display: "flex", gap: "12px", marginBottom: "24px", flexWrap: "wrap" }}>
-        <button
-          onClick={handleToggleRecording}
-          disabled={isBusy || isLoadingDevices || !selectedMic || !selectedSys}
-          style={{
-            padding: "12px 24px",
-            fontSize: "16px",
-            fontWeight: "600",
-            backgroundColor: isRecording ? "#e53e3e" : "#38a169",
-            color: "white",
-            border: "none",
-            borderRadius: "6px",
-            cursor: isBusy ? "not-allowed" : "pointer",
-            opacity: isBusy ? 0.6 : 1,
-            display: "flex",
-            alignItems: "center",
-            gap: "8px",
-          }}
-        >
-          {isRecording ? "Stop Recording" : "Start Recording"}
-        </button>
-
-        {isRecording && (
-          <button
-            onClick={handlePauseResume}
-            disabled={isBusy}
-            style={{
-              padding: "12px 24px",
-              fontSize: "16px",
-              fontWeight: "600",
-              backgroundColor: isPaused ? "#38a169" : "#d69e2e",
-              color: "white",
-              border: "none",
-              borderRadius: "6px",
-              cursor: "pointer",
-            }}
-          >
-            {isPaused ? "Resume" : "Pause"}
-          </button>
-        )}
-
-        {!isRecording && selectedMeetingId && (
+        <nav className="orca-nav" aria-label="Primary navigation">
           <button
             type="button"
-            onClick={() => setIsRetranscribeOpen(true)}
-            style={{
-              padding: "12px 16px",
-              borderRadius: "6px",
-              border: "none",
-              backgroundColor: "#3182ce",
-              color: "white",
-              fontWeight: 600,
-              cursor: "pointer",
-            }}
+            className={`orca-nav-btn${activeView === "studio" ? " is-active" : ""}`}
+            onClick={() => setActiveView("studio")}
           >
-            Re-transcribe
+            <IconTranscript size={16} />
+            <span>Studio &amp; Transcripts</span>
           </button>
-        )}
+          <button
+            type="button"
+            className={`orca-nav-btn${activeView === "settings" ? " is-active" : ""}`}
+            onClick={() => setActiveView("settings")}
+          >
+            <IconFolder size={16} />
+            <span>Storage Settings</span>
+          </button>
+        </nav>
 
-        {transcripts.length > 0 && !isRecording && (
-          <div style={{ display: "flex", gap: "8px", marginLeft: "auto" }}>
-            <button
-              onClick={() => handleExport("txt")}
-              style={{
-                padding: "12px 16px",
-                borderRadius: "6px",
-                border: "1px solid #cbd5e0",
-                backgroundColor: "white",
-                cursor: "pointer",
-              }}
-            >
-              Export TXT
-            </button>
-            <button
-              onClick={() => handleExport("json")}
-              style={{
-                padding: "12px 16px",
-                borderRadius: "6px",
-                border: "1px solid #cbd5e0",
-                backgroundColor: "white",
-                cursor: "pointer",
-              }}
-            >
-              Export JSON
-            </button>
-          </div>
-        )}
-      </div>
-
-      {!isRecording && (
         <MeetingsList
           meetings={meetings}
           selectedMeetingId={selectedMeetingId}
           onSelect={handleSelectMeeting}
           onRefresh={refreshMeetings}
-          disabled={isBusy}
+          disabled={isBusy || isRecording}
         />
-      )}
+      </aside>
 
-      {notice && (
-        <div
-          style={{
-            padding: "12px",
-            marginBottom: "16px",
-            backgroundColor: "#ebf8ff",
-            color: "#2c5282",
-            borderRadius: "6px",
-            border: "1px solid #90cdf4",
-          }}
-        >
-          {notice}
-        </div>
-      )}
-
-      {error && (
-        <div
-          style={{
-            padding: "12px",
-            marginBottom: "16px",
-            backgroundColor: "#fed7d7",
-            color: "#9b2c2c",
-            borderRadius: "6px",
-            border: "1px solid #fc8181",
-          }}
-        >
-          {error}
-        </div>
-      )}
-
-      {/* Version Switcher */}
-      {!isRecording && transcriptDetail && transcriptDetail.versions.length > 0 && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            marginBottom: "10px",
-            fontSize: "13px",
-          }}
-        >
-          <label htmlFor="transcript-version-select" style={{ fontWeight: 600, color: "#4a5568" }}>
-            Transcript Version:
-          </label>
-          <select
-            id="transcript-version-select"
-            value={transcriptDetail.selected_version?.id ?? ""}
-            onChange={(e) => handleSelectVersion(Number(e.target.value))}
-            style={{
-              padding: "6px 10px",
-              borderRadius: "4px",
-              border: "1px solid #cbd5e0",
-              maxWidth: "70%",
-            }}
-          >
-            {transcriptDetail.versions.map((v) => (
-              <option key={v.id} value={v.id}>
-                [{v.kind}] {v.model_name ?? "unknown model"}
-                {v.detected_speakers ? ` · ${v.detected_speakers} spk` : ""}
-                {` · ${v.segment_count} segs`}
-              </option>
-            ))}
-          </select>
-        </div>
-      )}
-
-      {/* Transcript Viewer */}
-      <div
-        style={{
-          border: "1px solid #e2e8f0",
-          padding: "16px",
-          height: "420px",
-          overflowY: "auto",
-          borderRadius: "8px",
-          backgroundColor: "#ffffff",
-        }}
-      >
-        {transcripts.length === 0 ? (
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              justifyContent: "center",
-              height: "100%",
-              color: "#a0aec0",
-            }}
-          >
-            <p>No transcript yet.</p>
-          </div>
+      {/* Main Workspace */}
+      <main className="orca-main">
+        {activeView === "settings" ? (
+          <StorageSettingsPanel disabled={isRecording || isBusy} />
         ) : (
-          transcripts.map((t, idx) => (
-            <div
-              key={`${t.time_ms}-${t.source}-${t.speaker}-${idx}`}
-              style={{
-                marginBottom: "16px",
-                padding: "12px",
-                backgroundColor: t.source === "microphone" ? "#ebf8ff" : "#fffff0",
-                borderRadius: "6px",
-                borderLeft: `4px solid ${t.source === "microphone" ? "#3182ce" : "#d69e2e"}`,
-              }}
-            >
-              <div
-                style={{
-                  fontSize: "12px",
-                  fontWeight: "700",
-                  color: t.source === "microphone" ? "#2b6cb0" : "#975a16",
-                  marginBottom: "4px",
-                }}
-              >
-                [{formatTime(t.time_ms)}] {t.speaker} (
-                {t.source === "microphone" ? "Microphone" : "System Audio"})
+          <>
+            {/* Top Studio Toolbar */}
+            <header className="orca-topbar">
+              {!isRecording && isLoadingDevices && (
+                <p className="orca-hint">Loading audio devices...</p>
+              )}
+
+              {!isRecording && deviceError && (
+                <div className="orca-banner orca-banner-error" style={{ flex: 1 }}>
+                  <span>{deviceError}</span>
+                  <button type="button" className="orca-btn orca-btn-sm" onClick={loadDevices}>
+                    Retry device loading
+                  </button>
+                </div>
+              )}
+
+              {!isRecording &&
+                !isLoadingDevices &&
+                !deviceError &&
+                micDevices.length === 0 &&
+                sysDevices.length === 0 && (
+                  <p className="orca-hint">No audio devices available.</p>
+                )}
+
+              {!isRecording &&
+                !isLoadingDevices &&
+                !deviceError &&
+                (micDevices.length > 0 || sysDevices.length > 0) && (
+                  <div className="orca-devices">
+                    <div className="orca-field">
+                      <label htmlFor="orca-mic-select" className="orca-label">
+                        <IconMic size={13} />
+                        Microphone Input
+                      </label>
+                      <select
+                        id="orca-mic-select"
+                        className="orca-select"
+                        value={selectedMic}
+                        onChange={(e) => setSelectedMic(e.target.value)}
+                      >
+                        {micDevices.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.name} {d.is_default ? "(Default)" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="orca-field">
+                      <label htmlFor="orca-sys-select" className="orca-label">
+                        <IconSpeaker size={13} />
+                        System Audio (Loopback)
+                      </label>
+                      <select
+                        id="orca-sys-select"
+                        className="orca-select"
+                        value={selectedSys}
+                        onChange={(e) => setSelectedSys(e.target.value)}
+                      >
+                        {sysDevices.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.name} {d.is_default ? "(Default)" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+              {isRecording && (
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <div className={`orca-live-pill${isPaused ? " is-paused" : ""}`}>
+                    <span className="orca-live-dot" />
+                    <span>{isPaused ? "Session Paused" : "Capturing Dual Streams"}</span>
+                  </div>
+                  <span className="orca-hint">Auto-compressing to FLAC on stop</span>
+                </div>
+              )}
+
+              <div className="orca-actions">
+                <button
+                  type="button"
+                  onClick={handleToggleRecording}
+                  disabled={isBusy || isLoadingDevices || !selectedMic || !selectedSys}
+                  className={`orca-btn ${isRecording ? "orca-btn-stop" : "orca-btn-record"}`}
+                >
+                  {isRecording ? <IconStop size={14} /> : <IconMic size={15} />}
+                  {isRecording ? "Stop Recording" : "Start Recording"}
+                </button>
+
+                {isRecording && (
+                  <button
+                    type="button"
+                    onClick={handlePauseResume}
+                    disabled={isBusy}
+                    className="orca-btn orca-btn-pause"
+                  >
+                    {isPaused ? <IconPlay size={14} /> : <IconPause size={14} />}
+                    {isPaused ? "Resume" : "Pause"}
+                  </button>
+                )}
               </div>
-              <div style={{ fontSize: "15px", lineHeight: "1.5", color: "#2d3748" }}>{t.text}</div>
-            </div>
-          ))
+            </header>
+
+            {notice && (
+              <div className="orca-banner orca-banner-info" role="status">
+                <span>{notice}</span>
+                <button
+                  type="button"
+                  className="orca-btn orca-btn-sm orca-btn-icon"
+                  onClick={() => setNotice(null)}
+                  aria-label="Dismiss notice"
+                >
+                  <IconClose size={14} />
+                </button>
+              </div>
+            )}
+
+            {error && (
+              <div className="orca-banner orca-banner-error" role="alert">
+                <span>{error}</span>
+                <button
+                  type="button"
+                  className="orca-btn orca-btn-sm orca-btn-icon"
+                  onClick={() => setError(null)}
+                  aria-label="Dismiss error"
+                >
+                  <IconClose size={14} />
+                </button>
+              </div>
+            )}
+
+            {/* Transcript Card */}
+            <section className="orca-card" aria-label="Transcript workspace">
+              <div className="orca-card-header">
+                <div className="orca-card-title-group">
+                  <h2 className="orca-card-title">{activeTitle}</h2>
+                  {selectedMeeting?.audio_codec && !isRecording && (
+                    <span className="orca-badge is-codec">
+                      {selectedMeeting.audio_codec.toUpperCase()}
+                    </span>
+                  )}
+                </div>
+
+                <div className="orca-card-controls">
+                  {!isRecording && transcriptDetail && transcriptDetail.versions.length > 0 && (
+                    <label htmlFor="transcript-version-select" className="orca-version-control">
+                      <span>Version</span>
+                      <select
+                        id="transcript-version-select"
+                        className="orca-select"
+                        value={transcriptDetail.selected_version?.id ?? ""}
+                        onChange={(e) => handleSelectVersion(Number(e.target.value))}
+                      >
+                        {transcriptDetail.versions.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            [{v.kind}] {v.model_name ?? "unknown"}
+                            {v.detected_speakers ? ` · ${v.detected_speakers} spk` : ""}
+                            {` · ${v.segment_count} segs`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  {!isRecording && selectedMeetingId && (
+                    <button
+                      type="button"
+                      className="orca-btn orca-btn-sm orca-btn-primary"
+                      onClick={() => setIsRetranscribeOpen(true)}
+                    >
+                      <IconSparkles size={14} />
+                      Re-transcribe
+                    </button>
+                  )}
+
+                  {transcripts.length > 0 && !isRecording && (
+                    <>
+                      <button
+                        type="button"
+                        className="orca-btn orca-btn-sm"
+                        onClick={() => handleExport("txt")}
+                      >
+                        <IconDownload size={13} />
+                        Export TXT
+                      </button>
+                      <button
+                        type="button"
+                        className="orca-btn orca-btn-sm"
+                        onClick={() => handleExport("json")}
+                      >
+                        <IconDownload size={13} />
+                        Export JSON
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="orca-transcript-body">
+                {transcripts.length === 0 ? (
+                  <div className="orca-empty-state">
+                    <div className="orca-empty-icon">
+                      <IconWaveform size={24} />
+                    </div>
+                    <p className="orca-empty-title">No transcript yet.</p>
+                    <p className="orca-empty-desc">
+                      {isRecording
+                        ? "Listening for speech on your microphone and system audio..."
+                        : "Start a recording to see live transcription, or pick a saved meeting from the sidebar."}
+                    </p>
+                  </div>
+                ) : (
+                  transcripts.map((t) => {
+                    const isMic = t.source === "microphone";
+                    return (
+                      <article
+                        key={`${t.time_ms}-${t.source}-${t.speaker}-${t.text.slice(0, 24)}`}
+                        className={`orca-segment ${isMic ? "is-mic" : "is-sys"}`}
+                      >
+                        <div className="orca-avatar" aria-hidden="true">
+                          {speakerInitials(t.speaker)}
+                        </div>
+                        <div className="orca-segment-content">
+                          <div className="orca-segment-meta">
+                            <span>
+                              [{formatTime(t.time_ms)}] {t.speaker} (
+                              {isMic ? "Microphone" : "System Audio"})
+                            </span>
+                          </div>
+                          <p className="orca-segment-text">{t.text}</p>
+                        </div>
+                      </article>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+          </>
         )}
-      </div>
+      </main>
 
       {selectedMeetingId && (
         <RetranscribeModal
@@ -562,14 +603,6 @@ function App() {
           }}
         />
       )}
-
-      <style>{`
-        @keyframes pulse {
-          0% { opacity: 1; }
-          50% { opacity: 0.4; }
-          100% { opacity: 1; }
-        }
-      `}</style>
     </div>
   );
 }

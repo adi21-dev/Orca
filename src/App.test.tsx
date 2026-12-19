@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import * as recorder from "./api/recorder";
@@ -328,7 +328,7 @@ describe("App", () => {
       target: { value: "3" },
     });
     const dialog = screen.getByRole("dialog", { name: "Re-transcribe recording" });
-    fireEvent.click(dialog.querySelector("button:last-child")!);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Re-transcribe" }));
 
     await waitFor(() =>
       expect(recorder.startRetranscription).toHaveBeenCalledWith({
