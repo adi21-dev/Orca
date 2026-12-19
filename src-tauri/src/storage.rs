@@ -443,6 +443,15 @@ impl Database {
         Ok(rows)
     }
 
+    pub(crate) fn reassign_segment_speaker(&self, meeting_id: &str, version_id: i64, segment_id: i64, speaker: &str) -> Result<()> {
+        let changed = self.connection.execute(
+            "UPDATE segments SET speaker_label=?1 WHERE meeting_id=?2 AND version_id=?3 AND id=?4 AND EXISTS (SELECT 1 FROM segments target WHERE target.meeting_id=?2 AND target.version_id=?3 AND target.source=segments.source AND target.speaker_label=?1)",
+            params![speaker, meeting_id, version_id, segment_id],
+        )?;
+        anyhow::ensure!(changed == 1, "Segment or target speaker not found");
+        Ok(())
+    }
+
     pub(crate) fn rename_transcript_speaker(&mut self, meeting_id: &str, version_id: i64, source: &str, old_name: &str, new_name: &str) -> Result<()> {
         let name = new_name.trim();
         anyhow::ensure!(!name.is_empty() && name.chars().count() <= 100, "Invalid speaker name");
@@ -1092,6 +1101,13 @@ mod tests {
         db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
         db.connection.execute("INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test',''),(2,'m',0,'test','')", []).expect("versions");
         db.connection.execute("INSERT INTO segments(meeting_id,version_id,source,speaker_label,start_ms,end_ms,text) VALUES ('m',1,'system','Remote 1',0,1,'a'),('m',1,'system','Remote 2',1,2,'b'),('m',2,'system','Remote 1',0,1,'c')", []).expect("segments");
+        assert!(db.reassign_segment_speaker("m", 2, 1, "Remote 2").is_err());
+        let first_id: i64 = db.connection.query_row("SELECT id FROM segments WHERE version_id=1 AND text='a'", [], |r| r.get(0)).expect("id");
+        db.reassign_segment_speaker("m", 1, first_id, "Remote 2").expect("reassign");
+        let assigned: String = db.connection.query_row("SELECT speaker_label FROM segments WHERE id=?1", [first_id], |r| r.get(0)).expect("speaker");
+        assert_eq!(assigned, "Remote 2");
+        db.reassign_segment_speaker("m", 1, first_id, "Remote 1").expect_err("speaker no longer exists");
+        db.connection.execute("UPDATE segments SET speaker_label='Remote 1' WHERE id=?1", [first_id]).expect("reset");
         assert!(db.rename_transcript_speaker("m", 1, "system", "Remote 1", "Remote 2").is_err());
         db.rename_transcript_speaker("m", 1, "system", "Remote 1", "Alice").expect("rename");
         let name: String = db.connection.query_row("SELECT speaker_label FROM segments WHERE version_id=2", [], |r| r.get(0)).expect("read");

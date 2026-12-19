@@ -221,6 +221,11 @@ export async function editTranscriptSegment(meetingId: string, versionId: number
   catch (error) { return rethrow(error); }
 }
 
+export async function reassignSegmentSpeaker(meetingId: string, versionId: number, segmentId: number, speaker: string): Promise<void> {
+  try { await invoke("reassign_segment_speaker", { meetingId, versionId, segmentId, speaker }); }
+  catch (error) { return rethrow(error); }
+}
+
 export async function renameTranscriptSpeaker(meetingId: string, versionId: number, source: string, oldName: string, newName: string): Promise<void> {
   try { await invoke("rename_transcript_speaker", { meetingId, versionId, source, oldName, newName }); }
   catch (error) { return rethrow(error); }

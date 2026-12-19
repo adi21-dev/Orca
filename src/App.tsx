@@ -21,6 +21,7 @@ import {
   getAudioDevices,
   editTranscriptSegment,
   renameTranscriptSpeaker,
+  reassignSegmentSpeaker,
   getMeetingTranscript,
   listMeetings,
   pauseRecording,
@@ -265,6 +266,17 @@ function App() {
       loadTranscript(selectedMeetingId, versionId);
     } catch (err) { setError(`Failed to update transcript: ${String(err)}`); }
     finally { setSegmentSaving(false); }
+  };
+
+  const reassignSpeaker = async (segmentId: number, speaker: string) => {
+    const versionId = transcriptDetail?.selected_version?.id;
+    if (!selectedMeetingId || versionId == null) return;
+    setSpeakerSaving(true);
+    try {
+      await reassignSegmentSpeaker(selectedMeetingId, versionId, segmentId, speaker);
+      loadTranscript(selectedMeetingId, versionId);
+    } catch (err) { setError(`Failed to reassign speaker: ${String(err)}`); }
+    finally { setSpeakerSaving(false); }
   };
 
   const saveSpeaker = async () => {
@@ -706,6 +718,13 @@ function App() {
                               <button type="button" disabled={segmentSaving} onClick={() => setEditingSegment(null)}>Cancel</button>
                             </form>
                           ) : <p className="orca-segment-text">{t.text}</p>}
+                          {segment && transcriptDetail && new Set(transcriptDetail.segments.filter((item) => item.source === segment.source).map((item) => item.speaker)).size > 1 && (
+                            <label>Assign speaker
+                              <select aria-label={`Assign speaker for segment at ${formatTime(segment.start_ms)}`} value={segment.speaker} disabled={speakerSaving} onChange={(event) => void reassignSpeaker(segment.id, event.target.value)}>
+                                {[...new Set(transcriptDetail.segments.filter((item) => item.source === segment.source).map((item) => item.speaker))].map((speaker) => <option key={speaker} value={speaker}>{speaker}</option>)}
+                              </select>
+                            </label>
+                          )}
                           {segment && <div>
                             {speakerEdit?.source === segment.source && speakerEdit.name === segment.speaker && transcriptDetail?.segments.findIndex((item) => item.source === segment.source && item.speaker === segment.speaker) === index ? (
                               <form onSubmit={(event) => { event.preventDefault(); void saveSpeaker(); }}>
