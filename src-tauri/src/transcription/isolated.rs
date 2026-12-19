@@ -124,6 +124,7 @@ pub(super) fn run_worker(
     drop(job);
     let output = std::fs::read(&result_path);
     let _ = std::fs::remove_file(&result_path);
+    let _ = std::fs::remove_file(result_path.with_extension("tmp"));
     if let Ok(bytes) = output {
         let result: Outcome = serde_json::from_slice(&bytes).context("invalid worker result")?;
         if let Some(error) = result.error { anyhow::bail!("{error}"); }
@@ -155,8 +156,10 @@ fn worker_main() -> Result<()> {
     let root = request.data_root.clone();
     let id = request.job_id;
     let watcher = std::thread::spawn(move || {
+        let mut database = None;
         while !watched.load(Ordering::SeqCst) {
-            if Database::open(&root).and_then(|db| db.job_cancellation_requested(id)).unwrap_or(false) {
+            if database.is_none() { database = Database::open(&root).ok(); }
+            if database.as_ref().is_some_and(|db| db.job_cancellation_requested(id).unwrap_or(false)) {
                 watched_token.cancel();
                 break;
             }
@@ -174,9 +177,12 @@ fn worker_main() -> Result<()> {
         Err(error) => Outcome { version_id: None, warning: None, error: Some(format!("{error:#}")) },
     };
     let bytes = serde_json::to_vec(&outcome)?;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&envelope.result_path)?;
+    let temporary = envelope.result_path.with_extension("tmp");
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary, &envelope.result_path)?;
     Ok(())
 }
 

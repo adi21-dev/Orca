@@ -554,6 +554,26 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_identity_changes_when_recording_or_model_changes() {
+        use std::collections::HashMap;
+        let root = std::env::temp_dir().join(format!("orca-identity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("root");
+        let audio = root.join("recording.wav");
+        let model_path = root.join("model.gguf");
+        std::fs::write(&audio, b"audio one").expect("audio");
+        std::fs::write(&model_path, b"model one").expect("model");
+        let model = crate::models_catalog::ResolvedModel { path: model_path.clone(), info: crate::models::ModelInfoDto { id: "model".into(), name: "model".into(), file_name: "model.gguf".into(), size_bytes: 9, is_bundled: false, roles: vec!["asr".into()], max_speakers: None } };
+        let sources = HashMap::from([("microphone".to_string(), audio.clone())]);
+        let original = super::recording_identity(&sources, &model, None, None).expect("identity");
+        std::fs::write(&audio, b"audio two").expect("changed audio");
+        assert_ne!(original, super::recording_identity(&sources, &model, None, None).expect("changed"));
+        std::fs::write(&audio, b"audio one").expect("restore audio");
+        std::fs::write(&model_path, b"model two").expect("changed model");
+        assert_ne!(original, super::recording_identity(&sources, &model, None, None).expect("changed"));
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
     fn completed_chunk_is_reused_after_interruption() {
         use std::collections::HashMap;
         let root = std::env::temp_dir().join(format!("orca-chunk-resume-{}", uuid::Uuid::new_v4()));
@@ -630,6 +650,19 @@ mod tests {
 mod lease_tests {
     use super::{lease_file, recover_abandoned};
     use crate::storage::Database;
+
+    #[test]
+    fn exclusive_queue_lease_prevents_a_second_worker() {
+        let root = std::env::temp_dir().join(format!("orca-queue-lease-{}", uuid::Uuid::new_v4()));
+        let first = lease_file(&root).expect("first lease");
+        let second = lease_file(&root).expect("second lease");
+        fs2::FileExt::try_lock_exclusive(&first).expect("first lock");
+        assert!(fs2::FileExt::try_lock_exclusive(&second).is_err());
+        drop(first);
+        fs2::FileExt::try_lock_exclusive(&second).expect("second lock after release");
+        drop(second);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
 
     #[test]
     fn active_process_lease_protects_running_jobs_from_recovery() {
