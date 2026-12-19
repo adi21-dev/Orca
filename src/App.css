@@ -1105,3 +1105,6 @@ input:focus-visible {
 
 .orca-recording-player { padding: 16px; margin-bottom: 16px; }
 .orca-recording-player audio { display: block; width: 100%; margin-top: 12px; }
+
+.orca-segment-seek { border: 0; padding: 0; background: none; color: inherit; text-decoration: underline; cursor: pointer; font: inherit; }
+.orca-segment-seek:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }

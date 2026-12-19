@@ -1,7 +1,7 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import StorageSettingsPanel from "./StorageSettingsPanel";
 import MeetingsList from "./MeetingsList";
-import RecordingPlayer from "./RecordingPlayer";
+import RecordingPlayer, { type RecordingPlayerHandle } from "./RecordingPlayer";
 import MeetingNotes from "./MeetingNotes";
 import RetranscribeModal from "./RetranscribeModal";
 import {
@@ -49,6 +49,7 @@ function speakerInitials(speaker: string): string {
 }
 
 function App() {
+  const playerRef = useRef<RecordingPlayerHandle>(null);
   const [activeView, setActiveView] = useState<ActiveView>("studio");
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -520,7 +521,7 @@ function App() {
             )}
 
             {/* Transcript Card */}
-            {selectedMeeting && !isRecording && <RecordingPlayer key={selectedMeeting.meeting_id} meeting={selectedMeeting} />}
+            {selectedMeeting && !isRecording && <RecordingPlayer key={selectedMeeting.meeting_id} meeting={selectedMeeting} playerRef={playerRef} />}
             <section className="orca-card" aria-label="Transcript workspace">
               <div className="orca-card-header">
                 <div className="orca-card-title-group">
@@ -614,7 +615,9 @@ function App() {
                         <div className="orca-segment-content">
                           <div className="orca-segment-meta">
                             <span>
-                              [{formatTime(t.time_ms)}] {t.speaker} (
+                              {selectedMeeting && !isRecording && (t.source === "microphone" || t.source === "system") ? (
+                                <button type="button" className="orca-segment-seek" onClick={() => playerRef.current?.seek(t.source as "microphone" | "system", t.time_ms)} aria-label={`Seek to ${formatTime(t.time_ms)} in ${t.source} audio`}>[{formatTime(t.time_ms)}]</button>
+                              ) : `[${formatTime(t.time_ms)}]`} {t.speaker} (
                               {isMic ? "Microphone" : "System Audio"})
                             </span>
                           </div>

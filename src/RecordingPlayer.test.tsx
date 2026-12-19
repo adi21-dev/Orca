@@ -1,0 +1,22 @@
+import { createRef } from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import RecordingPlayer, { type RecordingPlayerHandle } from "./RecordingPlayer";
+import { recordingPlaybackPath, type MeetingSummaryDto } from "./api/recorder";
+
+vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (path: string) => path }));
+vi.mock("./api/recorder", () => ({ recordingPlaybackPath: vi.fn(async (_id: string, source: string) => `/${source}.flac`) }));
+afterEach(cleanup);
+
+it("switches sources and applies the requested seek when metadata loads", async () => {
+  const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: "mic.flac", system_recording: "system.flac", audio_codec: "flac", total_size_bytes: 0, active_version_id: null, version_count: 0 };
+  const playerRef = createRef<RecordingPlayerHandle>();
+  render(<RecordingPlayer meeting={meeting} playerRef={playerRef} />);
+  await screen.findByLabelText("Recording audio");
+  act(() => playerRef.current?.seek("system", 5000));
+  await waitFor(() => expect(recordingPlaybackPath).toHaveBeenCalledWith("m", "system"));
+  const audio = await screen.findByLabelText("Recording audio") as HTMLAudioElement;
+  fireEvent.loadedMetadata(audio);
+  expect(audio.currentTime).toBe(5);
+  expect(screen.getByLabelText("Audio source")).toHaveValue("system");
+});
