@@ -493,6 +493,11 @@ pub(crate) fn run_pipeline(
 
     tracing::debug!("finalizing WAV files");
 
+    // Include the final partial transcription chunk in the recorded duration.
+    let duration_ms = duration_ms_for_samples(
+        mic_writer.duration().max(sys_writer.duration()) as usize,
+        TARGET_SAMPLE_RATE as u32,
+    );
     let mic_finalize_result = mic_writer.finalize();
     let sys_finalize_result = sys_writer.finalize();
 
@@ -554,7 +559,6 @@ pub(crate) fn run_pipeline(
                 }
             }
         }
-        let duration_ms = mic_state.time_ms.max(sys_state.time_ms);
         meetings::update_status(&storage_paths, &meeting_id, "interrupted", Some(duration_ms));
         return Err(LowDiskStop.into());
     }
@@ -631,8 +635,6 @@ pub(crate) fn run_pipeline(
     } else {
         tracing::warn!("failed to open database for post-recording compression update");
     }
-
-    let duration_ms = mic_state.time_ms.max(sys_state.time_ms);
 
     meetings::update_status(&storage_paths, &meeting_id, "completed", Some(duration_ms));
 
@@ -711,6 +713,7 @@ mod tests {
     fn calculates_duration_without_float_rounding() {
         assert_eq!(duration_ms_for_samples(16_000, 16_000), 1000);
         assert_eq!(duration_ms_for_samples(8_000, 16_000), 500);
+        assert_eq!(duration_ms_for_samples(16_000 * 60 * 60 * 4 + 12_000, 16_000), 14_400_750);
     }
 }
 
