@@ -1,12 +1,16 @@
 use crate::errors::{CommandError, ErrorCode};
 use crate::meetings;
-use crate::models::{AudioDevice, MeetingSummaryDto};
+use crate::models::{
+    AudioDevice, MeetingSummaryDto, ModelInfoDto, RetranscribeRequestDto, TranscriptDetailDto,
+};
+use crate::models_catalog;
 use crate::storage::Database;
 use crate::storage_settings::{
     StorageLocationValidationDto, StorageManager, StorageMigrationMode,
     StorageMigrationProgressDto, StorageMigrationStateDto, StorageSettingsDto,
     validate_storage_location,
 };
+use crate::transcription::retranscribe::{self, RetranscriptionManager};
 use tauri::Emitter;
 
 #[cfg(test)]
@@ -225,6 +229,71 @@ pub(crate) fn list_meetings(
     database
         .meeting_summaries()
         .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meetings", error))
+}
+
+#[tauri::command]
+pub(crate) fn list_models(
+    app: tauri::AppHandle,
+) -> std::result::Result<Vec<ModelInfoDto>, CommandError> {
+    models_catalog::list_models(&app)
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_models", error))
+}
+
+#[tauri::command]
+pub(crate) fn get_meeting_transcript(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    version_id: Option<i64>,
+) -> std::result::Result<TranscriptDetailDto, CommandError> {
+    let paths = storage.paths().map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "get_meeting_transcript", error)
+    })?;
+    let database = Database::open(&paths.data_root).map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "get_meeting_transcript", error)
+    })?;
+    database
+        .get_meeting_transcript(&meeting_id, version_id)
+        .map_err(|error| {
+            CommandError::from_error(ErrorCode::Storage, "get_meeting_transcript", error)
+        })
+}
+
+#[tauri::command]
+pub(crate) fn set_active_transcript_version(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    version_id: i64,
+) -> std::result::Result<(), CommandError> {
+    let paths = storage.paths().map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "set_active_transcript_version", error)
+    })?;
+    let database = Database::open(&paths.data_root).map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "set_active_transcript_version", error)
+    })?;
+    database
+        .set_active_transcript_version(&meeting_id, version_id)
+        .map_err(|error| {
+            CommandError::from_error(ErrorCode::Storage, "set_active_transcript_version", error)
+        })
+}
+
+#[tauri::command]
+pub(crate) fn start_retranscription(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, RetranscriptionManager>,
+    request: RetranscribeRequestDto,
+) -> std::result::Result<i64, CommandError> {
+    retranscribe::start(app, manager.inner().clone(), request).map_err(|error| {
+        CommandError::from_error(ErrorCode::Recording, "start_retranscription", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) fn cancel_retranscription(
+    manager: tauri::State<'_, RetranscriptionManager>,
+    job_id: i64,
+) -> std::result::Result<bool, CommandError> {
+    Ok(manager.cancel(job_id))
 }
 
 #[tauri::command]

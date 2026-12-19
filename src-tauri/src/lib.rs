@@ -3,6 +3,7 @@ mod commands;
 mod errors;
 mod meetings;
 mod models;
+mod models_catalog;
 mod pipeline;
 mod state;
 mod storage;
@@ -10,12 +11,15 @@ mod storage_settings;
 mod transcription;
 
 use commands::{
-    check_storage_location, confirm_storage_move_cleanup, get_audio_devices,
-    get_storage_migration_state, get_storage_settings, list_meetings, migrate_storage,
-    pause_recording, resume_recording, save_storage_settings, start_recording, stop_recording,
+    cancel_retranscription, check_storage_location, confirm_storage_move_cleanup,
+    get_audio_devices, get_meeting_transcript, get_storage_migration_state, get_storage_settings,
+    list_meetings, list_models, migrate_storage, pause_recording, resume_recording,
+    save_storage_settings, set_active_transcript_version, start_recording, start_retranscription,
+    stop_recording,
 };
 use state::RecorderState;
 use storage_settings::StorageManager;
+use transcription::retranscribe::RetranscriptionManager;
 use tauri::{Manager, RunEvent};
 // TAURI APPLICATION ENTRY POINT
 // --------------------------------------------------
@@ -26,6 +30,7 @@ pub fn run() {
 
     let result = tauri::Builder::default()
         .manage(RecorderState::new())
+        .manage(RetranscriptionManager::new())
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
             let data_dir = app.path().app_data_dir()?;
@@ -59,6 +64,11 @@ pub fn run() {
             resume_recording,
             get_storage_settings,
             list_meetings,
+            list_models,
+            get_meeting_transcript,
+            set_active_transcript_version,
+            start_retranscription,
+            cancel_retranscription,
             save_storage_settings,
             check_storage_location,
             get_storage_migration_state,

@@ -1,0 +1,500 @@
+use crate::audio::codec;
+use crate::models::{NewSegment, RetranscribeRequestDto, RetranscriptionProgressDto};
+use crate::models_catalog;
+use crate::storage::Database;
+use crate::storage_settings::StorageManager;
+use anyhow::{Context, Result};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tauri::{Emitter, Manager};
+use transcribe_cpp::{CancelToken, DiarizeOptions, Model, Role, RunOptions, SpeakerSegment};
+
+const SAMPLE_RATE: usize = 16_000;
+const CHUNK_SECONDS: usize = 30;
+const CHUNK_SAMPLES: usize = SAMPLE_RATE * CHUNK_SECONDS;
+const SILENCE_RMS_THRESHOLD: f32 = 0.001;
+
+#[derive(Clone, Default)]
+pub(crate) struct RetranscriptionManager {
+    tokens: Arc<Mutex<HashMap<i64, CancelToken>>>,
+}
+
+impl RetranscriptionManager {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn register(&self, job_id: i64, token: CancelToken) {
+        if let Ok(mut guard) = self.tokens.lock() {
+            guard.insert(job_id, token);
+        }
+    }
+
+    pub(crate) fn cancel(&self, job_id: i64) -> bool {
+        let Ok(guard) = self.tokens.lock() else {
+            return false;
+        };
+        if let Some(token) = guard.get(&job_id) {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn remove(&self, job_id: i64) {
+        if let Ok(mut guard) = self.tokens.lock() {
+            guard.remove(&job_id);
+        }
+    }
+}
+
+pub(crate) fn start(
+    app: tauri::AppHandle,
+    manager: RetranscriptionManager,
+    request: RetranscribeRequestDto,
+) -> Result<i64> {
+    let storage = app.state::<StorageManager>().inner().clone();
+    let paths = storage.paths()?;
+    let db = Database::open(&paths.data_root)?;
+
+    // Validate audio files exist before creating a job.
+    let source_paths = db.get_recording_source_paths(&request.meeting_id)?;
+    let has_mic = source_paths.get("microphone").is_some_and(|p| p.is_file());
+    let has_sys = source_paths.get("system").is_some_and(|p| p.is_file());
+    if !has_mic && !has_sys {
+        anyhow::bail!("no recording audio files found for this meeting");
+    }
+
+    // Validate selected ASR model (and optional diarization model).
+    let asr_model = models_catalog::resolve_model_by_id(&app, &request.asr_model_id)?;
+    let diarizer_model = match request.diarization_model_id.as_deref() {
+        Some(id) if !id.trim().is_empty() => Some(models_catalog::resolve_model_by_id(&app, id)?),
+        _ => None,
+    };
+
+    let job_id = db.create_job(&request.meeting_id, "retranscribe")?;
+    let cancel_token = CancelToken::new();
+    manager.register(job_id, cancel_token.clone());
+
+    let app_handle = app.clone();
+    let manager_clone = manager.clone();
+    let data_root = paths.data_root.clone();
+    let meeting_id = request.meeting_id.clone();
+
+    std::thread::spawn(move || {
+        let result = run_job(
+            &app_handle,
+            &data_root,
+            job_id,
+            &meeting_id,
+            &source_paths,
+            &asr_model,
+            diarizer_model.as_ref(),
+            request.num_speakers,
+            &cancel_token,
+        );
+
+        manager_clone.remove(job_id);
+
+        match result {
+            Ok((version_id, warning)) => {
+                emit_progress(
+                    &app_handle,
+                    job_id,
+                    &meeting_id,
+                    "completed",
+                    1.0,
+                    Some(version_id),
+                    warning,
+                    None,
+                );
+            }
+            Err(error) => {
+                let is_cancelled = cancel_token.is_cancelled();
+                let (phase, status) = if is_cancelled {
+                    ("cancelled", "cancelled")
+                } else {
+                    ("failed", "failed")
+                };
+                let message = error.to_string();
+                if let Ok(db) = Database::open(&data_root) {
+                    let _ = db.finish_job_error(job_id, status, &message);
+                }
+                tracing::warn!(job_id, meeting_id = %meeting_id, status, error = %message, "re-transcription did not complete");
+                emit_progress(
+                    &app_handle,
+                    job_id,
+                    &meeting_id,
+                    phase,
+                    0.0,
+                    None,
+                    None,
+                    Some(message),
+                );
+            }
+        }
+    });
+
+    Ok(job_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_job(
+    app: &tauri::AppHandle,
+    data_root: &std::path::Path,
+    job_id: i64,
+    meeting_id: &str,
+    source_paths: &HashMap<String, std::path::PathBuf>,
+    asr_model_resolved: &models_catalog::ResolvedModel,
+    diarizer_model_resolved: Option<&models_catalog::ResolvedModel>,
+    num_speakers: Option<u32>,
+    cancel_token: &CancelToken,
+) -> Result<(i64, Option<String>)> {
+    let mut warnings: Vec<String> = Vec::new();
+    let db = Database::open(data_root)?;
+
+    check_cancelled(cancel_token)?;
+    emit_progress(app, job_id, meeting_id, "decoding_audio", 0.05, None, None, None);
+
+    let mic_pcm = match source_paths.get("microphone").filter(|p| p.is_file()) {
+        Some(path) => Some(codec::load_audio_pcm_16k(path)?),
+        None => None,
+    };
+    let sys_pcm = match source_paths.get("system").filter(|p| p.is_file()) {
+        Some(path) => Some(codec::load_audio_pcm_16k(path)?),
+        None => None,
+    };
+
+    check_cancelled(cancel_token)?;
+
+    // Run diarization on system audio when requested (>1 or Auto) and a diarizer model is selected.
+    let mut speaker_turns: Vec<SpeakerSegment> = Vec::new();
+    let mut detected_speakers: Option<u32> = None;
+
+    if let Some(sys_audio) = sys_pcm.as_deref() {
+        if num_speakers == Some(1) {
+            detected_speakers = Some(1);
+        } else if let Some(diarizer_resolved) = diarizer_model_resolved {
+            emit_progress(app, job_id, meeting_id, "diarizing", 0.15, None, None, None);
+            let _ = db.update_job_progress(job_id, 0.15);
+
+            let d_model = Model::load(&diarizer_resolved.path).with_context(|| {
+                format!(
+                    "failed to load diarization model {}",
+                    diarizer_resolved.info.file_name
+                )
+            })?;
+            if !d_model.roles().contains(Role::Diarize) {
+                warnings.push(format!(
+                    "Selected diarization model '{}' does not support speaker diarization; using source labels.",
+                    diarizer_resolved.info.name
+                ));
+            } else {
+                if let (Some(requested), Ok(info)) = (num_speakers, d_model.diarize_info())
+                    && info.max_speakers > 0
+                    && requested > info.max_speakers as u32
+                {
+                    warnings.push(format!(
+                        "Requested {requested} speakers, but '{}' supports up to {} speakers.",
+                        diarizer_resolved.info.name, info.max_speakers
+                    ));
+                }
+
+                let mut d_session = d_model.diarize_session()?;
+                d_session.set_cancel_token(cancel_token);
+                let raw_turns = d_session.run(sys_audio, &DiarizeOptions::default())?;
+                check_cancelled(cancel_token)?;
+
+                let (normalized, count) = reconcile_speaker_count(raw_turns, num_speakers);
+                speaker_turns = normalized;
+                detected_speakers = Some(count);
+            }
+        } else {
+            warnings.push(
+                "No diarization model selected. Remote audio was labeled as 'Remote'. Add a diarization .gguf model (e.g. Sortformer) to your models folder to separate multiple remote speakers."
+                    .to_string(),
+            );
+        }
+    }
+
+    check_cancelled(cancel_token)?;
+    emit_progress(app, job_id, meeting_id, "loading_model", 0.30, None, None, None);
+    let _ = db.update_job_progress(job_id, 0.30);
+
+    let asr_model = Model::load(&asr_model_resolved.path).with_context(|| {
+        format!(
+            "failed to load ASR model {}",
+            asr_model_resolved.info.file_name
+        )
+    })?;
+    let mut session = asr_model.session()?;
+    session.set_cancel_token(cancel_token);
+    let run_options = RunOptions::default();
+
+    let mic_chunks = mic_pcm.as_deref().map_or(0, |p| p.len().div_ceil(CHUNK_SAMPLES));
+    let sys_chunks = sys_pcm.as_deref().map_or(0, |p| p.len().div_ceil(CHUNK_SAMPLES));
+    let total_chunks = (mic_chunks + sys_chunks).max(1);
+    let mut completed_chunks = 0usize;
+    let mut segments: Vec<NewSegment> = Vec::new();
+
+    if let Some(mic_audio) = mic_pcm.as_deref() {
+        for (idx, chunk) in mic_audio.chunks(CHUNK_SAMPLES).enumerate() {
+            check_cancelled(cancel_token)?;
+            let start_ms = ((idx * CHUNK_SAMPLES) as u64 * 1000) / SAMPLE_RATE as u64;
+            let end_ms = (((idx * CHUNK_SAMPLES) + chunk.len()) as u64 * 1000) / SAMPLE_RATE as u64;
+            if let Some(text) = transcribe_chunk(&mut session, chunk, &run_options)? {
+                segments.push(NewSegment {
+                    source: "microphone".to_string(),
+                    speaker_label: "You".to_string(),
+                    start_ms,
+                    end_ms,
+                    text,
+                });
+            }
+            completed_chunks += 1;
+            let progress = 0.35 + (completed_chunks as f32 / total_chunks as f32) * 0.55;
+            emit_progress(app, job_id, meeting_id, "transcribing", progress, None, None, None);
+            let _ = db.update_job_progress(job_id, progress);
+        }
+    }
+
+    if let Some(sys_audio) = sys_pcm.as_deref() {
+        for (idx, chunk) in sys_audio.chunks(CHUNK_SAMPLES).enumerate() {
+            check_cancelled(cancel_token)?;
+            let start_ms = ((idx * CHUNK_SAMPLES) as u64 * 1000) / SAMPLE_RATE as u64;
+            let end_ms = (((idx * CHUNK_SAMPLES) + chunk.len()) as u64 * 1000) / SAMPLE_RATE as u64;
+            if let Some(text) = transcribe_chunk(&mut session, chunk, &run_options)? {
+                let speaker_label = if num_speakers == Some(1) {
+                    "Remote 1".to_string()
+                } else if !speaker_turns.is_empty() {
+                    assign_speaker_for_window(start_ms, end_ms, &speaker_turns)
+                } else {
+                    "Remote".to_string()
+                };
+                segments.push(NewSegment {
+                    source: "system".to_string(),
+                    speaker_label,
+                    start_ms,
+                    end_ms,
+                    text,
+                });
+            }
+            completed_chunks += 1;
+            let progress = 0.35 + (completed_chunks as f32 / total_chunks as f32) * 0.55;
+            emit_progress(app, job_id, meeting_id, "transcribing", progress, None, None, None);
+            let _ = db.update_job_progress(job_id, progress);
+        }
+    }
+
+    segments.sort_by_key(|s| (s.start_ms, if s.source == "microphone" { 0 } else { 1 }));
+
+    emit_progress(app, job_id, meeting_id, "saving", 0.95, None, None, None);
+    let settings_json = serde_json::json!({
+        "asr_model_id": asr_model_resolved.info.id,
+        "diarization_model_id": diarizer_model_resolved.map(|m| m.info.id.as_str()),
+        "requested_speakers": num_speakers,
+        "detected_speakers": detected_speakers,
+    })
+    .to_string();
+
+    drop(db);
+    let mut db = Database::open(data_root)?;
+    let version_id = db.save_retranscription_result(
+        meeting_id,
+        job_id,
+        &asr_model_resolved.info.id,
+        &asr_model_resolved.info.name,
+        diarizer_model_resolved.map(|m| m.info.id.as_str()),
+        num_speakers,
+        detected_speakers,
+        &settings_json,
+        &segments,
+    )?;
+
+    let combined_warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join(" "))
+    };
+    Ok((version_id, combined_warning))
+}
+
+fn transcribe_chunk(
+    session: &mut transcribe_cpp::Session,
+    samples: &[f32],
+    options: &RunOptions,
+) -> Result<Option<String>> {
+    if samples.is_empty() {
+        return Ok(None);
+    }
+    let sum_sq: f32 = samples.iter().map(|x| x * x).sum();
+    let rms = (sum_sq / samples.len() as f32).sqrt();
+    if rms < SILENCE_RMS_THRESHOLD {
+        return Ok(None);
+    }
+    let result = session.run(samples, options)?;
+    let text = result.text.replace('\n', " ").trim().to_string();
+    if text.is_empty() || text == "[BLANK_AUDIO]" || text == "(silence)" {
+        return Ok(None);
+    }
+    Ok(Some(text))
+}
+
+fn check_cancelled(token: &CancelToken) -> Result<()> {
+    if token.is_cancelled() {
+        anyhow::bail!("re-transcription cancelled by user");
+    }
+    Ok(())
+}
+
+/// Maps raw diarizer speaker IDs to a contiguous `1..=K` range, merging the
+/// shortest-duration minor speakers into the dominant speaker when the user
+/// requests fewer speakers than detected.
+pub(crate) fn reconcile_speaker_count(
+    turns: Vec<SpeakerSegment>,
+    requested_speakers: Option<u32>,
+) -> (Vec<SpeakerSegment>, u32) {
+    if turns.is_empty() {
+        return (turns, 0);
+    }
+
+    let mut durations: HashMap<i32, i64> = HashMap::new();
+    for turn in &turns {
+        let dur = (turn.t1_ms - turn.t0_ms).max(0) as i64;
+        *durations.entry(turn.speaker_id).or_insert(0) += dur;
+    }
+
+    let mut ranked: Vec<(i32, i64)> = durations.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let keep_count = match requested_speakers {
+        Some(k) if k > 0 => (k as usize).min(ranked.len()),
+        _ => ranked.len(),
+    };
+
+    let mut remap: HashMap<i32, i32> = HashMap::new();
+    for (idx, (speaker_id, _)) in ranked.iter().enumerate() {
+        let target = if idx < keep_count {
+            (idx + 1) as i32
+        } else {
+            // Merge excess minor speaker into the dominant speaker (Remote 1).
+            1
+        };
+        remap.insert(*speaker_id, target);
+    }
+
+    let remapped: Vec<SpeakerSegment> = turns
+        .into_iter()
+        .map(|mut t| {
+            t.speaker_id = *remap.get(&t.speaker_id).unwrap_or(&1);
+            t
+        })
+        .collect();
+
+    (remapped, keep_count as u32)
+}
+
+pub(crate) fn assign_speaker_for_window(
+    start_ms: u64,
+    end_ms: u64,
+    turns: &[SpeakerSegment],
+) -> String {
+    let mut overlap_by_speaker: HashMap<i32, i64> = HashMap::new();
+    let s = start_ms as i64;
+    let e = end_ms as i64;
+
+    for turn in turns {
+        let overlap_start = s.max(turn.t0_ms as i64);
+        let overlap_end = e.min(turn.t1_ms as i64);
+        if overlap_end > overlap_start {
+            *overlap_by_speaker.entry(turn.speaker_id).or_insert(0) += overlap_end - overlap_start;
+        }
+    }
+
+    overlap_by_speaker
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(id, _)| format!("Remote {id}"))
+        .unwrap_or_else(|| "Remote".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_progress(
+    app: &tauri::AppHandle,
+    job_id: i64,
+    meeting_id: &str,
+    phase: &str,
+    progress: f32,
+    version_id: Option<i64>,
+    warning: Option<String>,
+    error: Option<String>,
+) {
+    let payload = RetranscriptionProgressDto {
+        job_id,
+        meeting_id: meeting_id.to_string(),
+        phase: phase.to_string(),
+        progress,
+        version_id,
+        warning,
+        error,
+    };
+    if let Err(err) = app.emit("retranscription-progress", payload) {
+        tracing::warn!(error = ?err, "failed to emit retranscription-progress event");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{assign_speaker_for_window, reconcile_speaker_count};
+    use transcribe_cpp::SpeakerSegment;
+
+    #[test]
+    fn assigns_speaker_with_greatest_overlap() {
+        let turns = vec![
+            SpeakerSegment {
+                speaker_id: 1,
+                t0_ms: 0,
+                t1_ms: 2_000,
+                p: 1.0,
+            },
+            SpeakerSegment {
+                speaker_id: 2,
+                t0_ms: 1_500,
+                t1_ms: 5_000,
+                p: 1.0,
+            },
+        ];
+        assert_eq!(assign_speaker_for_window(1_000, 5_000, &turns), "Remote 2");
+        assert_eq!(assign_speaker_for_window(0, 1_800, &turns), "Remote 1");
+        assert_eq!(assign_speaker_for_window(6_000, 8_000, &turns), "Remote");
+    }
+
+    #[test]
+    fn reconciles_detected_speakers_down_to_requested_limit() {
+        let turns = vec![
+            SpeakerSegment {
+                speaker_id: 10,
+                t0_ms: 0,
+                t1_ms: 5_000,
+                p: 1.0,
+            },
+            SpeakerSegment {
+                speaker_id: 20,
+                t0_ms: 5_000,
+                t1_ms: 8_000,
+                p: 1.0,
+            },
+            SpeakerSegment {
+                speaker_id: 30,
+                t0_ms: 8_000,
+                t1_ms: 8_500,
+                p: 1.0,
+            },
+        ];
+
+        let (remapped, count) = reconcile_speaker_count(turns, Some(2));
+        assert_eq!(count, 2);
+        assert!(remapped.iter().all(|t| t.speaker_id == 1 || t.speaker_id == 2));
+    }
+}
