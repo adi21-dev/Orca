@@ -263,6 +263,19 @@ pub(crate) fn search_meeting_content(storage: tauri::State<'_, StorageManager>, 
 }
 
 #[tauri::command]
+pub(crate) fn list_meeting_tags(storage: tauri::State<'_, StorageManager>) -> Result<Vec<(String, String)>, CommandError> {
+    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.list_meeting_tags() })().map_err(|e| CommandError::from_error(ErrorCode::Storage, "list_meeting_tags", e))
+}
+#[tauri::command]
+pub(crate) fn add_meeting_tag(storage: tauri::State<'_, StorageManager>, meeting_id: String, name: String) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.add_meeting_tag(&meeting_id, &name) })().map_err(|e| CommandError::from_error(ErrorCode::Storage, "add_meeting_tag", e))
+}
+#[tauri::command]
+pub(crate) fn remove_meeting_tag(storage: tauri::State<'_, StorageManager>, meeting_id: String, name: String) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.remove_meeting_tag(&meeting_id, &name) })().map_err(|e| CommandError::from_error(ErrorCode::Storage, "remove_meeting_tag", e))
+}
+
+#[tauri::command]
 pub(crate) fn list_models(
     app: tauri::AppHandle,
 ) -> std::result::Result<Vec<ModelInfoDto>, CommandError> {

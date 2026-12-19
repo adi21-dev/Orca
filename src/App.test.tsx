@@ -11,6 +11,9 @@ vi.mock("./api/recorder", () => ({
   resumeRecording: vi.fn(),
   subscribeToTranscripts: vi.fn(),
   listMeetings: vi.fn(),
+  listMeetingTags: vi.fn().mockResolvedValue([]),
+  addMeetingTag: vi.fn(),
+  removeMeetingTag: vi.fn(),
   searchMeetingContent: vi.fn().mockResolvedValue([]),
   getMeetingNotes: vi.fn().mockResolvedValue(""),
   saveMeetingNotes: vi.fn().mockResolvedValue(undefined),
@@ -48,7 +51,7 @@ const storageSettings: recorder.StorageSettingsDto = {
 };
 
 async function readyToRecord() {
-  await waitFor(() => expect(screen.getAllByRole("combobox")).toHaveLength(2));
+  await waitFor(() => expect(screen.getAllByRole("combobox").filter((element) => element.id !== "tag-filter")).toHaveLength(2));
 }
 
 async function startRecording() {
@@ -106,7 +109,7 @@ describe("App", () => {
   it("loads default devices and enables recording", async () => {
     render(<App />);
     await readyToRecord();
-    const selects = screen.getAllByRole("combobox");
+    const selects = screen.getAllByRole("combobox").filter((element) => element.id !== "tag-filter");
     expect(selects[0]).toHaveValue("mic-1");
     expect(selects[1]).toHaveValue("sys-1");
     expect(screen.getByRole("button", { name: /start recording/i })).toBeEnabled();

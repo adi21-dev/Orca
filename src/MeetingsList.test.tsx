@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import MeetingsList from "./MeetingsList";
-vi.mock("./api/recorder", () => ({ searchMeetingContent: vi.fn().mockResolvedValue([]) }));
+vi.mock("./api/recorder", () => ({ searchMeetingContent: vi.fn().mockResolvedValue([]), listMeetingTags: vi.fn().mockResolvedValue([]), addMeetingTag: vi.fn(), removeMeetingTag: vi.fn() }));
 import type { MeetingSummaryDto } from "./api/recorder";
 
 afterEach(cleanup);
@@ -18,7 +18,7 @@ it("filters meeting titles case-insensitively and restores the list when cleared
   expect(screen.getByText("Project Alpha")).toBeInTheDocument();
   expect(screen.queryByText("Weekly review")).not.toBeInTheDocument();
   fireEvent.change(search, { target: { value: "missing" } });
-  await waitFor(() => expect(screen.getByText("No meetings match your search.")).toBeInTheDocument());
+  await waitFor(() => expect(screen.getByText("No meetings match your search or tag filter.")).toBeInTheDocument());
   fireEvent.change(search, { target: { value: "" } });
   expect(screen.getByText("Weekly review")).toBeInTheDocument();
 });

@@ -185,6 +185,20 @@ export async function searchMeetingContent(query: string): Promise<[string, stri
   } catch (error) { return rethrow(error); }
 }
 
+export async function listMeetingTags(): Promise<[string, string][]> {
+  try {
+    const result: unknown = await invoke("list_meeting_tags");
+    if (!Array.isArray(result) || !result.every((row) => Array.isArray(row) && row.length === 2 && row.every((item) => typeof item === "string"))) throw new Error("Invalid tags response.");
+    return result as [string, string][];
+  } catch (error) { return rethrow(error); }
+}
+export async function addMeetingTag(meetingId: string, name: string): Promise<void> {
+  try { await invoke("add_meeting_tag", { meetingId, name }); } catch (error) { return rethrow(error); }
+}
+export async function removeMeetingTag(meetingId: string, name: string): Promise<void> {
+  try { await invoke("remove_meeting_tag", { meetingId, name }); } catch (error) { return rethrow(error); }
+}
+
 export async function listModels(): Promise<ModelInfoDto[]> {
   try {
     const result: unknown = await invoke("list_models");

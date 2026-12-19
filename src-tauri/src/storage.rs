@@ -166,6 +166,29 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    pub(crate) fn list_meeting_tags(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.connection.prepare("SELECT mt.meeting_id, t.name FROM meeting_tags mt JOIN tags t ON t.id = mt.tag_id JOIN meetings m ON m.id = mt.meeting_id WHERE m.deleted_at_ms IS NULL ORDER BY t.name COLLATE NOCASE")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub(crate) fn add_meeting_tag(&mut self, meeting_id: &str, name: &str) -> Result<()> {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty() && name.chars().count() <= 50, "Invalid tag name");
+        let tx = self.connection.transaction()?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM meetings WHERE id=?1 AND deleted_at_ms IS NULL)", [meeting_id], |row| row.get(0))?;
+        anyhow::ensure!(exists, "Meeting not found");
+        tx.execute("INSERT INTO tags(name) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM tags WHERE name = ?1 COLLATE NOCASE)", [name])?;
+        tx.execute("INSERT OR IGNORE INTO meeting_tags(meeting_id, tag_id) SELECT ?1, id FROM tags WHERE name = ?2 COLLATE NOCASE LIMIT 1", params![meeting_id, name])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_meeting_tag(&self, meeting_id: &str, name: &str) -> Result<()> {
+        self.connection.execute("DELETE FROM meeting_tags WHERE meeting_id=?1 AND tag_id IN (SELECT id FROM tags WHERE name=?2)", params![meeting_id, name])?;
+        Ok(())
+    }
+
     pub(crate) fn meeting_summaries(&self) -> Result<Vec<MeetingSummaryDto>> {
         let mut statement = self.connection.prepare(
             "SELECT id, title, start_time_ms, duration_ms, status, active_version_id,
