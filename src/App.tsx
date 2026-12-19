@@ -180,7 +180,10 @@ function App() {
 
     subscribeToRecoveredRecordings(() => {
       if (!isUnmounted) refreshMeetings();
-    }).then((stopListening) => { if (isUnmounted) stopListening(); else unlistenRecovery = stopListening; })
+    }).then((stopListening) => {
+      if (isUnmounted) stopListening();
+      else { unlistenRecovery = stopListening; refreshMeetings(); }
+    })
       .catch(() => {});
 
     subscribeToSleepStop(() => {

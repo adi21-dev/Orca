@@ -51,12 +51,6 @@ pub fn run() {
                         if let Err(error) = transcription::retranscribe::recover_abandoned(&paths.data_root, &database) {
                             tracing::warn!(%error, "failed to recover abandoned jobs");
                         }
-                        if let Err(error) = meetings::recover_abandoned(&paths, &database, current_time_ms()) {
-                            tracing::warn!(error = %error, "failed to mark interrupted recordings");
-                        }
-                        if let Err(error) = meetings::recover_recording_audio(&paths, &database) {
-                            tracing::warn!(error = %error, "failed to recover interrupted audio");
-                        }
                     }
                     Err(error) => {
                         tracing::error!(error = %error, "failed to open configured storage");
@@ -69,7 +63,6 @@ pub fn run() {
             // still flushing during startup. Never hold up the UI or a migration.
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(31));
                 let result = (|| -> anyhow::Result<usize> {
                     let storage = handle.state::<StorageManager>();
                     let _guard = storage.begin_recording()?;
@@ -84,6 +77,7 @@ pub fn run() {
                     Err(error) => tracing::debug!(%error, "recording recovery check deferred"),
                     _ => {}
                 }
+                std::thread::sleep(std::time::Duration::from_secs(31));
             });
             Ok(())
         })
