@@ -159,6 +159,11 @@ export async function listMeetings(): Promise<MeetingSummaryDto[]> {
   } catch (error) { return rethrow(error); }
 }
 
+export async function renameMeeting(meetingId: string, title: string): Promise<void> {
+  try { await invoke("rename_meeting", { meetingId, title }); }
+  catch (error) { return rethrow(error); }
+}
+
 export async function listModels(): Promise<ModelInfoDto[]> {
   try {
     const result: unknown = await invoke("list_models");

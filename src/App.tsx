@@ -21,6 +21,7 @@ import {
   listMeetings,
   pauseRecording,
   resumeRecording,
+  renameMeeting,
   setActiveTranscriptVersion,
   startRecording,
   stopRecording,
@@ -47,6 +48,9 @@ function speakerInitials(speaker: string): string {
 
 function App() {
   const [activeView, setActiveView] = useState<ActiveView>("studio");
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [savingTitle, setSavingTitle] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
@@ -189,9 +193,26 @@ function App() {
 
   const handleSelectMeeting = (meetingId: string) => {
     setActiveView("studio");
+    setEditingTitle(false);
     setSelectedMeetingId(meetingId);
     setNotice(null);
     loadTranscript(meetingId);
+  };
+
+  const handleRename = async () => {
+    const title = titleDraft.trim();
+    if (!selectedMeetingId || !title || title.length > 200) {
+      setError("Enter a meeting title of 1 to 200 characters.");
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      await renameMeeting(selectedMeetingId, title);
+      setMeetings((items) => items.map((item) => item.meeting_id === selectedMeetingId ? { ...item, title } : item));
+      setEditingTitle(false);
+      setError(null);
+    } catch (err) { setError(`Failed to rename meeting: ${String(err)}`); }
+    finally { setSavingTitle(false); }
   };
 
   const handleSelectVersion = async (versionId: number) => {
@@ -335,6 +356,20 @@ function App() {
           </button>
         </nav>
 
+        {selectedMeeting && !isRecording && (
+          <div className="orca-meeting-rename">
+            {editingTitle ? (
+              <form onSubmit={(event) => { event.preventDefault(); void handleRename(); }}>
+                <label htmlFor="meeting-title">Meeting title</label>
+                <input id="meeting-title" value={titleDraft} maxLength={200} onChange={(event) => setTitleDraft(event.target.value)} autoFocus disabled={savingTitle} />
+                <button type="submit" disabled={savingTitle || !titleDraft.trim()}>Save</button>
+                <button type="button" disabled={savingTitle} onClick={() => setEditingTitle(false)}>Cancel</button>
+              </form>
+            ) : (
+              <button type="button" className="orca-btn orca-btn-sm" onClick={() => { setTitleDraft(selectedMeeting.title); setEditingTitle(true); }}>Rename meeting</button>
+            )}
+          </div>
+        )}
         <MeetingsList
           meetings={meetings}
           selectedMeetingId={selectedMeetingId}

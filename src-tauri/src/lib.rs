@@ -13,14 +13,14 @@ mod transcription;
 use commands::{
     cancel_retranscription, check_storage_location, confirm_storage_move_cleanup,
     get_audio_devices, get_meeting_transcript, get_storage_migration_state, get_storage_settings,
-    list_meetings, list_models, migrate_storage, pause_recording, resume_recording,
+    list_meetings, list_models, migrate_storage, pause_recording, rename_meeting, resume_recording,
     save_storage_settings, set_active_transcript_version, start_recording, start_retranscription,
     stop_recording,
 };
 use state::RecorderState;
 use storage_settings::StorageManager;
-use transcription::retranscribe::RetranscriptionManager;
 use tauri::{Manager, RunEvent};
+use transcription::retranscribe::RetranscriptionManager;
 // TAURI APPLICATION ENTRY POINT
 // --------------------------------------------------
 
@@ -64,6 +64,7 @@ pub fn run() {
             resume_recording,
             get_storage_settings,
             list_meetings,
+            rename_meeting,
             list_models,
             get_meeting_transcript,
             set_active_transcript_version,

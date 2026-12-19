@@ -129,6 +129,20 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn rename_meeting(&self, meeting_id: &str, title: &str) -> Result<()> {
+        let title = title.trim();
+        anyhow::ensure!(
+            !title.is_empty() && title.chars().count() <= 200,
+            "Invalid meeting title"
+        );
+        let changed = self.connection.execute(
+            "UPDATE meetings SET title = ?1 WHERE id = ?2",
+            rusqlite::params![title, meeting_id],
+        )?;
+        anyhow::ensure!(changed == 1, "Meeting not found");
+        Ok(())
+    }
+
     pub(crate) fn meeting_summaries(&self) -> Result<Vec<MeetingSummaryDto>> {
         let mut statement = self.connection.prepare(
             "SELECT id, title, start_time_ms, duration_ms, status, active_version_id,
@@ -327,7 +341,9 @@ impl Database {
             |row| row.get(0),
         )?;
         if !exists {
-            anyhow::bail!("transcript version {version_id} does not belong to meeting {meeting_id}");
+            anyhow::bail!(
+                "transcript version {version_id} does not belong to meeting {meeting_id}"
+            );
         }
         self.connection.execute(
             "UPDATE meetings SET active_version_id=?2 WHERE id=?1",
@@ -400,8 +416,7 @@ impl Database {
         let selected_version = requested_version_id
             .and_then(|vid| versions.iter().find(|v| v.id == vid).cloned())
             .or_else(|| {
-                active_version_id
-                    .and_then(|vid| versions.iter().find(|v| v.id == vid).cloned())
+                active_version_id.and_then(|vid| versions.iter().find(|v| v.id == vid).cloned())
             })
             .or_else(|| versions.first().cloned());
 

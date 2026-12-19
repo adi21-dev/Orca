@@ -232,6 +232,19 @@ pub(crate) fn list_meetings(
 }
 
 #[tauri::command]
+pub(crate) fn rename_meeting(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    title: String,
+) -> Result<(), CommandError> {
+    let result = (|| -> anyhow::Result<()> {
+        let paths = storage.paths()?;
+        Database::open(&paths.data_root)?.rename_meeting(&meeting_id, &title)
+    })();
+    result.map_err(|error| CommandError::from_error(ErrorCode::Storage, "rename_meeting", error))
+}
+
+#[tauri::command]
 pub(crate) fn list_models(
     app: tauri::AppHandle,
 ) -> std::result::Result<Vec<ModelInfoDto>, CommandError> {
