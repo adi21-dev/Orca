@@ -114,7 +114,7 @@ export default function MeetingsList({
       </select>
       {selectedMeetingId && <div className="orca-meeting-tags">
         <span className="orca-label">Tags for selected meeting</span>
-        {selectedTags.map((tag) => <button type="button" className="orca-badge" key={tag[1]} disabled={tagBusy || disabled} onClick={() => void changeTag("remove", tag[1])} aria-label={`Remove tag ${tag[1]}`}>{tag[1]} ×</button>)}
+        {selectedTags.map((tag) => <button type="button" className="orca-badge" key={tag[1]} disabled={tagBusy || disabled} onClick={() => void changeTag("remove", tag[1])} aria-label={`Remove tag ${tag[1]}`}>{tag[1]} Ã—</button>)}
         <form onSubmit={(event) => { event.preventDefault(); if (tagDraft.trim()) void changeTag("add", tagDraft.trim()); }}>
           <input className="orca-input" aria-label="New tag" placeholder="Add a tag" list="existing-tags" maxLength={50} value={tagDraft} onChange={(event) => setTagDraft(event.target.value)} disabled={tagBusy || disabled} />
           <datalist id="existing-tags">{tagNames.map((name) => <option key={name} value={name} />)}</datalist>
@@ -123,7 +123,7 @@ export default function MeetingsList({
       </div>}
       {tagError && <div role="alert">{tagError}</div>}
       {searchError && <div role="alert">Unable to search notes and transcripts.</div>}
-      {loading && <div role="status">Searching notes and transcripts…</div>}
+      {loading && <div role="status">Searching notes and transcriptsâ€¦</div>}
       {meetings.length === 0 ? (
         <div className="orca-meetings-empty">
           No saved recordings yet.
@@ -151,7 +151,7 @@ export default function MeetingsList({
                   <span className="orca-meeting-meta">{formatDuration(meeting.duration_ms)}</span>
                 </div>
                 <div className="orca-meeting-meta">{formatDateShort(meeting.start_time_ms)}</div>
-                {query && matches.filter((match) => match[0] === meeting.meeting_id).slice(0, 1).map((match) => <div className="orca-meeting-meta" key={match[1]}>{match[1]}: …{match[2]}…</div>)}
+                {query && matches.filter((match) => match[0] === meeting.meeting_id).slice(0, 1).map((match) => <div className="orca-meeting-meta" key={match[1]}>{match[1]}: â€¦{match[2]}â€¦</div>)}
                 <div className="orca-meeting-badges">
                   {(meeting.status === "interrupted" || meeting.status === "failed") && <span className="orca-badge is-warning">{meeting.status === "interrupted" ? "Interrupted" : "Failed"}</span>}
                   <span className="orca-badge is-codec">{codecLabel}</span>
