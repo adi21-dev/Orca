@@ -14,7 +14,7 @@ pub(crate) const MODEL_RESOURCE: &str = "models/whisper-base.en-Q5_K_M.gguf";
 
 pub(crate) const MIN_FREE_SPACE_BYTES: u64 = 100 * 1024 * 1024;
 pub(crate) const RECORDING_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
-const CURRENT_SCHEMA_VERSION: i64 = 6;
+const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 pub(crate) struct Database {
     connection: Connection,
@@ -94,6 +94,27 @@ impl Database {
         }
         if version < 6 {
             Self::apply_migration(&mut connection, 6, "ALTER TABLE jobs ADD COLUMN has_process_lease INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if version < 7 {
+            Self::apply_migration(&mut connection, 7, r#"
+                ALTER TABLE jobs ADD COLUMN queue_managed INTEGER NOT NULL DEFAULT 0;
+                CREATE TABLE job_checkpoints (
+                    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    source TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    start_ms INTEGER NOT NULL,
+                    end_ms INTEGER NOT NULL,
+                    speaker_label TEXT NOT NULL,
+                    text TEXT,
+                    PRIMARY KEY(job_id, source, chunk_index)
+                );
+                CREATE TABLE job_checkpoint_metadata (
+                    job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+                    identity_json TEXT NOT NULL,
+                    diarization_json TEXT NOT NULL
+                );
+                CREATE INDEX idx_jobs_queue ON jobs(queue_managed, status, id);
+            "#)?;
         }
         Ok(Self { connection })
     }
@@ -638,6 +659,36 @@ impl Database {
         Ok(self.connection.last_insert_rowid())
     }
 
+    pub(crate) fn enqueue_job(&self, meeting_id: &str, request_json: &str) -> Result<i64> {
+        self.connection.execute(
+            "INSERT INTO jobs(meeting_id,type,status,progress,attempts,created_at_ms,request_json,has_process_lease,queue_managed) VALUES (?1,'retranscribe','queued',0.0,0,?2,?3,1,1)",
+            params![meeting_id, current_time_ms()?, request_json],
+        )?;
+        Ok(self.connection.last_insert_rowid())
+    }
+
+    /// The caller must hold the exclusive process lease for this data root.
+    pub(crate) fn recover_queue(&self) -> Result<usize> {
+        Ok(self.connection.execute(
+            "UPDATE jobs SET status='queued', error=NULL WHERE queue_managed=1 AND status IN ('running','interrupted')", [],
+        )?)
+    }
+
+    /// Atomically claims the oldest queued job. An external process lease limits
+    /// execution to one worker across all application instances.
+    pub(crate) fn claim_queued_job(&self) -> Result<Option<(i64, String, String)>> {
+        Ok(self.connection.query_row(
+            "UPDATE jobs SET status='running', attempts=attempts+1, error=NULL WHERE id=(SELECT id FROM jobs WHERE queue_managed=1 AND status='queued' ORDER BY id LIMIT 1) AND status='queued' RETURNING id, meeting_id, request_json",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?)
+    }
+
+    pub(crate) fn cancel_queued_job(&self, job_id: i64) -> Result<bool> {
+        Ok(self.connection.execute(
+            "UPDATE jobs SET status='cancelled', error='Cancelled by user' WHERE id=?1 AND queue_managed=1 AND status='queued'", [job_id],
+        )? == 1)
+    }
+
     pub(crate) fn retry_job_request(&self, meeting_id: &str, job_id: i64) -> Result<String> {
         Ok(self.connection.query_row(
             "SELECT request_json FROM jobs WHERE id=?1 AND meeting_id=?2 AND type='retranscribe' AND status IN ('failed','interrupted','cancelled') AND request_json IS NOT NULL",
@@ -1176,6 +1227,23 @@ mod tests {
     }
 
     #[test]
+    fn queued_jobs_are_claimed_in_order_cancelled_and_recovered() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        let first = db.enqueue_job("m", "one").expect("enqueue");
+        let second = db.enqueue_job("m", "two").expect("enqueue");
+        let third = db.enqueue_job("m", "three").expect("enqueue");
+        assert!(db.cancel_queued_job(second).expect("cancel"));
+        assert_eq!(db.claim_queued_job().expect("claim").expect("job").0, first);
+        assert!(!db.cancel_queued_job(first).expect("cannot cancel running"));
+        assert_eq!(db.recover_queue().expect("recover"), 1);
+        assert_eq!(db.claim_queued_job().expect("reclaim").expect("job").0, first);
+        db.finish_job_error(first, "failed", "test").expect("finish");
+        assert_eq!(db.claim_queued_job().expect("claim").expect("job").0, third);
+        assert!(db.claim_queued_job().expect("empty").is_none());
+    }
+
+    #[test]
     fn interrupted_job_cannot_publish_a_late_transcript() {
         let mut db = Database::in_memory().expect("database");
         db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
@@ -1226,7 +1294,7 @@ mod tests {
     #[test]
     fn sqlite_migrations_create_schema_and_indexes() {
         let db = Database::in_memory().expect("database");
-        assert_eq!(db.schema_version().expect("version"), 6);
+        assert_eq!(db.schema_version().expect("version"), 7);
         assert!(db.table_exists("meetings").expect("table"));
         assert!(
             db.index_exists("idx_transcript_segments_meeting_time")
@@ -1315,7 +1383,7 @@ mod tests {
 
         let db = Database::from_connection(connection).expect("migrate v2 database");
 
-        assert_eq!(db.schema_version().expect("version"), 6);
+        assert_eq!(db.schema_version().expect("version"), 7);
         assert_eq!(
             db.meeting_status("legacy-1").expect("legacy meeting"),
             Some("completed".to_string())
