@@ -10,6 +10,7 @@ vi.mock("./api/recorder", () => ({
   pauseRecording: vi.fn(),
   resumeRecording: vi.fn(),
   subscribeToTranscripts: vi.fn(),
+  subscribeToLowDiskStop: vi.fn().mockResolvedValue(() => {}),
   listMeetings: vi.fn(),
   editTranscriptSegment: vi.fn().mockResolvedValue(undefined),
   renameTranscriptSpeaker: vi.fn().mockResolvedValue(undefined),
@@ -108,6 +109,16 @@ describe("App", () => {
   });
 
   afterEach(() => cleanup());
+
+  it("shows low disk stop and resets recording controls", async () => {
+    let onLowDisk: () => void = () => {};
+    vi.mocked(recorder.subscribeToLowDiskStop).mockImplementationOnce(async (handler) => { onLowDisk = handler; return () => {}; });
+    render(<App />);
+    await startRecording();
+    act(() => onLowDisk());
+    expect(screen.getByText(/Recording stopped because disk space is low/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /start recording/i })).toBeInTheDocument();
+  });
 
   it("loads default devices and enables recording", async () => {
     render(<App />);

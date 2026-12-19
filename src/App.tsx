@@ -31,6 +31,7 @@ import {
   stopRecording,
   subscribeToRetranscriptionProgress,
   subscribeToTranscripts,
+  subscribeToLowDiskStop,
   type AudioDevice,
   type MeetingSummaryDto,
   type RetranscriptionProgressDto,
@@ -128,6 +129,7 @@ function App() {
   }, []);
 
   useEffect(() => {
+    let unlistenLowDisk: (() => void) | undefined;
     let unlistenTranscript: (() => void) | undefined;
     let unlistenRetranscribe: (() => void) | undefined;
     let isUnmounted = false;
@@ -155,6 +157,15 @@ function App() {
       .catch(() => {
         // Non-fatal on initial load if storage is unavailable or empty in unit tests.
       });
+
+    subscribeToLowDiskStop(() => {
+      if (isUnmounted) return;
+      setIsRecording(false);
+      setIsPaused(false);
+      setError("Recording stopped because disk space is low. Captured audio was saved as WAV; free space before recording again.");
+      refreshMeetings();
+    }).then((stopListening) => { if (isUnmounted) stopListening(); else unlistenLowDisk = stopListening; })
+      .catch(() => { if (!isUnmounted) setError("Unable to monitor recording status."); });
 
     subscribeToTranscripts((event) => {
       setTranscripts((prev) => [...prev, event]);
@@ -197,6 +208,7 @@ function App() {
 
     return () => {
       isUnmounted = true;
+      unlistenLowDisk?.();
       unlistenTranscript?.();
       unlistenRetranscribe?.();
     };

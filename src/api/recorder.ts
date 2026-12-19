@@ -146,6 +146,10 @@ export const stopRecording = () => recordingCommand("stop_recording");
 export const pauseRecording = () => recordingCommand("pause_recording");
 export const resumeRecording = () => recordingCommand("resume_recording");
 
+export function subscribeToLowDiskStop(handler: () => void): Promise<() => void> {
+  return listen("recording-low-disk", () => handler());
+}
+
 export function subscribeToTranscripts(handler: (event: TranscriptEvent) => void): Promise<() => void> {
   return listen<TranscriptEvent>("transcript", (event) => {
     if (isTranscriptEvent(event.payload)) handler(event.payload);
