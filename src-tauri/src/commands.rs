@@ -326,7 +326,12 @@ pub(crate) async fn import_model(app: tauri::AppHandle, source_path: String) -> 
 
 #[tauri::command]
 pub(crate) fn meeting_jobs(storage: tauri::State<'_, StorageManager>, meeting_id: String) -> Result<Vec<(i64, String, String, f64, Option<String>, bool)>, CommandError> {
-    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.meeting_jobs(&meeting_id) })()
+    (|| -> anyhow::Result<_> {
+        let paths = storage.paths()?;
+        let db = Database::open(&paths.data_root)?;
+        retranscribe::recover_abandoned(&paths.data_root, &db)?;
+        db.meeting_jobs(&meeting_id)
+    })()
         .map_err(|error| CommandError::from_error(ErrorCode::Storage, "meeting_jobs", error))
 }
 

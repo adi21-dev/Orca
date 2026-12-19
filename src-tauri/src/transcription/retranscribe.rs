@@ -14,6 +14,23 @@ const CHUNK_SECONDS: usize = 30;
 const CHUNK_SAMPLES: usize = SAMPLE_RATE * CHUNK_SECONDS;
 const SILENCE_RMS_THRESHOLD: f32 = 0.001;
 
+fn lease_file(data_root: &std::path::Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(data_root.join("database"))?;
+    Ok(std::fs::OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).open(data_root.join("database").join("processing.lock"))?)
+}
+
+pub(crate) fn recover_abandoned(data_root: &std::path::Path, db: &Database) -> Result<()> {
+    use fs2::FileExt;
+    let file = lease_file(data_root)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => { db.recover_abandoned_jobs()?; }
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct RetranscriptionManager {
     tokens: Arc<Mutex<HashMap<i64, CancelToken>>>,
@@ -82,6 +99,8 @@ pub(crate) fn start(
         _ => None,
     };
 
+    let lease = lease_file(&paths.data_root)?;
+    fs2::FileExt::lock_shared(&lease)?;
     let request_json = serde_json::to_string(&request)?;
     let job_id = db.create_job(&request.meeting_id, "retranscribe", Some(&request_json))?;
     let cancel_token = CancelToken::new();
@@ -93,6 +112,7 @@ pub(crate) fn start(
     let meeting_id = request.meeting_id.clone();
 
     std::thread::spawn(move || {
+        let _lease = lease;
         let result = run_job(
             &app_handle,
             &data_root,
@@ -505,5 +525,31 @@ mod tests {
         let (remapped, count) = reconcile_speaker_count(turns, Some(2));
         assert_eq!(count, 2);
         assert!(remapped.iter().all(|t| t.speaker_id == 1 || t.speaker_id == 2));
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::{lease_file, recover_abandoned};
+    use crate::storage::Database;
+
+    #[test]
+    fn active_process_lease_protects_running_jobs_from_recovery() {
+        let root = std::env::temp_dir().join(format!("orca-job-lease-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&root).expect("database");
+        let connection = rusqlite::Connection::open(root.join("database").join("meetings.db")).expect("connection");
+        connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        let file = lease_file(&root).expect("lease");
+        fs2::FileExt::lock_shared(&file).expect("lock");
+        let id = db.create_job("m", "retranscribe", Some("{}" )).expect("job");
+        recover_abandoned(&root, &db).expect("recovery");
+        assert_eq!(db.meeting_jobs("m").expect("jobs")[0].2, "running");
+        drop(file);
+        recover_abandoned(&root, &db).expect("recovery");
+        assert_eq!(db.meeting_jobs("m").expect("jobs")[0].2, "interrupted");
+        assert!(db.retry_job_request("m", id).is_ok());
+        drop(connection);
+        drop(db);
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 }

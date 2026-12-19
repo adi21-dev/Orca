@@ -43,6 +43,9 @@ pub fn run() {
             if paths.data_root.is_dir() {
                 match storage::Database::open(&paths.data_root) {
                     Ok(database) => {
+                        if let Err(error) = transcription::retranscribe::recover_abandoned(&paths.data_root, &database) {
+                            tracing::warn!(%error, "failed to recover abandoned jobs");
+                        }
                         if let Err(error) = database.recover_interrupted() {
                             tracing::warn!(error = %error, "failed to mark interrupted recordings");
                         }

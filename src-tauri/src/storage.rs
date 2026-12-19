@@ -14,7 +14,7 @@ pub(crate) const MODEL_RESOURCE: &str = "models/whisper-base.en-Q5_K_M.gguf";
 
 pub(crate) const MIN_FREE_SPACE_BYTES: u64 = 100 * 1024 * 1024;
 pub(crate) const RECORDING_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
-const CURRENT_SCHEMA_VERSION: i64 = 5;
+const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 pub(crate) struct Database {
     connection: Connection,
@@ -91,6 +91,9 @@ impl Database {
         }
         if version < 5 {
             Self::apply_migration(&mut connection, 5, "ALTER TABLE jobs ADD COLUMN request_json TEXT;")?;
+        }
+        if version < 6 {
+            Self::apply_migration(&mut connection, 6, "ALTER TABLE jobs ADD COLUMN has_process_lease INTEGER NOT NULL DEFAULT 0;")?;
         }
         Ok(Self { connection })
     }
@@ -608,6 +611,12 @@ impl Database {
         Ok(version_id)
     }
 
+    pub(crate) fn recover_abandoned_jobs(&self) -> Result<usize> {
+        Ok(self.connection.execute(
+            "UPDATE jobs SET status='interrupted', error='Processing stopped unexpectedly' WHERE status='running' AND type='retranscribe' AND has_process_lease=1", [],
+        )?)
+    }
+
     pub(crate) fn meeting_jobs(&self, meeting_id: &str) -> Result<Vec<(i64, String, String, f64, Option<String>, bool)>> {
         let mut statement = self.connection.prepare(
             "SELECT id, type, status, progress, error, request_json IS NOT NULL FROM jobs WHERE meeting_id=?1 ORDER BY id DESC LIMIT 50"
@@ -619,8 +628,8 @@ impl Database {
     pub(crate) fn create_job(&self, meeting_id: &str, job_type: &str, request_json: Option<&str>) -> Result<i64> {
         let created_at_ms = current_time_ms()?;
         self.connection.execute(
-            "INSERT INTO jobs(meeting_id, type, status, progress, attempts, created_at_ms, request_json)
-             VALUES (?1, ?2, 'running', 0.0, 1, ?3, ?4)",
+            "INSERT INTO jobs(meeting_id, type, status, progress, attempts, created_at_ms, request_json, has_process_lease)
+             VALUES (?1, ?2, 'running', 0.0, 1, ?3, ?4, 1)",
             params![meeting_id, job_type, created_at_ms, request_json],
         )?;
         Ok(self.connection.last_insert_rowid())
@@ -1188,7 +1197,7 @@ mod tests {
     #[test]
     fn sqlite_migrations_create_schema_and_indexes() {
         let db = Database::in_memory().expect("database");
-        assert_eq!(db.schema_version().expect("version"), 5);
+        assert_eq!(db.schema_version().expect("version"), 6);
         assert!(db.table_exists("meetings").expect("table"));
         assert!(
             db.index_exists("idx_transcript_segments_meeting_time")
@@ -1277,7 +1286,7 @@ mod tests {
 
         let db = Database::from_connection(connection).expect("migrate v2 database");
 
-        assert_eq!(db.schema_version().expect("version"), 5);
+        assert_eq!(db.schema_version().expect("version"), 6);
         assert_eq!(
             db.meeting_status("legacy-1").expect("legacy meeting"),
             Some("completed".to_string())
