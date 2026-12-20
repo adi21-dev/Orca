@@ -1,5 +1,8 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import ActiveRecordingMetadata from "./ActiveRecordingMetadata";
+import { useState, useEffect, useCallback, useEffectEvent, useRef } from "react";
 import StorageSettingsPanel from "./StorageSettingsPanel";
+import RecordingHotkeySettings from "./RecordingHotkeySettings";
+import DiskGuardSettings from "./DiskGuardSettings";
 import InstalledModels from "./InstalledModels";
 import SpeakerOverview from "./SpeakerOverview";
 import TranscriptionSettings from "./TranscriptionSettings";
@@ -7,6 +10,7 @@ import MeetingsList from "./MeetingsList";
 import { subtitles } from "./subtitles";
 import RecordingPlayer, { type RecordingPlayerHandle } from "./RecordingPlayer";
 import MeetingNotes from "./MeetingNotes";
+import MeetingMarkers from "./MeetingMarkers";
 import RetranscribeModal from "./RetranscribeModal";
 import {
   IconClose,
@@ -23,6 +27,7 @@ import {
 } from "./components/Icons";
 import {
   getAudioDevices,
+  addRecordingMarker,
   editTranscriptSegment,
   renameTranscriptSpeaker,
   reassignSegmentSpeaker,
@@ -38,9 +43,15 @@ import {
   subscribeToRetranscriptionProgress,
   subscribeToTranscripts,
   subscribeToLowDiskStop,
+  subscribeToDiskWarning,
+  subscribeToDeviceNotice,
+  subscribeToRecordingControl,
+  subscribeToRecordingLevels,
+  subscribeToSignalWarning,
   subscribeToSleepStop,
   subscribeToRecoveredRecordings,
   subscribeToRecordingFailure,
+  subscribeToLiveTranscriptionIncomplete,
   type AudioDevice,
   type MeetingSummaryDto,
   type RetranscriptionProgressDto,
@@ -79,6 +90,10 @@ function App() {
   const [transcripts, setTranscripts] = useState<TranscriptEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [previewWarning, setPreviewWarning] = useState(false);
+  const [markerNote, setMarkerNote] = useState("");
+  const [markerBusy, setMarkerBusy] = useState(false);
+  const [levels, setLevels] = useState<[number, number]>([0, 0]);
   const [isLoadingDevices, setIsLoadingDevices] = useState(true);
   const [deviceError, setDeviceError] = useState<string | null>(null);
 
@@ -142,7 +157,12 @@ function App() {
 
   useEffect(() => {
     let unlistenFailure: (() => void) | undefined;
+    let unlistenPreviewWarning: (() => void) | undefined;
     let unlistenLowDisk: (() => void) | undefined;
+    let unlistenDeviceNotice: (() => void) | undefined;
+    let unlistenDiskWarning: (() => void) | undefined;
+    let unlistenLevels: (() => void) | undefined;
+    let unlistenSignalWarning: (() => void) | undefined;
     let unlistenSleep: (() => void) | undefined;
     let unlistenRecovery: (() => void) | undefined;
     let unlistenTranscript: (() => void) | undefined;
@@ -183,8 +203,16 @@ function App() {
     }).then((stopListening) => { if (isUnmounted) stopListening(); else unlistenFailure = stopListening; })
       .catch(() => { if (!isUnmounted) setError("Unable to monitor recording status."); });
 
+    subscribeToLiveTranscriptionIncomplete(() => {
+      if (!isUnmounted) setPreviewWarning(true);
+    }).then((stopListening) => { if (isUnmounted) stopListening(); else unlistenPreviewWarning = stopListening; })
+      .catch(() => { if (!isUnmounted) setError("Unable to monitor live transcription status."); });
+
     subscribeToRecoveredRecordings(() => {
-      if (!isUnmounted) refreshMeetings();
+      if (!isUnmounted) {
+        setNotice("Interrupted recordings were detected or repaired. Check the saved meetings list for details.");
+        refreshMeetings();
+      }
     }).then((stopListening) => {
       if (isUnmounted) stopListening();
       else { unlistenRecovery = stopListening; refreshMeetings(); }
@@ -210,6 +238,26 @@ function App() {
       refreshMeetings();
     }).then((stopListening) => { if (isUnmounted) stopListening(); else unlistenLowDisk = stopListening; })
       .catch(() => { if (!isUnmounted) setError("Unable to monitor recording status."); });
+
+    subscribeToDeviceNotice((message) => { if (!isUnmounted) setNotice(message); })
+      .then((stopListening) => { if (isUnmounted) stopListening(); else unlistenDeviceNotice = stopListening; })
+      .catch(() => { if (!isUnmounted) setError("Unable to monitor audio device changes."); });
+
+    subscribeToDiskWarning(() => {
+      if (!isUnmounted) setNotice("Disk space is running low. Recording will stop automatically at the configured limit.");
+    }).then((stopListening) => { if (isUnmounted) stopListening(); else unlistenDiskWarning = stopListening; })
+      .catch(() => { if (!isUnmounted) setError("Unable to monitor disk space warnings."); });
+
+    subscribeToRecordingLevels((value) => { if (!isUnmounted) setLevels(value); })
+      .then((stopListening) => { if (isUnmounted) stopListening(); else unlistenLevels = stopListening; })
+      .catch(() => { if (!isUnmounted) setError("Unable to monitor audio levels."); });
+
+    subscribeToSignalWarning((warning) => {
+      if (isUnmounted) return;
+      const message = warning === "system_quiet" ? "System audio has been quiet for 30 seconds. Check the selected output if you expected sound." : warning === "microphone_high" ? "Microphone audio is near full scale and may be clipping." : "System audio is near full scale and may be clipping.";
+      setNotice(message);
+    }).then((stopListening) => { if (isUnmounted) stopListening(); else unlistenSignalWarning = stopListening; })
+      .catch(() => { if (!isUnmounted) setError("Unable to monitor audio warnings."); });
 
     subscribeToTranscripts((event) => {
       setTranscripts((prev) => [...prev, event]);
@@ -255,7 +303,12 @@ function App() {
     return () => {
       isUnmounted = true;
       unlistenFailure?.();
+      unlistenPreviewWarning?.();
       unlistenLowDisk?.();
+      unlistenDiskWarning?.();
+      unlistenDeviceNotice?.();
+      unlistenLevels?.();
+      unlistenSignalWarning?.();
       unlistenSleep?.();
       unlistenRecovery?.();
       unlistenTranscript?.();
@@ -370,6 +423,8 @@ function App() {
         setIsPaused(false);
         setTimeout(refreshMeetings, 600);
       } else {
+        setPreviewWarning(false);
+        setLevels([0, 0]);
         setActiveView("studio");
         setSelectedMeetingId(null);
         setTranscriptDetail(null);
@@ -403,6 +458,35 @@ function App() {
       setIsBusy(false);
     }
   };
+
+  const handleAddMarker = async () => {
+    if (markerBusy) return;
+    setMarkerBusy(true);
+    try {
+      await addRecordingMarker(markerNote);
+      setMarkerNote("");
+      setNotice("Marker added.");
+    } catch (err) { setError(`Unable to add marker: ${String(err)}`); }
+    finally { setMarkerBusy(false); }
+  };
+
+  const handleRecordingControl = useEffectEvent((action: string) => {
+    if (action === "pause" && isRecording) void handlePauseResume();
+    if (action === "marker" && isRecording) void handleAddMarker();
+    if (action === "stop" && isRecording) void handleToggleRecording();
+    if (action === "start" && !isRecording && selectedMic && selectedSys && !isLoadingDevices) {
+      void handleToggleRecording();
+    }
+  });
+
+  useEffect(() => {
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+    subscribeToRecordingControl((action) => { if (active) handleRecordingControl(action); })
+      .then((stop) => { if (active) unsubscribe = stop; else stop(); })
+      .catch(() => { if (active) setError("Unable to connect recording controls."); });
+    return () => { active = false; unsubscribe?.(); };
+  }, []);
 
   const handleExport = (format: "json" | "txt" | "md" | "srt" | "vtt") => {
     if (transcripts.length === 0) return;
@@ -530,6 +614,8 @@ function App() {
         {activeView === "settings" ? (
           <>
             <StorageSettingsPanel disabled={isRecording || isBusy} />
+            <DiskGuardSettings disabled={isRecording || isBusy} />
+            <RecordingHotkeySettings />
             <InstalledModels />
             <TranscriptionSettings />
           </>
@@ -574,6 +660,7 @@ function App() {
                         value={selectedMic}
                         onChange={(e) => setSelectedMic(e.target.value)}
                       >
+                        <option value="@default">Follow Windows default</option>
                         {micDevices.map((d) => (
                           <option key={d.id} value={d.id}>
                             {d.name} {d.is_default ? "(Default)" : ""}
@@ -593,6 +680,7 @@ function App() {
                         value={selectedSys}
                         onChange={(e) => setSelectedSys(e.target.value)}
                       >
+                        <option value="@default">Follow Windows default</option>
                         {sysDevices.map((d) => (
                           <option key={d.id} value={d.id}>
                             {d.name} {d.is_default ? "(Default)" : ""}
@@ -609,9 +697,14 @@ function App() {
                     <span className="orca-live-dot" />
                     <span>{isPaused ? "Session Paused" : "Capturing Dual Streams"}</span>
                   </div>
-                  <span className="orca-hint">Auto-compressing to FLAC on stop</span>
+                  <span className="orca-hint">Native WAV originals are retained; playback audio is compressed on stop</span>
                 </div>
               )}
+
+              {isRecording && <div className="orca-devices" aria-label="Audio levels">
+                <label>Microphone <meter aria-label="Microphone level" min={0} max={1} value={levels[0]} /></label>
+                <label>System audio <meter aria-label="System audio level" min={0} max={1} value={levels[1]} /></label>
+              </div>}
 
               <div className="orca-actions">
                 <button
@@ -636,8 +729,17 @@ function App() {
                   </button>
                 )}
               </div>
+              {isRecording && <ActiveRecordingMetadata />}
+              {isRecording && <form onSubmit={(event) => { event.preventDefault(); void handleAddMarker(); }}>
+                <label htmlFor="marker-note">Marker note (optional)</label>{" "}
+                <input id="marker-note" className="orca-input" maxLength={500} value={markerNote} onChange={(event) => setMarkerNote(event.target.value)} disabled={markerBusy} />{" "}
+                <button type="submit" className="orca-btn orca-btn-sm" disabled={markerBusy || isBusy}>Add marker</button>
+              </form>}
             </header>
 
+            {previewWarning && <div className="orca-banner orca-banner-error" role="status">
+              Live transcription may be incomplete. You can re-transcribe the saved recording.
+            </div>}
             {notice && (
               <div className="orca-banner orca-banner-info" role="status">
                 <span>{notice}</span>
@@ -674,6 +776,7 @@ function App() {
               </div>
             )}
             {selectedMeeting && !isRecording && <RecordingPlayer key={selectedMeeting.meeting_id} meeting={selectedMeeting} playerRef={playerRef} />}
+            {selectedMeeting && !isRecording && <MeetingMarkers key={selectedMeeting.meeting_id} meetingId={selectedMeeting.meeting_id} onSeek={(timeMs) => playerRef.current?.seek(selectedMeeting.microphone_recording ? "microphone" : "system", timeMs)} />}
             {selectedMeeting && !isRecording && transcriptDetail?.meeting_id === selectedMeetingId && <SpeakerOverview segments={transcriptDetail.segments} onSeek={(source, timeMs) => playerRef.current?.seek(source, timeMs)} />}
             <section className="orca-card" aria-label="Transcript workspace">
               <div className="orca-card-header">

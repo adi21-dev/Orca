@@ -13,6 +13,9 @@ use tauri::Manager;
 pub(crate) const MODEL_RESOURCE: &str = "models/whisper-base.en-Q5_K_M.gguf";
 
 pub(crate) const MIN_FREE_SPACE_BYTES: u64 = 100 * 1024 * 1024;
+pub(crate) const MIB: u64 = 1024 * 1024;
+pub(crate) const DEFAULT_DISK_WARNING_MIB: u64 = 500;
+pub(crate) const DEFAULT_DISK_STOP_MIB: u64 = 100;
 pub(crate) const RECORDING_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
 const CURRENT_SCHEMA_VERSION: i64 = 8;
 
@@ -188,6 +191,14 @@ impl Database {
     pub(crate) fn upsert_meeting(&self, m: &MeetingMetadata) -> Result<()> {
         self.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms,heartbeat_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?3,CASE WHEN ?7='recording' THEN ?3 ELSE NULL END) ON CONFLICT(id) DO UPDATE SET title=excluded.title,duration_ms=excluded.duration_ms,status=excluded.status", params![m.meeting_id,m.title,m.start_time_ms,m.duration_ms,m.mic_device,m.sys_device,m.status])?;
         Ok(())
+    }
+
+    pub(crate) fn update_capture_status(&self, metadata: &MeetingMetadata) -> Result<String> {
+        Ok(self.connection.query_row(
+            "UPDATE meetings SET status=?2, duration_ms=?3, active_duration_ms=?3, app_version=?4 WHERE id=?1 RETURNING title",
+            params![metadata.meeting_id, metadata.status, metadata.duration_ms, env!("CARGO_PKG_VERSION")],
+            |row| row.get(0),
+        )?)
     }
 
     pub(crate) fn rename_meeting(&self, meeting_id: &str, title: &str) -> Result<()> {
@@ -804,6 +815,77 @@ impl Database {
         Ok(self.connection.last_insert_rowid())
     }
 
+    pub(crate) fn add_marker(&self, meeting_id: &str, time_ms: u64, note: &str) -> Result<i64> {
+        anyhow::ensure!(note.chars().count() <= 500, "marker note is too long");
+        let time_ms = i64::try_from(time_ms)?;
+        let changed = self.connection.execute(
+            "INSERT INTO markers(meeting_id,time_ms,note) SELECT id,?2,?3 FROM meetings WHERE id=?1 AND status='recording' AND deleted_at_ms IS NULL",
+            params![meeting_id, time_ms, note.trim()],
+        )?;
+        anyhow::ensure!(changed == 1, "recording is no longer active");
+        Ok(self.connection.last_insert_rowid())
+    }
+
+    pub(crate) fn meeting_markers(&self, meeting_id: &str) -> Result<Vec<(i64, u64, String)>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT id,time_ms,note FROM markers WHERE meeting_id=?1 ORDER BY time_ms,id",
+        )?;
+        let rows = stmt.query_map([meeting_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub(crate) fn recording_hotkeys(&self) -> Result<[u8; 4]> {
+        let value: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key='recording_hotkeys'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn save_recording_hotkeys(&self, bindings: [u8; 4]) -> Result<()> {
+        let value = serde_json::to_string(&bindings)?;
+        self.connection.execute(
+            "INSERT INTO settings(key,value) VALUES ('recording_hotkeys',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [value],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn disk_guard_mib(&self) -> Result<(u64, u64)> {
+        let saved: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key='disk_guard_mib'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match saved {
+            Some(value) => {
+                let (warning, stop): (u64, u64) = serde_json::from_str(&value)?;
+                validate_disk_guard(warning, stop)?;
+                Ok((warning, stop))
+            }
+            None => Ok((DEFAULT_DISK_WARNING_MIB, DEFAULT_DISK_STOP_MIB)),
+        }
+    }
+
+    pub(crate) fn set_disk_guard_mib(&self, warning: u64, stop: u64) -> Result<()> {
+        validate_disk_guard(warning, stop)?;
+        let value = serde_json::to_string(&(warning, stop))?;
+        self.connection.execute("INSERT INTO settings(key,value) VALUES ('disk_guard_mib',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [value])?;
+        Ok(())
+    }
+
     pub(crate) fn default_final_model(&self) -> Result<Option<String>> {
         Ok(self
             .connection
@@ -1123,7 +1205,7 @@ impl Database {
 
     pub(crate) fn interrupted_sources(&self) -> Result<Vec<(String, String, PathBuf)>> {
         let mut statement = self.connection.prepare(
-            "SELECT s.meeting_id, s.source, s.file_path FROM recording_sources s JOIN meetings m ON m.id=s.meeting_id WHERE m.status='interrupted' AND m.deleted_at_ms IS NULL"
+            "SELECT s.meeting_id, s.source, s.file_path FROM recording_sources s JOIN meetings m ON m.id=s.meeting_id WHERE m.status IN ('interrupted', 'failed') AND m.deleted_at_ms IS NULL"
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -1379,6 +1461,8 @@ pub(crate) struct MeetingRecordingPaths {
     pub(crate) system: PathBuf,
     pub(crate) microphone_flac: PathBuf,
     pub(crate) system_flac: PathBuf,
+    pub(crate) microphone_native: PathBuf,
+    pub(crate) system_native: PathBuf,
 }
 
 #[cfg(test)]
@@ -1403,6 +1487,8 @@ pub(crate) fn meeting_recording_paths_at(
         system: directory.join(format!("system-{meeting_id}.wav")),
         microphone_flac: directory.join(format!("microphone-{meeting_id}.flac")),
         system_flac: directory.join(format!("system-{meeting_id}.flac")),
+        microphone_native: directory.join(format!("microphone-{meeting_id}-native.wav")),
+        system_native: directory.join(format!("system-{meeting_id}-native.wav")),
         directory,
     })
 }
@@ -1453,6 +1539,14 @@ pub(crate) fn has_sufficient_space(available_bytes: u64) -> bool {
     available_bytes >= MIN_FREE_SPACE_BYTES
 }
 
+fn validate_disk_guard(warning: u64, stop: u64) -> Result<()> {
+    anyhow::ensure!(
+        stop >= DEFAULT_DISK_STOP_MIB && warning > stop && warning <= 1_000_000,
+        "invalid disk thresholds"
+    );
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(crate) fn available_space(path: &Path) -> std::io::Result<u64> {
     use std::ffi::OsStr;
@@ -1488,6 +1582,31 @@ pub(crate) fn available_space(_path: &Path) -> std::io::Result<u64> {
 mod tests {
     use super::{Database, MIN_FREE_SPACE_BYTES, has_sufficient_space, meeting_recording_paths};
     use crate::models::MeetingMetadata;
+
+    #[test]
+    fn finalization_preserves_a_title_edited_during_capture() {
+        let db = Database::in_memory().expect("database");
+        let mut meeting = MeetingMetadata {
+            meeting_id: "m".into(),
+            title: "Untitled".into(),
+            start_time_ms: 1,
+            duration_ms: 0,
+            mic_device: "mic".into(),
+            sys_device: "system".into(),
+            status: "recording".into(),
+        };
+        db.upsert_meeting(&meeting).expect("recording");
+        db.rename_meeting("m", "Planning").expect("title");
+        meeting.status = "completed".into();
+        meeting.duration_ms = 1200;
+        assert_eq!(
+            db.update_capture_status(&meeting).expect("finalize"),
+            "Planning"
+        );
+        let saved = &db.meeting_summaries().expect("meetings")[0];
+        assert_eq!(saved.title, "Planning");
+        assert_eq!(saved.duration_ms, 1200);
+    }
 
     #[test]
     fn retry_requires_saved_request_and_terminal_status() {
@@ -1610,6 +1729,44 @@ mod tests {
         assert!(db.pending_automatic_meeting().expect("none").is_none());
         db.set_automatic_transcription(false).expect("disable");
         assert!(!db.automatic_transcription_enabled().expect("disabled"));
+    }
+
+    #[test]
+    fn disk_guard_thresholds_are_validated_and_persisted() {
+        let db = Database::in_memory().expect("database");
+        assert_eq!(db.disk_guard_mib().expect("default"), (500, 100));
+        db.set_disk_guard_mib(900, 250).expect("set");
+        assert_eq!(db.disk_guard_mib().expect("saved"), (900, 250));
+        assert!(db.set_disk_guard_mib(300, 300).is_err());
+        assert!(db.set_disk_guard_mib(200, 99).is_err());
+        assert!(db.set_disk_guard_mib(1_000_001, 100).is_err());
+        assert_eq!(db.disk_guard_mib().expect("unchanged"), (900, 250));
+    }
+
+    #[test]
+    fn recording_markers_persist_in_timeline_order_and_reject_inactive_meetings() {
+        let db = Database::in_memory().expect("database");
+        let meeting = crate::models::MeetingMetadata {
+            meeting_id: "m".into(),
+            title: "meeting".into(),
+            start_time_ms: 1,
+            duration_ms: 0,
+            mic_device: "m".into(),
+            sys_device: "s".into(),
+            status: "recording".into(),
+        };
+        db.upsert_meeting(&meeting).expect("meeting");
+        let later = db.add_marker("m", 1250, " later ").expect("marker");
+        let earlier = db.add_marker("m", 500, "").expect("marker");
+        assert_eq!(
+            db.meeting_markers("m").expect("markers"),
+            vec![(earlier, 500, "".into()), (later, 1250, "later".into())]
+        );
+        assert!(db.add_marker("m", 0, &"x".repeat(501)).is_err());
+        db.connection
+            .execute("UPDATE meetings SET status='completed' WHERE id='m'", [])
+            .expect("stop");
+        assert!(db.add_marker("m", 2000, "late").is_err());
     }
 
     #[test]

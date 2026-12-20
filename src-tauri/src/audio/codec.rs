@@ -46,7 +46,7 @@ pub(crate) fn wav_needs_recovery(path: &Path) -> Result<bool> {
     Ok(reader.duration() == 0)
 }
 
-/// Recover a copy of an unfinished PCM WAV with a stale data chunk length.
+/// Recover a copy of an unfinished PCM or IEEE float WAV with a stale data chunk length.
 pub(crate) fn recover_interrupted_wav(source: &Path, destination: &Path) -> Result<()> {
     use std::io::{Seek, SeekFrom};
     let mut input = File::open(source)?;
@@ -78,7 +78,20 @@ pub(crate) fn recover_interrupted_wav(source: &Path, destination: &Path) -> Resu
             let mut fmt = [0u8; 16];
             input.read_exact(&mut fmt)?;
             let format = u16::from_le_bytes([fmt[0], fmt[1]]);
-            anyhow::ensure!(format == 1, "unsupported WAV encoding");
+            if format == 0xfffe {
+                anyhow::ensure!(size >= 40, "invalid extensible WAV format");
+                let mut extension = [0u8; 24];
+                input.read_exact(&mut extension)?;
+                let subtype = u32::from_le_bytes(extension[8..12].try_into()?);
+                anyhow::ensure!(
+                    (subtype == 1 || subtype == 3)
+                        && extension[12..24]
+                            == [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71],
+                    "unsupported extensible WAV encoding"
+                );
+            } else {
+                anyhow::ensure!(format == 1 || format == 3, "unsupported WAV encoding");
+            }
             block_align = Some(u16::from_le_bytes([fmt[12], fmt[13]]) as u64);
         }
         offset += 8 + size + (size & 1);

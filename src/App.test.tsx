@@ -6,15 +6,28 @@ import TranscriptionSettings from "./TranscriptionSettings";
 import * as recorder from "./api/recorder";
 
 vi.mock("./api/recorder", () => ({
+  updateActiveRecording: vi.fn().mockResolvedValue(undefined),
   getAudioDevices: vi.fn(),
+  addRecordingMarker: vi.fn().mockResolvedValue(undefined),
+  listMeetingMarkers: vi.fn().mockResolvedValue([]),
   startRecording: vi.fn(),
   stopRecording: vi.fn(),
   pauseRecording: vi.fn(),
   resumeRecording: vi.fn(),
   subscribeToTranscripts: vi.fn(),
   subscribeToLowDiskStop: vi.fn().mockResolvedValue(() => {}),
+  subscribeToRecordingControl: vi.fn().mockResolvedValue(() => {}),
+  subscribeToDeviceNotice: vi.fn().mockResolvedValue(() => {}),
+  subscribeToDiskWarning: vi.fn().mockResolvedValue(() => {}),
+  subscribeToRecordingLevels: vi.fn().mockResolvedValue(() => {}),
+  subscribeToSignalWarning: vi.fn().mockResolvedValue(() => {}),
+  getRecordingHotkeys: vi.fn().mockResolvedValue([0, 0, 0, 0]),
+  setRecordingHotkeys: vi.fn().mockResolvedValue(undefined),
+  getDiskGuard: vi.fn().mockResolvedValue([500, 100]),
+  setDiskGuard: vi.fn().mockResolvedValue(undefined),
   subscribeToSleepStop: vi.fn().mockResolvedValue(() => {}),
   subscribeToRecordingFailure: vi.fn().mockResolvedValue(() => {}),
+  subscribeToLiveTranscriptionIncomplete: vi.fn().mockResolvedValue(() => {}),
   listMeetings: vi.fn(),
   editTranscriptSegment: vi.fn().mockResolvedValue(undefined),
   renameTranscriptSpeaker: vi.fn().mockResolvedValue(undefined),
@@ -86,6 +99,10 @@ describe("App", () => {
     vi.mocked(recorder.pauseRecording).mockReset().mockResolvedValue("Recording paused");
     vi.mocked(recorder.resumeRecording).mockReset().mockResolvedValue("Recording resumed");
     vi.mocked(recorder.subscribeToTranscripts).mockReset().mockResolvedValue(vi.fn());
+    vi.mocked(recorder.subscribeToLiveTranscriptionIncomplete).mockReset().mockResolvedValue(vi.fn());
+    vi.mocked(recorder.subscribeToRecordingLevels).mockReset().mockResolvedValue(vi.fn());
+    vi.mocked(recorder.addRecordingMarker).mockReset().mockResolvedValue(undefined);
+    vi.mocked(recorder.listMeetingMarkers).mockReset().mockResolvedValue([]);
     vi.mocked(recorder.listMeetings).mockReset().mockResolvedValue([]);
     vi.mocked(recorder.listModels).mockReset().mockResolvedValue([
       {
@@ -123,6 +140,58 @@ describe("App", () => {
   });
 
   afterEach(() => cleanup());
+
+  it("warns about low disk space while recording continues", async () => {
+    let onWarning = () => {};
+    vi.mocked(recorder.subscribeToDiskWarning).mockImplementationOnce(async (handler) => {
+      onWarning = handler;
+      return () => {};
+    });
+    render(<App />);
+    await startRecording();
+    act(() => onWarning());
+    expect(screen.getByText(/disk space is running low/i)).toBeInTheDocument();
+    expect(screen.getByText("RECORDING")).toBeInTheDocument();
+  });
+
+  it("shows live source levels while recording", async () => {
+    let onLevels: (levels: [number, number]) => void = () => {};
+    vi.mocked(recorder.subscribeToRecordingLevels).mockImplementationOnce(async (handler) => {
+      onLevels = handler;
+      return () => {};
+    });
+    render(<App />);
+    await startRecording();
+    act(() => onLevels([0.5, 0.25]));
+    expect(screen.getByLabelText("Microphone level")).toHaveAttribute("value", "0.5");
+    expect(screen.getByLabelText("System audio level")).toHaveAttribute("value", "0.25");
+  });
+
+  it("adds a recording marker with an optional note", async () => {
+    render(<App />);
+    await startRecording();
+    fireEvent.change(screen.getByLabelText(/marker note/i), { target: { value: "Decision" } });
+    fireEvent.click(screen.getByRole("button", { name: /add marker/i }));
+    await waitFor(() => expect(recorder.addRecordingMarker).toHaveBeenCalledWith("Decision"));
+    expect(screen.getByText("Marker added.")).toBeInTheDocument();
+  });
+
+  it("keeps recording active when live transcription is incomplete", async () => {
+    let onWarning = () => {};
+    vi.mocked(recorder.subscribeToLiveTranscriptionIncomplete).mockImplementationOnce(async (handler) => {
+      onWarning = handler;
+      return () => {};
+    });
+    render(<App />);
+    await startRecording();
+    act(() => onWarning());
+    expect(screen.getByText(/live transcription may be incomplete/i)).toBeInTheDocument();
+    expect(screen.getByText("RECORDING")).toBeInTheDocument();
+    expect(recorder.stopRecording).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /stop recording/i }));
+    await waitFor(() => expect(recorder.stopRecording).toHaveBeenCalled());
+    expect(screen.getByText(/live transcription may be incomplete/i)).toBeInTheDocument();
+  });
 
   it("does not replace the current transcript when another meeting finishes", async () => {
     let onProgress: (value: recorder.RetranscriptionProgressDto) => void = () => {};

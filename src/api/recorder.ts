@@ -36,6 +36,7 @@ export type {
 };
 export type BackendError = CommandError;
 export interface AudioDevices { microphones: AudioDevice[]; systems: AudioDevice[]; }
+export type MeetingMarker = [number, number, string];
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
 const isAudioDevice = (value: unknown): value is AudioDevice => isRecord(value) && typeof value.id === "string" && typeof value.name === "string" && typeof value.is_default === "boolean";
@@ -125,6 +126,30 @@ export async function getAudioDevices(): Promise<AudioDevices> {
   } catch (error) { return rethrow(error); }
 }
 
+export async function addRecordingMarker(note: string): Promise<void> {
+  try { await invoke("add_recording_marker", { note }); } catch (error) { return rethrow(error); }
+}
+
+export async function getDiskGuard(): Promise<[number, number]> {
+  try {
+    const result: unknown = await invoke("get_disk_guard");
+    if (!Array.isArray(result) || result.length !== 2 || !result.every(Number.isSafeInteger)) throw new Error("Invalid disk threshold response.");
+    return result as [number, number];
+  } catch (error) { return rethrow(error); }
+}
+
+export async function setDiskGuard(warningMiB: number, stopMiB: number): Promise<void> {
+  try { await invoke("set_disk_guard", { warningMib: warningMiB, stopMib: stopMiB }); } catch (error) { return rethrow(error); }
+}
+
+export async function listMeetingMarkers(meetingId: string): Promise<MeetingMarker[]> {
+  try {
+    const result: unknown = await invoke("list_meeting_markers", { meetingId });
+    if (!Array.isArray(result) || !result.every((item) => Array.isArray(item) && item.length === 3 && Number.isSafeInteger(item[0]) && Number.isSafeInteger(item[1]) && item[1] >= 0 && typeof item[2] === "string")) throw new Error("Invalid marker response.");
+    return result as MeetingMarker[];
+  } catch (error) { return rethrow(error); }
+}
+
 export async function startRecording(micId: string, sysId: string): Promise<string> {
   const validMicId = requireDeviceId(micId, "Microphone");
   const validSysId = requireDeviceId(sysId, "System audio");
@@ -150,6 +175,10 @@ export function subscribeToRecordingFailure(handler: () => void): Promise<() => 
   return listen("recording-failed", () => handler());
 }
 
+export function subscribeToLiveTranscriptionIncomplete(handler: () => void): Promise<() => void> {
+  return listen("live-transcription-incomplete", () => handler());
+}
+
 export function subscribeToRecoveredRecordings(handler: () => void): Promise<() => void> {
   return listen("recordings-recovered", () => handler());
 }
@@ -160,6 +189,24 @@ export function subscribeToSleepStop(handler: () => void): Promise<() => void> {
 
 export function subscribeToLowDiskStop(handler: () => void): Promise<() => void> {
   return listen("recording-low-disk", () => handler());
+}
+
+export function subscribeToDiskWarning(handler: () => void): Promise<() => void> {
+  return listen("recording-disk-warning", () => handler());
+}
+
+export function subscribeToRecordingLevels(handler: (levels: [number, number]) => void): Promise<() => void> {
+  return listen<unknown>("recording-levels", (event) => {
+    const value = event.payload;
+    if (Array.isArray(value) && value.length === 2 && value.every((item) => typeof item === "number" && Number.isFinite(item) && item >= 0 && item <= 1)) handler([value[0], value[1]]);
+  });
+}
+
+export function subscribeToSignalWarning(handler: (warning: "system_quiet" | "microphone_high" | "system_high") => void): Promise<() => void> {
+  return listen<unknown>("recording-signal-warning", (event) => {
+    const warning = event.payload;
+    if (warning === "system_quiet" || warning === "microphone_high" || warning === "system_high") handler(warning);
+  });
 }
 
 export function subscribeToTranscripts(handler: (event: TranscriptEvent) => void): Promise<() => void> {
@@ -403,4 +450,36 @@ export function subscribeToStorageMigrationProgress(
   return listen<unknown>("storage-migration-progress", (event) => {
     if (isMigrationProgress(event.payload)) handler(event.payload);
   });
+}
+
+export function subscribeToDeviceNotice(handler: (message: string) => void): Promise<() => void> {
+  return listen<unknown>("recording-device-notice", ({ payload }) => {
+    if (typeof payload === "string") handler(payload);
+  });
+}
+
+export function subscribeToRecordingControl(handler: (action: string) => void): Promise<() => void> {
+  return listen<unknown>("recording-control", ({ payload }) => {
+    if (typeof payload === "string") handler(payload);
+  });
+}
+
+export type RecordingHotkeys = [number, number, number, number];
+
+export async function getRecordingHotkeys(): Promise<RecordingHotkeys> {
+  try {
+    const value: unknown = await invoke("get_recording_hotkeys");
+    if (!Array.isArray(value) || value.length !== 4 || !value.every((key) => Number.isInteger(key) && key >= 0 && key <= 11)) {
+      throw new Error("Invalid recording shortcut settings.");
+    }
+    return value as RecordingHotkeys;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function setRecordingHotkeys(bindings: RecordingHotkeys): Promise<void> {
+  try { await invoke("set_recording_hotkeys", { bindings }); } catch (error) { return rethrow(error); }
+}
+
+export async function updateActiveRecording(field: "title" | "tag", value: string): Promise<void> {
+  try { await invoke("update_active_recording", { field, value }); } catch (error) { return rethrow(error); }
 }

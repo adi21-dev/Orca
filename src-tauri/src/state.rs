@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -6,6 +6,7 @@ pub(crate) struct RecorderState {
     pub is_running: Arc<AtomicBool>,
     pub is_paused: Arc<AtomicBool>,
     pub current_meeting_id: Arc<Mutex<Option<String>>>,
+    pub captured_ms: Arc<AtomicU64>,
 }
 
 impl RecorderState {
@@ -14,10 +15,18 @@ impl RecorderState {
             is_running: Arc::new(AtomicBool::new(false)),
             is_paused: Arc::new(AtomicBool::new(false)),
             current_meeting_id: Arc::new(Mutex::new(None)),
+            captured_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub(crate) fn try_start(&self, meeting_id: String) -> bool {
+        let Ok(mut current) = self.current_meeting_id.lock() else {
+            return false;
+        };
+        // Stop clears `is_running` before the previous pipeline finishes.
+        if current.is_some() {
+            return false;
+        }
         if self
             .is_running
             .compare_exchange(
@@ -33,14 +42,10 @@ impl RecorderState {
 
         self.is_paused
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        if let Ok(mut current) = self.current_meeting_id.lock() {
-            *current = Some(meeting_id);
-            true
-        } else {
-            self.is_running
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            false
-        }
+        self.captured_ms
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        *current = Some(meeting_id);
+        true
     }
 
     pub(crate) fn stop_for_lifecycle(&self) -> Option<String> {
@@ -78,6 +83,18 @@ mod tests {
     fn duplicate_starts_are_rejected_until_finished() {
         let state = RecorderState::new();
         assert!(state.try_start("one".into()));
+        assert!(!state.try_start("two".into()));
+        state.finish("one");
+        assert!(state.try_start("two".into()));
+    }
+
+    #[test]
+    fn new_recording_waits_until_previous_pipeline_finishes() {
+        let state = RecorderState::new();
+        assert!(state.try_start("one".into()));
+        state
+            .is_running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(!state.try_start("two".into()));
         state.finish("one");
         assert!(state.try_start("two".into()));

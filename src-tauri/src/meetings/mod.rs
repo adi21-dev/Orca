@@ -140,6 +140,53 @@ pub(crate) fn recover_recording_audio(paths: &StoragePaths, db: &Database) -> Re
                 continue;
             }
         };
+        let native = match source.as_str() {
+            "microphone" => &recording.microphone_native,
+            "system" => &recording.system_native,
+            _ => continue,
+        };
+        if let (Some(base), Ok(entries), Ok(directory)) = (
+            native.file_stem().and_then(|name| name.to_str()),
+            std::fs::read_dir(&recording.directory),
+            recording.directory.canonicalize(),
+        ) {
+            for entry in entries.flatten() {
+                let filename = entry.file_name();
+                let Some(name) = filename.to_str().and_then(|name| name.strip_suffix(".wav"))
+                else {
+                    continue;
+                };
+                let is_part = name
+                    .strip_prefix(&format!("{base}-part-"))
+                    .is_some_and(|part| {
+                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                    });
+                if name != base && !is_part {
+                    continue;
+                }
+                let Ok(native_path) = entry.path().canonicalize() else {
+                    continue;
+                };
+                if !native_path.starts_with(&directory) || !native_path.starts_with(&root) {
+                    continue;
+                }
+                if !matches!(
+                    crate::audio::codec::wav_needs_recovery(&native_path),
+                    Ok(true)
+                ) {
+                    continue;
+                }
+                let recovered = native_path.with_file_name(format!("{name}-recovered.wav"));
+                if !recovered.exists() {
+                    match crate::audio::codec::recover_interrupted_wav(&native_path, &recovered) {
+                        Ok(()) => recovered_count += 1,
+                        Err(error) => {
+                            tracing::warn!(%error, meeting_id, source, "unable to recover native WAV")
+                        }
+                    }
+                }
+            }
+        }
         let Ok(path) = path.canonicalize() else {
             continue;
         };
@@ -217,10 +264,11 @@ pub(crate) fn update_status(
         }
     };
 
-    let metadata = with_status(metadata, status, duration_ms);
+    let mut metadata = with_status(metadata, status, duration_ms);
     if let Ok(db) = data_dir_db(paths) {
-        if let Err(error) = db.upsert_meeting(&metadata) {
-            tracing::warn!(error = %error, "failed to update meeting status in the database");
+        match db.update_capture_status(&metadata) {
+            Ok(title) => metadata.title = title,
+            Err(error) => tracing::warn!(%error, "failed to update meeting status in the database"),
         }
         let existing_paths = db
             .get_recording_source_paths(meeting_id)
@@ -345,6 +393,26 @@ mod tests {
             .expect("open")
             .write_all(&2i16.to_le_bytes())
             .expect("append");
+        let native_spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut native = hound::WavWriter::create(&recording.microphone_native, native_spec)
+            .expect("native writer");
+        native.write_sample(0.25_f32).expect("native sample");
+        native.finalize().expect("native finalize");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&recording.microphone_native)
+            .expect("native open")
+            .write_all(&0.5_f32.to_le_bytes())
+            .expect("native append");
+        let native_part = recording
+            .directory
+            .join("microphone-meeting-native-part-0001.wav");
+        std::fs::copy(&recording.microphone_native, native_part).expect("native part");
         let db = crate::storage::Database::open(&root).expect("database");
         db.interrupt_recording("meeting").expect("interrupt");
         assert_eq!(
@@ -354,7 +422,22 @@ mod tests {
         drop(lease);
         assert_eq!(
             super::recover_recording_audio(&paths, &db).expect("unlocked"),
-            1
+            3
+        );
+        let recovered_native = recording
+            .directory
+            .join("microphone-meeting-native-recovered.wav");
+        let native_samples = hound::WavReader::open(recovered_native)
+            .expect("native reader")
+            .samples::<f32>()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("native samples");
+        assert_eq!(native_samples, vec![0.25, 0.5]);
+        assert!(
+            recording
+                .directory
+                .join("microphone-meeting-native-part-0001-recovered.wav")
+                .is_file()
         );
         let source = db
             .get_recording_source_paths("meeting")

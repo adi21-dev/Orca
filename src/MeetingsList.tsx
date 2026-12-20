@@ -164,7 +164,7 @@ export default function MeetingsList({
                 <div className="orca-meeting-badges">
                   {(meeting.status === "interrupted" || meeting.status === "failed") && <span className="orca-badge is-warning">{meeting.status === "interrupted" ? "Interrupted" : "Failed"}</span>}
                   <span className="orca-badge is-codec">{codecLabel}</span>
-                  <span className="orca-badge">{formatBytes(meeting.total_size_bytes)}</span>
+                  <span className="orca-badge" title="Playback audio size; native originals are not included">{formatBytes(meeting.total_size_bytes)} playback</span>
                   <span className="orca-badge">
                     {meeting.version_count} v{meeting.version_count === 1 ? "" : "s"}
                   </span>

@@ -30,7 +30,6 @@ pub(crate) fn spawn(
             Err(error) => {
                 tracing::error!(error = %error, "failed to resolve Whisper model");
                 failed.store(true, Ordering::SeqCst);
-                running.store(false, Ordering::SeqCst);
                 finished.store(true, Ordering::SeqCst);
                 return;
             }
@@ -52,7 +51,6 @@ pub(crate) fn spawn(
 
         let Some(model) = model else {
             failed.store(true, Ordering::SeqCst);
-            running.store(false, Ordering::SeqCst);
             finished.store(true, Ordering::SeqCst);
             return;
         };
@@ -81,7 +79,6 @@ pub(crate) fn spawn(
             Some(session) => session,
             None => {
                     failed.store(true, Ordering::SeqCst);
-                running.store(false, Ordering::SeqCst);
                 finished.store(true, Ordering::SeqCst);
                 return;
             }
@@ -173,7 +170,7 @@ pub(crate) fn spawn(
                             }
                         }
                         Err(e) => {
-                            tracing::error!(error = ?e, "transcription failed; recording will be marked failed");
+                            tracing::error!(error = ?e, "live transcription failed; recording continues");
                             failed.store(true, Ordering::SeqCst);
                         }
                     }

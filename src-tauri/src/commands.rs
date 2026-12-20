@@ -11,11 +11,12 @@ use crate::storage_settings::{
     validate_storage_location,
 };
 use crate::transcription::retranscribe::{self, RetranscriptionManager};
+use anyhow::Context;
 use tauri::Emitter;
 
 #[cfg(test)]
 mod tests {
-    use super::{mark_default_devices, recording_state_message};
+    use super::{mark_default_devices, recording_state_message, recording_window_title};
     use crate::models::AudioDevice;
 
     #[test]
@@ -45,6 +46,23 @@ mod tests {
         assert_eq!(recording_state_message(true, "pause"), "Paused");
         assert_eq!(recording_state_message(true, "resume"), "Resumed");
     }
+
+    #[test]
+    fn window_title_reports_recording_lifecycle() {
+        assert_eq!(
+            recording_window_title(true, false, true),
+            "Orca — Recording"
+        );
+        assert_eq!(
+            recording_window_title(true, true, true),
+            "Orca — Recording paused"
+        );
+        assert_eq!(
+            recording_window_title(false, false, true),
+            "Orca — Finishing recording"
+        );
+        assert_eq!(recording_window_title(false, false, false), "Orca");
+    }
 }
 use crate::pipeline::run_pipeline;
 use crate::state::RecorderState;
@@ -73,6 +91,35 @@ fn recording_state_message(running: bool, action: &str) -> &'static str {
         ("resume", true) => "Resumed",
         ("resume", false) => "Not recording",
         _ => "",
+    }
+}
+
+fn recording_window_title(running: bool, paused: bool, finishing: bool) -> &'static str {
+    if running && paused {
+        "Orca — Recording paused"
+    } else if running {
+        "Orca — Recording"
+    } else if finishing {
+        "Orca — Finishing recording"
+    } else {
+        "Orca"
+    }
+}
+
+fn refresh_recording_title(app: &tauri::AppHandle, state: &RecorderState) {
+    let running = state.is_running.load(Ordering::SeqCst);
+    let paused = state.is_paused.load(Ordering::SeqCst);
+    let finishing = state
+        .current_meeting_id
+        .lock()
+        .map(|id| id.is_some())
+        .unwrap_or(false);
+    let title = recording_window_title(running, paused, finishing);
+    crate::tray::update(app, title, running, paused, finishing);
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(error) = window.set_title(title) {
+            tracing::warn!(%error, "unable to update recording title");
+        }
     }
 }
 // AUDIO DEVICE ENUMERATION
@@ -181,8 +228,14 @@ pub(crate) fn start_recording(
         .map_err(|error| CommandError::from_error(ErrorCode::Storage, "start_recording", error))?;
     let meeting_id = Uuid::new_v4().to_string();
     if !state.try_start(meeting_id.clone()) {
-        return Ok("Already recording".to_string());
+        return Err(CommandError {
+            code: "recording".into(),
+            message:
+                "A recording is active or still finishing. Please wait before starting another."
+                    .into(),
+        });
     }
+    refresh_recording_title(&app, state.inner());
 
     let running = state.is_running.clone();
     let paused = state.is_paused.clone();
@@ -223,6 +276,7 @@ pub(crate) fn start_recording(
         }
 
         recorder_state.finish(&meeting_id);
+        refresh_recording_title(&app, &recorder_state);
         if low_disk {
             let _ = app.emit("recording-low-disk", ());
         } else if sleep_interrupted {
@@ -235,6 +289,96 @@ pub(crate) fn start_recording(
     });
 
     Ok("Recording started".to_string())
+}
+
+#[tauri::command]
+pub(crate) fn get_disk_guard(
+    storage: tauri::State<'_, StorageManager>,
+) -> std::result::Result<(u64, u64), CommandError> {
+    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.disk_guard_mib() })()
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_disk_guard", error))
+}
+
+#[tauri::command]
+pub(crate) fn set_disk_guard(
+    storage: tauri::State<'_, StorageManager>,
+    state: tauri::State<'_, RecorderState>,
+    warning_mib: u64,
+    stop_mib: u64,
+) -> std::result::Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !state.is_running.load(Ordering::SeqCst),
+            "cannot change thresholds while recording"
+        );
+        Database::open(&storage.paths()?.data_root)?.set_disk_guard_mib(warning_mib, stop_mib)
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "set_disk_guard", error))
+}
+
+#[tauri::command]
+pub(crate) fn update_active_recording(
+    storage: tauri::State<'_, StorageManager>,
+    state: tauri::State<'_, RecorderState>,
+    field: String,
+    value: String,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let current = state
+            .current_meeting_id
+            .lock()
+            .map_err(|_| anyhow::anyhow!("recording state unavailable"))?;
+        anyhow::ensure!(
+            state.is_running.load(Ordering::SeqCst),
+            "no active recording"
+        );
+        let id = current.as_deref().context("no active recording")?;
+        let mut db = Database::open(&storage.paths()?.data_root)?;
+        match field.as_str() {
+            "title" => db.rename_meeting(id, &value),
+            "tag" => db.add_meeting_tag(id, &value),
+            _ => anyhow::bail!("invalid metadata field"),
+        }
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Recording, "update_active_recording", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) fn add_recording_marker(
+    storage: tauri::State<'_, StorageManager>,
+    state: tauri::State<'_, RecorderState>,
+    note: String,
+) -> std::result::Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let current = state
+            .current_meeting_id
+            .lock()
+            .map_err(|_| anyhow::anyhow!("recording state unavailable"))?;
+        anyhow::ensure!(
+            state.is_running.load(Ordering::SeqCst),
+            "no active recording"
+        );
+        let meeting_id = current
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("no active recording"))?;
+        let time_ms = state.captured_ms.load(Ordering::Relaxed);
+        Database::open(&storage.paths()?.data_root)?.add_marker(meeting_id, time_ms, &note)?;
+        Ok(())
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Recording, "add_recording_marker", error))
+}
+
+#[tauri::command]
+pub(crate) fn list_meeting_markers(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+) -> std::result::Result<Vec<(i64, u64, String)>, CommandError> {
+    (|| -> anyhow::Result<_> {
+        Database::open(&storage.paths()?.data_root)?.meeting_markers(&meeting_id)
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meeting_markers", error))
 }
 
 #[tauri::command]
@@ -718,6 +862,7 @@ pub(crate) fn confirm_storage_move_cleanup(
 
 #[tauri::command]
 pub(crate) fn stop_recording(
+    app: tauri::AppHandle,
     state: tauri::State<'_, RecorderState>,
 ) -> std::result::Result<String, CommandError> {
     let running = state.is_running.load(Ordering::SeqCst);
@@ -727,6 +872,7 @@ pub(crate) fn stop_recording(
 
     state.is_running.store(false, Ordering::SeqCst);
     state.is_paused.store(false, Ordering::SeqCst);
+    refresh_recording_title(&app, state.inner());
 
     Ok(recording_state_message(true, "stop").to_string())
 }
@@ -737,11 +883,13 @@ pub(crate) fn stop_recording(
 
 #[tauri::command]
 pub(crate) fn pause_recording(
+    app: tauri::AppHandle,
     state: tauri::State<'_, RecorderState>,
 ) -> std::result::Result<String, CommandError> {
     let running = state.is_running.load(Ordering::SeqCst);
     if running {
         state.is_paused.store(true, Ordering::SeqCst);
+        refresh_recording_title(&app, state.inner());
     }
     Ok(recording_state_message(running, "pause").to_string())
 }
@@ -752,11 +900,13 @@ pub(crate) fn pause_recording(
 
 #[tauri::command]
 pub(crate) fn resume_recording(
+    app: tauri::AppHandle,
     state: tauri::State<'_, RecorderState>,
 ) -> std::result::Result<String, CommandError> {
     let running = state.is_running.load(Ordering::SeqCst);
     if running {
         state.is_paused.store(false, Ordering::SeqCst);
+        refresh_recording_title(&app, state.inner());
     }
     Ok(recording_state_message(running, "resume").to_string())
 }

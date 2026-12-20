@@ -8,7 +8,7 @@ Orca is a Windows-only, local meeting recorder built with Tauri v2, Rust, React,
 - Start, pause, resume, and stop one recording at a time.
 - Transcribe five-second audio chunks in a background worker.
 - Label microphone audio as `You` and system audio as `Remote`.
-- Capture separate 16 kHz mono audio streams and recording metadata; finalized audio is normally compressed to FLAC.
+- Capture separate native-format WAV streams and 16 kHz mono derived streams; derived audio is normally compressed to FLAC.
 - Export transcript text as TXT, Markdown, JSON, SRT, or VTT (subtitle export requires a saved transcript).
 
 The current application also has a saved-meeting list, basic search and tags, persistent transcript versions and editing, source-specific playback, model import, background retranscription, and an optional diarization path. These workflows are incomplete relative to V2 and have not all been validated end to end. See the [P0 verification audit](docs/p0-verification-audit.md) and [V2 roadmap](docs/todo.md).
@@ -83,7 +83,7 @@ WASAPI microphone + loopback
 
 The default data root remains the Tauri app-data directory. SQLite now lives at `database/meetings.db`; the legacy `orca.sqlite` is retained, backed up, and migrated transactionally, including V1 transcript segments, audio references, jobs, and meeting duration metadata. Storage-root settings are kept in the OS app-config directory so they remain available when data moves. Recordings and models can use separate folder overrides.
 
-Each meeting uses a validated directory under the active recordings root (`<data-root>/recordings/<meeting-id>` by default; an override is used directly). Capture writes separate 16 kHz mono WAV streams; after recording the application attempts FLAC compression and removes a WAV after successful compression and database update. This is not the native-quality original-audio policy proposed for V2. Move and Copy use resumable file copies with SHA-256 verification; Start fresh requires an empty destination. All modes preserve the old source by default. After a verified Move, the user must explicitly confirm old-folder deletion. Network and removable drive warnings are shown before migration. Unavailable or unwritable folders do not switch the active root. Startup detects stale recordings and attempts WAV recovery. Capture requires at least 100 MiB free space. Stop flushes partial audio and waits up to five seconds for cooperative live-transcription shutdown. Sleep gaps use the safe-stop path. See the [audit](docs/p0-verification-audit.md) for limits and verification status.
+Each meeting uses a validated directory under the active recordings root (`<data-root>/recordings/<meeting-id>` by default; an override is used directly). Capture writes separate native-format WAV streams alongside derived 16 kHz mono streams. Long native streams are split into numbered WAV parts; `native_audio.json` describes their formats and filenames. After recording, the application attempts FLAC compression of the derived streams and removes a derived WAV after successful compression and database update. Native streams are retained. Move and Copy use resumable file copies with SHA-256 verification; Start fresh requires an empty destination. All modes preserve the old source by default. After a verified Move, the user must explicitly confirm old-folder deletion. Network and removable drive warnings are shown before migration. Unavailable or unwritable folders do not switch the active root. Startup detects stale recordings and attempts WAV recovery. Capture requires at least 100 MiB free space by default; warning and stop thresholds can be configured. Stop flushes partial audio and waits up to five seconds for cooperative live-transcription shutdown. Capture retries disconnected devices independently and reopens them after a prolonged interruption. Follow Windows default is available for either source. See the [audit](docs/p0-verification-audit.md) for the baseline and [capture plan](docs/p1-capture-plan.md) for remaining work.
 
 Rust commands return a serializable `{ code, message }` error shape with stable user-safe messages; detailed causes are logged through `tracing`. The frontend converts IPC failures to `Error` objects and displays concise retry/error states.
 
@@ -120,7 +120,7 @@ V1 treats CPU execution as the baseline: the local Whisper path uses `transcribe
 
 ## Known limitations and open items
 
-- Windows audio-device changes, unplug/reconnect, Bluetooth transitions, and sleep/wake recovery are not fully handled; the current behavior is safe-stop and preservation of partial output.
+- Device reconnection and sleep/wake handling need physical Windows device validation.
 - Live transcription shutdown is cooperative; final retranscription uses a supervised child process.
 - Persistent transcripts, editing, library and search exist, but remain incomplete relative to the V2 requirements.
 - Model management, installer/update decisions, broader export formats, diarization, and end-to-end/performance coverage are deferred.

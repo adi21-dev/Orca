@@ -1,6 +1,7 @@
 mod audio;
 mod commands;
 mod errors;
+mod hotkeys;
 mod meetings;
 mod models;
 mod models_catalog;
@@ -9,18 +10,20 @@ mod state;
 mod storage;
 mod storage_settings;
 mod transcription;
+mod tray;
 
 use commands::{
-    add_meeting_tag, cancel_retranscription, check_storage_location, confirm_storage_move_cleanup,
-    edit_transcript_segment, get_audio_devices, get_automatic_transcription,
-    get_default_final_model, get_meeting_notes, get_meeting_transcript,
-    get_storage_migration_state, get_storage_settings, import_model, list_meeting_tags,
-    list_meetings, list_models, meeting_jobs, merge_transcript_speakers, migrate_storage,
-    pause_recording, reassign_segment_speaker, recording_playback_path, remove_meeting_tag,
-    rename_meeting, rename_transcript_speaker, resume_recording, retry_retranscription,
-    save_meeting_notes, save_storage_settings, search_meeting_content,
-    set_active_transcript_version, set_automatic_transcription, set_default_final_model,
-    start_recording, start_retranscription, stop_recording,
+    add_meeting_tag, add_recording_marker, cancel_retranscription, check_storage_location,
+    confirm_storage_move_cleanup, edit_transcript_segment, get_audio_devices,
+    get_automatic_transcription, get_default_final_model, get_disk_guard, get_meeting_notes,
+    get_meeting_transcript, get_storage_migration_state, get_storage_settings, import_model,
+    list_meeting_markers, list_meeting_tags, list_meetings, list_models, meeting_jobs,
+    merge_transcript_speakers, migrate_storage, pause_recording, reassign_segment_speaker,
+    recording_playback_path, remove_meeting_tag, rename_meeting, rename_transcript_speaker,
+    resume_recording, retry_retranscription, save_meeting_notes, save_storage_settings,
+    search_meeting_content, set_active_transcript_version, set_automatic_transcription,
+    set_default_final_model, set_disk_guard, start_recording, start_retranscription,
+    stop_recording,
 };
 use state::RecorderState;
 use storage_settings::StorageManager;
@@ -49,6 +52,9 @@ pub fn run() {
         .manage(RecorderState::new())
         .manage(RetranscriptionManager::new())
         .setup(|app| {
+            if let Err(error) = tray::install(app.handle()) {
+                tracing::warn!(%error, "unable to install tray controls");
+            }
             let config_dir = app.path().app_config_dir()?;
             let data_dir = app.path().app_data_dir()?;
             let config_dir =
@@ -56,6 +62,7 @@ pub fn run() {
             let storage = StorageManager::open(&config_dir, &data_dir)?;
             let paths = storage.paths()?;
             app.manage(storage);
+            app.manage(hotkeys::start(app.handle().clone()));
 
             if paths.data_root.is_dir() {
                 match storage::Database::open(&paths.data_root) {
@@ -97,11 +104,18 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_audio_devices,
+            hotkeys::get_recording_hotkeys,
+            hotkeys::set_recording_hotkeys,
             get_default_final_model,
             set_default_final_model,
             get_automatic_transcription,
             set_automatic_transcription,
+            get_disk_guard,
+            set_disk_guard,
             start_recording,
+            add_recording_marker,
+            commands::update_active_recording,
+            list_meeting_markers,
             stop_recording,
             pause_recording,
             resume_recording,

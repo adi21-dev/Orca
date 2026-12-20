@@ -183,4 +183,5 @@ pub(crate) struct StreamState {
     pub time_ms: u64,
     pub source_name: &'static str,
     pub speaker_name: &'static str,
+    pub level_peak: f32,
 }
