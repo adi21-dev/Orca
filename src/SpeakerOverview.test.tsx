@@ -1,0 +1,15 @@
+import { describe, expect, it } from "vitest";
+import { speakerSummaries } from "./SpeakerOverview";
+
+describe("speakerSummaries", () => {
+  it("counts overlapping intervals once and keeps audio sources separate", () => {
+    const base = { id: 1, text: "x", is_edited: false };
+    const result = speakerSummaries([
+      { ...base, source: "system", speaker: "A", start_ms: 0, end_ms: 2000 },
+      { ...base, source: "system", speaker: "A", start_ms: 1000, end_ms: 3000 },
+      { ...base, source: "microphone", speaker: "A", start_ms: 0, end_ms: 500 },
+    ]);
+    expect(result.map((item) => item.totalMs)).toEqual([3000, 500]);
+    expect(result[0].sampleMs).toBe(0);
+  });
+});

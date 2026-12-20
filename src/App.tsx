@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import StorageSettingsPanel from "./StorageSettingsPanel";
 import InstalledModels from "./InstalledModels";
+import SpeakerOverview from "./SpeakerOverview";
 import TranscriptionSettings from "./TranscriptionSettings";
 import MeetingsList from "./MeetingsList";
 import { subtitles } from "./subtitles";
@@ -673,6 +674,7 @@ function App() {
               </div>
             )}
             {selectedMeeting && !isRecording && <RecordingPlayer key={selectedMeeting.meeting_id} meeting={selectedMeeting} playerRef={playerRef} />}
+            {selectedMeeting && !isRecording && transcriptDetail?.meeting_id === selectedMeetingId && <SpeakerOverview segments={transcriptDetail.segments} onSeek={(source, timeMs) => playerRef.current?.seek(source, timeMs)} />}
             <section className="orca-card" aria-label="Transcript workspace">
               <div className="orca-card-header">
                 <div className="orca-card-title-group">

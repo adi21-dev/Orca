@@ -1,0 +1,38 @@
+import type { TranscriptSegmentDto } from "./api/recorder";
+
+type Source = "microphone" | "system";
+type Props = { segments: TranscriptSegmentDto[]; onSeek: (source: Source, timeMs: number) => void };
+
+export function speakerSummaries(segments: TranscriptSegmentDto[]) {
+  const groups = new Map<string, { source: Source; speaker: string; intervals: [number, number][] }>();
+  for (const segment of segments) {
+    if (segment.source !== "microphone" && segment.source !== "system") continue;
+    const key = JSON.stringify([segment.source, segment.speaker]);
+    const group = groups.get(key) ?? { source: segment.source, speaker: segment.speaker, intervals: [] };
+    if (segment.end_ms > segment.start_ms) group.intervals.push([segment.start_ms, segment.end_ms]);
+    groups.set(key, group);
+  }
+  return [...groups.values()].map((group) => {
+    const intervals = group.intervals.sort((a, b) => a[0] - b[0]);
+    let total = 0, start = -1, end = -1;
+    for (const [nextStart, nextEnd] of intervals) {
+      if (nextStart > end) { if (start >= 0) total += end - start; start = nextStart; end = nextEnd; }
+      else end = Math.max(end, nextEnd);
+    }
+    if (start >= 0) total += end - start;
+    return { ...group, totalMs: total, sampleMs: intervals[0]?.[0] ?? null };
+  });
+}
+
+export default function SpeakerOverview({ segments, onSeek }: Props) {
+  const speakers = speakerSummaries(segments);
+  if (!speakers.length) return null;
+  return <section className="orca-card" aria-label="Speakers">
+    <h2 className="orca-card-title">Speakers</h2>
+    <p>Talk time is estimated from transcript segment durations.</p>
+    <ul>{speakers.map(({ source, speaker, intervals, totalMs, sampleMs }) => <li key={JSON.stringify([source, speaker])}>
+      {speaker} ({source}) — {Math.floor(totalMs / 60000)}m {String(Math.floor(totalMs / 1000) % 60).padStart(2, "0")}s · {intervals.length} segments{" "}
+      {sampleMs !== null && <button type="button" onClick={() => onSeek(source, sampleMs)}>Seek to sample</button>}
+    </li>)}</ul>
+  </section>;
+}
