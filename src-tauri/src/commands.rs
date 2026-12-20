@@ -333,6 +333,23 @@ pub(crate) async fn import_model(app: tauri::AppHandle, source_path: String) -> 
 }
 
 #[tauri::command]
+pub(crate) fn get_default_final_model(storage: tauri::State<'_, StorageManager>) -> Result<Option<String>, CommandError> {
+    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.default_final_model() })()
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_default_final_model", error))
+}
+
+#[tauri::command]
+pub(crate) fn set_default_final_model(app: tauri::AppHandle, storage: tauri::State<'_, StorageManager>, model_id: Option<String>) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        if let Some(id) = model_id.as_deref() {
+            let model = crate::models_catalog::resolve_model_by_id(&app, id)?;
+            anyhow::ensure!(model.info.roles.iter().any(|role| role == "asr"), "Model is not listed as a speech model");
+        }
+        Database::open(&storage.paths()?.data_root)?.set_default_final_model(model_id.as_deref())
+    })().map_err(|error| CommandError::from_error(ErrorCode::Storage, "set_default_final_model", error))
+}
+
+#[tauri::command]
 pub(crate) fn get_automatic_transcription(storage: tauri::State<'_, StorageManager>) -> Result<bool, CommandError> {
     (|| -> anyhow::Result<bool> { Database::open(&storage.paths()?.data_root)?.automatic_transcription_enabled() })()
         .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_automatic_transcription", error))

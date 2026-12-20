@@ -140,8 +140,9 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
     }
     let db = Database::open(&paths.data_root)?;
     if db.has_active_recording()? { return Ok(()); }
+    let preferred_model = db.default_final_model()?;
     if let Some(meeting_id) = db.pending_automatic_meeting()?
-        && let Some(model) = models_catalog::list_models(app)?.into_iter().find(|model| model.roles.iter().any(|role| role == "asr"))
+        && let Some(model) = models_catalog::list_models(app)?.into_iter().find(|model| model.roles.iter().any(|role| role == "asr") && preferred_model.as_ref().is_none_or(|id| &model.id == id))
     {
         let request = RetranscribeRequestDto { meeting_id: meeting_id.clone(), asr_model_id: model.id, diarization_model_id: None, num_speakers: None };
         if let Some(id) = db.enqueue_automatic_job(&meeting_id, &serde_json::to_string(&request)?)? {

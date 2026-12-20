@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { importModel, listModels, type ModelInfoDto } from "./api/recorder";
+import { importModel, listModels, getDefaultFinalModel, setDefaultFinalModel, type ModelInfoDto } from "./api/recorder";
 
 export default function InstalledModels() {
+  const [defaultModel, setDefaultModel] = useState<string | null>(null);
   const [models, setModels] = useState<ModelInfoDto[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sourcePath, setSourcePath] = useState("");
@@ -11,8 +12,8 @@ export default function InstalledModels() {
 
   useEffect(() => {
     let active = true;
-    listModels().then((result) => {
-      if (active) { setModels(result); setError(null); }
+    Promise.all([listModels(), getDefaultFinalModel()]).then(([result, preferred]) => {
+      if (active) { setModels(result); setDefaultModel(preferred); setError(null); }
     }).catch((cause: unknown) => {
       if (active) { setModels(null); setError(`Unable to load models: ${String(cause)}`); }
     });
@@ -36,6 +37,16 @@ export default function InstalledModels() {
   return <section className="orca-card orca-installed-models" aria-label="Installed models">
     <h2 className="orca-card-title">Installed models</h2>
     <p>Models in the configured model folder are detected when refreshed.</p>
+    <label>Default final transcription model
+      <select aria-label="Default final transcription model" value={defaultModel ?? ""} onChange={(event) => {
+        const selected = event.target.value || null;
+        void setDefaultFinalModel(selected).then(() => { setDefaultModel(selected); setError(null); }).catch((cause) => setError(`Unable to save default model: ${String(cause)}`));
+      }}>
+        <option value="">First available speech model</option>
+        {defaultModel && models && !models.some((model) => model.id === defaultModel) && <option value={defaultModel}>Unavailable: {defaultModel}</option>}
+        {models?.filter((model) => model.roles.includes("asr")).map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
+      </select>
+    </label>
     <button type="button" className="orca-btn orca-btn-sm" onClick={() => { setError(null); setModels(null); setRevision((value) => value + 1); }}>Refresh models</button>
     <form onSubmit={(event) => { event.preventDefault(); void handleImport(); }}>
       <label htmlFor="model-import-path">Path to a local GGUF model</label>

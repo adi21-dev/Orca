@@ -29,6 +29,8 @@ vi.mock("./api/recorder", () => ({
   saveMeetingNotes: vi.fn().mockResolvedValue(undefined),
   listModels: vi.fn(),
   getMeetingJobs: vi.fn().mockResolvedValue([]),
+  getDefaultFinalModel: vi.fn().mockResolvedValue(null),
+  setDefaultFinalModel: vi.fn().mockResolvedValue(undefined),
   getAutomaticTranscription: vi.fn().mockResolvedValue(true),
   setAutomaticTranscription: vi.fn().mockResolvedValue(undefined),
   importModel: vi.fn(),
@@ -139,6 +141,16 @@ describe("App", () => {
     fireEvent.click(checkbox);
     await waitFor(() => expect(recorder.setAutomaticTranscription).toHaveBeenCalledWith(false));
     await waitFor(() => expect(checkbox).not.toBeChecked());
+  });
+
+  it("selects the saved final model for manual retranscription", async () => {
+    vi.mocked(recorder.getDefaultFinalModel).mockResolvedValueOnce("local:chosen.gguf");
+    vi.mocked(recorder.listModels).mockResolvedValueOnce([
+      { id: "local:first.gguf", name: "First", file_name: "first.gguf", size_bytes: 10, is_bundled: false, roles: ["asr"], max_speakers: null },
+      { id: "local:chosen.gguf", name: "Chosen", file_name: "chosen.gguf", size_bytes: 10, is_bundled: false, roles: ["asr"], max_speakers: null },
+    ]);
+    render(<RetranscribeModal meetingId="m" isOpen progress={null} onClose={() => {}} onStarted={() => {}} />);
+    await waitFor(() => expect(screen.getByLabelText("Transcription Model (ASR)")).toHaveValue("local:chosen.gguf"));
   });
 
   it("shows queued position and cancels a queued job from history", async () => {

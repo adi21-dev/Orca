@@ -4,6 +4,7 @@ import {
   getMeetingJobs,
   type MeetingJob,
   listModels,
+  getDefaultFinalModel,
   startRetranscription,
   retryRetranscription,
   type ModelInfoDto,
@@ -66,15 +67,14 @@ export default function RetranscribeModal({
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
-    listModels()
-      .then((result) => {
+    Promise.all([listModels(), getDefaultFinalModel()])
+      .then(([result, preferred]) => {
         if (cancelled) return;
         setModels(result);
         setError(null);
-        const defaultAsr = result.find((m) => m.roles.includes("asr"));
-        if (defaultAsr) {
-          setSelectedAsrId((prev) => prev || defaultAsr.id);
-        }
+        const defaultAsr = result.find((m) => m.roles.includes("asr") && (!preferred || m.id === preferred));
+        setSelectedAsrId(defaultAsr?.id ?? "");
+        if (preferred && !defaultAsr) setError("The default transcription model is unavailable. Choose another model or update the default in settings.");
         const defaultDiarize = result.find((m) => m.roles.includes("diarize"));
         if (defaultDiarize) {
           setSelectedDiarizeId((prev) => prev || defaultDiarize.id);

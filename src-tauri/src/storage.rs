@@ -696,6 +696,19 @@ impl Database {
         Ok(self.connection.last_insert_rowid())
     }
 
+    pub(crate) fn default_final_model(&self) -> Result<Option<String>> {
+        Ok(self.connection.query_row("SELECT value FROM settings WHERE key='default_final_model'", [], |row| row.get(0)).optional()?)
+    }
+
+    pub(crate) fn set_default_final_model(&self, id: Option<&str>) -> Result<()> {
+        if let Some(id) = id {
+            self.connection.execute("INSERT INTO settings(key,value) VALUES ('default_final_model',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [id])?;
+        } else {
+            self.connection.execute("DELETE FROM settings WHERE key='default_final_model'", [])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn automatic_transcription_enabled(&self) -> Result<bool> {
         Ok(self.connection.query_row(
             "SELECT CAST(value AS INTEGER) >= 0 FROM settings WHERE key='automatic_transcription_since'", [], |row| row.get(0),
@@ -1370,6 +1383,16 @@ mod tests {
         db.finish_job_error(first, "failed", "test").expect("finish");
         assert_eq!(db.claim_queued_job().expect("claim").expect("job").0, third);
         assert!(db.claim_queued_job().expect("empty").is_none());
+    }
+
+    #[test]
+    fn final_model_default_can_be_saved_and_cleared() {
+        let db = Database::in_memory().expect("database");
+        assert_eq!(db.default_final_model().expect("default"), None);
+        db.set_default_final_model(Some("local:model.gguf")).expect("set");
+        assert_eq!(db.default_final_model().expect("get").as_deref(), Some("local:model.gguf"));
+        db.set_default_final_model(None).expect("clear");
+        assert_eq!(db.default_final_model().expect("get"), None);
     }
 
     #[test]
