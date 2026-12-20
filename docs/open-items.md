@@ -1,6 +1,6 @@
 # Open Items
 
-This document tracks planned or deferred work outside the current V1 baseline. It is not a list of implemented behavior. Current V1 behavior is summarized at the end of this document and in the root README.
+This document tracks operational follow-ups. For the current code audit and validation status, see [P0 verification](./p0-verification-audit.md). Some implementation now exists for the items below; remaining work is identified by scope rather than implying a feature is entirely absent.
 
 ## Windows audio recovery
 
@@ -34,7 +34,7 @@ This document tracks planned or deferred work outside the current V1 baseline. I
 
 **Scope: architectural**
 
-Rust threads should not be forcibly terminated. If Whisper inference can ignore cooperative cancellation, move inference into a separate worker process:
+Final retranscription already uses a supervised child process. Live transcription still runs in a thread and uses bounded cooperative shutdown. Evaluate isolating live inference if it can ignore cancellation:
 
 - Send transcription requests to the worker process.
 - Send cooperative cancellation requests.
@@ -44,9 +44,9 @@ Rust threads should not be forcibly terminated. If Whisper inference can ignore 
 
 ## Persistent data follow-ups
 
-- Wire speaker, audio-file, and processing-job tables into application workflows and UI.
+- Complete the existing speaker, audio-file, and processing-job workflows and UI.
 - Improve repair flows so they can report or recover missing audio and transcript content where possible.
-- Add a recording heartbeat so startup recovery can distinguish a crashed process from an intentionally active recording.
+- Validate the existing recording heartbeat and startup recovery against real crashes and concurrently active processes.
 
 ## Current behavior
 

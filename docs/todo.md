@@ -11,9 +11,9 @@ Add focused tests with each phase. Phase 9 is the final cross-feature validation
 ## Phase 0 — Validate technology and resolve scope (M0)
 
 - [ ] Resolve the PRD section 13 decisions: required languages beyond English and Hindi (Marathi is optional), acceptable remote-speaker limit, optional Windows accelerator backends, speaker-library scope, default compression policy, and portable build versus installer/auto-update.
-- [x] Add a local CPU batch benchmark runner, provenance-checked manifest example, protocol, and findings record. See [benchmark protocol](./benchmarking/README.md) and [Phase 0 findings](./benchmarking/phase-0-findings.md).
+- [ ] Restore or add a local CPU batch benchmark runner, provenance-checked manifest example, protocol, and findings record. These artifacts are not present in this checkout; see the [verification audit](./p0-verification-audit.md).
 - [ ] Add peak process RAM measurement to the benchmark, covering model load and inference; evaluate `sysinfo` and document whether readings are sampled or true OS high-water marks, including their limitations.
-- [ ] Benchmark transcribe.cpp through transcribe-cpp on representative CPU-only, integrated-graphics, and discrete-GPU systems. Measure live latency, final-pass speed, memory, optional backend compatibility, and automatic CPU fallback. The current runner only measures CPU batch inference; no authorized corpus/model run or GPU-tier result is available.
+- [ ] Benchmark transcribe.cpp through transcribe-cpp on representative CPU-only, integrated-graphics, and discrete-GPU systems. Measure live latency, final-pass speed, memory, optional backend compatibility, and automatic CPU fallback. No benchmark runner or authorized corpus/model results were found in this checkout.
 - [ ] Add a separate native-streaming benchmark with configurable 500 ms and 1000 ms audio-feed intervals, if supported by the selected engine API. Measure time from first speech to first non-empty output, partial-text revisions, and feed-to-output latency; distinguish simulation from real-time capture and define scoring before comparison. Test the VAD-gated 5-second batch fallback separately.
 - [ ] Compare streaming-capable live models and final ASR models for the agreed languages. Test the model lease/Busy constraint for concurrent source streams and live/final jobs, including cancellation and errors.
 - [ ] Evaluate Silero VAD and natural-pause segmentation, model input limits, timestamp accuracy, and resampling to 16 kHz mono PCM.
@@ -140,7 +140,7 @@ Completion gate: the complete workflow is usable by keyboard, in both themes, an
 - [ ] Verify privacy and security: offline recording/transcription/diarization/search, no telemetry by default, explicit user-initiated optional networking, least-privilege Tauri permissions, strict CSP, and sanitized paths.
 - [ ] Run unit/integration regressions for storage, search, merge/alignment, migration, versions, and recovery. Validate crashes, power loss, unavailable drives, full disks, interrupted jobs, and interrupted migrations.
 - [ ] Validate performance/resource behavior across the M0 hardware tiers: UI interactions under 100 ms, 2-hour meeting open under 500 ms, libraries of 1,000+ meetings, recordings of 4+ hours, and resumable migrations over 50 GB. Recheck the provisional transcription/diarization targets agreed in M0.
-- [ ] Run every PRD acceptance criterion V2-01 through V2-15 and V1 AC-01 through AC-15. Verify all six transcript export formats and CPU-only operation.
+- [ ] Locate the V1 AC-01 through AC-15 definitions, then run them alongside PRD criteria V2-01 through V2-15. Verify the five transcript export formats named in V2-11 and CPU-only operation.
 - [ ] Run the PRD end-to-end scenario in Google Meet and Microsoft Teams: two remote participants, metadata/marker entry, live copy, headset reconnect, final transcript/diarization, speaker rename/text edit, search-to-audio, folder migration, and Markdown/SRT/JSON export.
 - [ ] Produce and validate the Windows 10/11 release artifact selected in Phase 0. Add installer/auto-update only if explicitly included in scope.
 
