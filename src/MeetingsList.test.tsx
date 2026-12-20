@@ -50,3 +50,14 @@ it("refreshes an active search after adding a tag", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Add" }));
   await waitFor(() => expect(searchMeetingContent).toHaveBeenCalledTimes(2));
 });
+
+
+it("uses the field value to highlight scoped search results", async () => {
+  const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: null, system_recording: null, audio_codec: null, total_size_bytes: 0, active_version_id: null, version_count: 0 };
+  vi.mocked(listMeetingTags).mockResolvedValue([]);
+  vi.mocked(searchMeetingContent).mockResolvedValue([["m", "Speaker", "Alice"]]);
+  render(<MeetingsList meetings={[meeting]} selectedMeetingId={null} onSelect={vi.fn()} onRefresh={vi.fn()} />);
+  fireEvent.change(screen.getByRole("searchbox", { name: /search meetings/i }), { target: { value: "speaker:Alice" } });
+  const match = await screen.findByText("Alice");
+  expect(match.tagName).toBe("MARK");
+});

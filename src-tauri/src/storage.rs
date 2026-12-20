@@ -203,18 +203,23 @@ impl Database {
     pub(crate) fn search_meeting_content(&self, query: &str) -> Result<Vec<(String, String, String)>> {
         let query = query.trim();
         if query.is_empty() { return Ok(Vec::new()); }
+        let (field, term) = match query.split_once(':') {
+            Some((field, term)) if ["title", "notes", "tag", "speaker", "transcript"].iter().any(|candidate| field.eq_ignore_ascii_case(candidate)) => (Some(field.to_ascii_lowercase()), term.trim()),
+            _ => (None, query),
+        };
+        if term.is_empty() { return Ok(Vec::new()); }
         let mut stmt = self.connection.prepare(
-            "SELECT m.id, 'Title', m.title FROM meetings m WHERE m.deleted_at_ms IS NULL AND instr(lower(m.title), lower(?1)) > 0
+            "SELECT m.id, 'Title', m.title FROM meetings m WHERE m.deleted_at_ms IS NULL AND (?2 IS NULL OR ?2='title') AND instr(lower(m.title), lower(?1)) > 0
              UNION ALL
-             SELECT m.id, 'Notes', substr(m.notes, max(1, instr(lower(m.notes), lower(?1)) - 40), 120) FROM meetings m WHERE m.deleted_at_ms IS NULL AND instr(lower(m.notes), lower(?1)) > 0
+             SELECT m.id, 'Notes', substr(m.notes, max(1, instr(lower(m.notes), lower(?1)) - 40), 120) FROM meetings m WHERE m.deleted_at_ms IS NULL AND (?2 IS NULL OR ?2='notes') AND instr(lower(m.notes), lower(?1)) > 0
              UNION ALL
-             SELECT m.id, 'Tag', t.name FROM meetings m JOIN meeting_tags mt ON mt.meeting_id=m.id JOIN tags t ON t.id=mt.tag_id WHERE m.deleted_at_ms IS NULL AND instr(lower(t.name), lower(?1)) > 0
+             SELECT m.id, 'Tag', t.name FROM meetings m JOIN meeting_tags mt ON mt.meeting_id=m.id JOIN tags t ON t.id=mt.tag_id WHERE m.deleted_at_ms IS NULL AND (?2 IS NULL OR ?2='tag') AND instr(lower(t.name), lower(?1)) > 0
              UNION ALL
-             SELECT m.id, 'Speaker', s.speaker_label FROM meetings m JOIN segments s ON s.meeting_id=m.id AND (s.version_id=m.active_version_id OR (m.active_version_id IS NULL AND s.version_id IS NULL)) WHERE m.deleted_at_ms IS NULL AND instr(lower(s.speaker_label), lower(?1)) > 0 GROUP BY m.id, s.speaker_label
+             SELECT m.id, 'Speaker', s.speaker_label FROM meetings m JOIN segments s ON s.meeting_id=m.id AND (s.version_id=m.active_version_id OR (m.active_version_id IS NULL AND s.version_id IS NULL)) WHERE m.deleted_at_ms IS NULL AND (?2 IS NULL OR ?2='speaker') AND instr(lower(s.speaker_label), lower(?1)) > 0 GROUP BY m.id, s.speaker_label
              UNION ALL
-             SELECT m.id, 'Transcript', substr(s.text, max(1, instr(lower(s.text), lower(?1)) - 40), 120) FROM meetings m JOIN segments s ON s.meeting_id=m.id AND (s.version_id=m.active_version_id OR (m.active_version_id IS NULL AND s.version_id IS NULL)) WHERE m.deleted_at_ms IS NULL AND instr(lower(s.text), lower(?1)) > 0 ORDER BY 1 LIMIT 500"
+             SELECT m.id, 'Transcript', substr(s.text, max(1, instr(lower(s.text), lower(?1)) - 40), 120) FROM meetings m JOIN segments s ON s.meeting_id=m.id AND (s.version_id=m.active_version_id OR (m.active_version_id IS NULL AND s.version_id IS NULL)) WHERE m.deleted_at_ms IS NULL AND (?2 IS NULL OR ?2='transcript') AND instr(lower(s.text), lower(?1)) > 0 ORDER BY 1 LIMIT 500"
         )?;
-        let rows = stmt.query_map([query], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let rows = stmt.query_map(params![term, field], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -1500,6 +1505,9 @@ mod tests {
         assert_eq!(db.search_meeting_content("roadmap").expect("tag")[0].1, "Tag");
         db.rename_transcript_speaker("m", 1, "system", "Remote 1", "Alice").expect("rename");
         assert_eq!(db.search_meeting_content("alice").expect("speaker")[0].1, "Speaker");
+        assert_eq!(db.search_meeting_content("speaker:alice").expect("scoped")[0].1, "Speaker");
+        assert!(db.search_meeting_content("notes:alice").expect("other field").is_empty());
+        assert!(db.search_meeting_content("speaker:").expect("empty").is_empty());
         assert!(db.search_meeting_content("Remote 1").expect("old").is_empty());
         db.remove_meeting_tag("m", "Roadmap").expect("remove");
         assert!(db.search_meeting_content("roadmap").expect("removed").is_empty());

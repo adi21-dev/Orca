@@ -75,6 +75,8 @@ export default function MeetingsList({
   const selectedTags = tags.filter((tag) => tag[0] === selectedMeetingId);
   const [search, setSearch] = useState("");
   const query = search.trim().toLocaleLowerCase();
+  const scopedMatch = /^(title|notes|tag|speaker|transcript):/i.exec(query);
+  const highlightQuery = scopedMatch ? query.slice(scopedMatch[0].length).trim() : query;
   const [matches, setMatches] = useState<[string, string, string][]>([]);
   const [searchError, setSearchError] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -87,7 +89,7 @@ export default function MeetingsList({
     }, 200);
     return () => { active = false; clearTimeout(timer); };
   }, [query, meetings, tags]);
-  const filteredMeetings = meetings.filter((meeting) => (!tagFilter || tags.some((tag) => tag[0] === meeting.meeting_id && tag[1] === tagFilter)) && (meeting.title.toLocaleLowerCase().includes(query) || (!!query && matches.some((match) => match[0] === meeting.meeting_id)) ));
+  const filteredMeetings = meetings.filter((meeting) => (!tagFilter || tags.some((tag) => tag[0] === meeting.meeting_id && tag[1] === tagFilter)) && ((!scopedMatch && meeting.title.toLocaleLowerCase().includes(query)) || (!!query && matches.some((match) => match[0] === meeting.meeting_id)) ));
 
   return (
     <section className="orca-meetings" aria-label="Saved Meetings">
@@ -109,7 +111,7 @@ export default function MeetingsList({
         type="search"
         className="orca-input orca-meetings-search"
         aria-label="Search meetings"
-        placeholder="Search meetings"
+        placeholder="Search meetings (e.g. speaker:Alice)"
         value={search}
         onChange={(event) => { setMatches([]); setSearchError(false); setLoading(!!event.target.value.trim()); setSearch(event.target.value); }}
       />
@@ -154,11 +156,11 @@ export default function MeetingsList({
                 aria-current={isSelected ? "true" : undefined}
               >
                 <div className="orca-meeting-row">
-                  <span className="orca-meeting-name">{highlightMatch(meeting.title, query)}</span>
+                  <span className="orca-meeting-name">{highlightMatch(meeting.title, highlightQuery)}</span>
                   <span className="orca-meeting-meta">{formatDuration(meeting.duration_ms)}</span>
                 </div>
                 <div className="orca-meeting-meta">{formatDateShort(meeting.start_time_ms)}</div>
-                {query && matches.filter((match) => match[0] === meeting.meeting_id).slice(0, 1).map((match) => <div className="orca-meeting-meta" key={match[1]}>{match[1]}: …{highlightMatch(match[2], query)}…</div>)}
+                {query && matches.filter((match) => match[0] === meeting.meeting_id).slice(0, 1).map((match) => <div className="orca-meeting-meta" key={match[1]}>{match[1]}: …{highlightMatch(match[2], highlightQuery)}…</div>)}
                 <div className="orca-meeting-badges">
                   {(meeting.status === "interrupted" || meeting.status === "failed") && <span className="orca-badge is-warning">{meeting.status === "interrupted" ? "Interrupted" : "Failed"}</span>}
                   <span className="orca-badge is-codec">{codecLabel}</span>
