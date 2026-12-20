@@ -204,7 +204,13 @@ impl Database {
         let query = query.trim();
         if query.is_empty() { return Ok(Vec::new()); }
         let mut stmt = self.connection.prepare(
-            "SELECT m.id, 'Notes', substr(m.notes, max(1, instr(lower(m.notes), lower(?1)) - 40), 120) FROM meetings m WHERE m.deleted_at_ms IS NULL AND instr(lower(m.notes), lower(?1)) > 0
+            "SELECT m.id, 'Title', m.title FROM meetings m WHERE m.deleted_at_ms IS NULL AND instr(lower(m.title), lower(?1)) > 0
+             UNION ALL
+             SELECT m.id, 'Notes', substr(m.notes, max(1, instr(lower(m.notes), lower(?1)) - 40), 120) FROM meetings m WHERE m.deleted_at_ms IS NULL AND instr(lower(m.notes), lower(?1)) > 0
+             UNION ALL
+             SELECT m.id, 'Tag', t.name FROM meetings m JOIN meeting_tags mt ON mt.meeting_id=m.id JOIN tags t ON t.id=mt.tag_id WHERE m.deleted_at_ms IS NULL AND instr(lower(t.name), lower(?1)) > 0
+             UNION ALL
+             SELECT m.id, 'Speaker', s.speaker_label FROM meetings m JOIN segments s ON s.meeting_id=m.id AND (s.version_id=m.active_version_id OR (m.active_version_id IS NULL AND s.version_id IS NULL)) WHERE m.deleted_at_ms IS NULL AND instr(lower(s.speaker_label), lower(?1)) > 0 GROUP BY m.id, s.speaker_label
              UNION ALL
              SELECT m.id, 'Transcript', substr(s.text, max(1, instr(lower(s.text), lower(?1)) - 40), 120) FROM meetings m JOIN segments s ON s.meeting_id=m.id AND (s.version_id=m.active_version_id OR (m.active_version_id IS NULL AND s.version_id IS NULL)) WHERE m.deleted_at_ms IS NULL AND instr(lower(s.text), lower(?1)) > 0 ORDER BY 1 LIMIT 500"
         )?;
@@ -1447,6 +1453,23 @@ mod tests {
         let count: i64 = db.connection.query_row("SELECT COUNT(*) FROM transcript_versions WHERE meeting_id='m'", [], |row| row.get(0)).expect("versions");
         assert_eq!(count, 0);
         assert_eq!(db.meeting_jobs("m").expect("jobs")[0].2, "interrupted");
+    }
+
+    #[test]
+    fn search_tracks_titles_tags_and_active_speaker_changes() {
+        let mut db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Planning',0,0,'','','completed',0)", []).expect("meeting");
+        db.connection.execute("INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test','')", []).expect("version");
+        db.connection.execute("UPDATE meetings SET active_version_id=1 WHERE id='m'", []).expect("active version");
+        db.connection.execute("INSERT INTO segments(meeting_id,version_id,source,speaker_label,start_ms,end_ms,text) VALUES ('m',1,'system','Remote 1',0,1,'initial')", []).expect("segment");
+        db.add_meeting_tag("m", "Roadmap").expect("tag");
+        assert_eq!(db.search_meeting_content("planning").expect("title")[0].1, "Title");
+        assert_eq!(db.search_meeting_content("roadmap").expect("tag")[0].1, "Tag");
+        db.rename_transcript_speaker("m", 1, "system", "Remote 1", "Alice").expect("rename");
+        assert_eq!(db.search_meeting_content("alice").expect("speaker")[0].1, "Speaker");
+        assert!(db.search_meeting_content("Remote 1").expect("old").is_empty());
+        db.remove_meeting_tag("m", "Roadmap").expect("remove");
+        assert!(db.search_meeting_content("roadmap").expect("removed").is_empty());
     }
 
     #[test]

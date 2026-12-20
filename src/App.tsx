@@ -295,6 +295,7 @@ function App() {
       await editTranscriptSegment(selectedMeetingId, versionId, segmentId, text);
       setEditingSegment(null);
       loadTranscript(selectedMeetingId, versionId);
+      refreshMeetings();
     } catch (err) { setError(`Failed to update transcript: ${String(err)}`); }
     finally { setSegmentSaving(false); }
   };
@@ -306,6 +307,7 @@ function App() {
     try {
       await reassignSegmentSpeaker(selectedMeetingId, versionId, segmentId, speaker);
       loadTranscript(selectedMeetingId, versionId);
+      refreshMeetings();
     } catch (err) { setError(`Failed to reassign speaker: ${String(err)}`); }
     finally { setSpeakerSaving(false); }
   };
@@ -324,6 +326,7 @@ function App() {
       setSpeakerEdit(null);
       setError(null);
       loadTranscript(selectedMeetingId, versionId);
+      refreshMeetings();
     } catch (err) { setError(`Failed to rename speaker: ${String(err)}`); }
     finally { setSpeakerSaving(false); }
   };
