@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, expect, it, vi } from "vitest";
 import MeetingsList from "./MeetingsList";
 vi.mock("./api/recorder", () => ({ searchMeetingContent: vi.fn().mockResolvedValue([]), listMeetingTags: vi.fn().mockResolvedValue([]), addMeetingTag: vi.fn(), removeMeetingTag: vi.fn() }));
-import type { MeetingSummaryDto } from "./api/recorder";
+import { addMeetingTag, listMeetingTags, searchMeetingContent, type MeetingSummaryDto } from "./api/recorder";
 
 afterEach(cleanup);
 
@@ -15,7 +15,8 @@ it("filters meeting titles case-insensitively and restores the list when cleared
   render(<MeetingsList meetings={[meeting("1", "Project Alpha"), meeting("2", "Weekly review")]} selectedMeetingId={null} onSelect={vi.fn()} onRefresh={vi.fn()} />);
   const search = screen.getByRole("searchbox", { name: /search meetings/i });
   fireEvent.change(search, { target: { value: " ALPHA " } });
-  expect(screen.getByText("Project Alpha")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /Project Alpha/i })).toBeInTheDocument();
+  expect(screen.getByText("Alpha").tagName).toBe("MARK");
   expect(screen.queryByText("Weekly review")).not.toBeInTheDocument();
   fireEvent.change(search, { target: { value: "missing" } });
   await waitFor(() => expect(screen.getByText("No meetings match your search or tag filter.")).toBeInTheDocument());
@@ -34,4 +35,18 @@ it("marks interrupted and failed recordings in the list", () => {
   expect(screen.getByText("Interrupted")).toBeInTheDocument();
   expect(screen.getByText("Failed")).toBeInTheDocument();
   expect(screen.getAllByText(/Interrupted|Failed/)).toHaveLength(2);
+});
+
+
+it("refreshes an active search after adding a tag", async () => {
+  const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: null, system_recording: null, audio_codec: null, total_size_bytes: 0, active_version_id: null, version_count: 0 };
+  vi.mocked(listMeetingTags).mockResolvedValueOnce([]).mockResolvedValueOnce([["m", "Roadmap"]]);
+  vi.mocked(addMeetingTag).mockResolvedValueOnce(undefined);
+  vi.mocked(searchMeetingContent).mockClear().mockResolvedValue([]);
+  render(<MeetingsList meetings={[meeting]} selectedMeetingId="m" onSelect={vi.fn()} onRefresh={vi.fn()} />);
+  fireEvent.change(screen.getByRole("searchbox", { name: /search meetings/i }), { target: { value: "roadmap" } });
+  await waitFor(() => expect(searchMeetingContent).toHaveBeenCalledTimes(1));
+  fireEvent.change(screen.getByLabelText("New tag"), { target: { value: "Roadmap" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  await waitFor(() => expect(searchMeetingContent).toHaveBeenCalledTimes(2));
 });

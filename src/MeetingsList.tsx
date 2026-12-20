@@ -34,6 +34,13 @@ function formatDateShort(ms: number): string {
   });
 }
 
+function highlightMatch(text: string, query: string) {
+  if (!query) return text;
+  const index = text.toLocaleLowerCase().indexOf(query);
+  if (index < 0) return text;
+  return <>{text.slice(0, index)}<mark>{text.slice(index, index + query.length)}</mark>{text.slice(index + query.length)}</>;
+}
+
 export default function MeetingsList({
   meetings,
   selectedMeetingId,
@@ -79,7 +86,7 @@ export default function MeetingsList({
         .catch(() => { if (active) { setSearchError(true); setLoading(false); } });
     }, 200);
     return () => { active = false; clearTimeout(timer); };
-  }, [query, meetings]);
+  }, [query, meetings, tags]);
   const filteredMeetings = meetings.filter((meeting) => (!tagFilter || tags.some((tag) => tag[0] === meeting.meeting_id && tag[1] === tagFilter)) && (meeting.title.toLocaleLowerCase().includes(query) || (!!query && matches.some((match) => match[0] === meeting.meeting_id)) ));
 
   return (
@@ -147,11 +154,11 @@ export default function MeetingsList({
                 aria-current={isSelected ? "true" : undefined}
               >
                 <div className="orca-meeting-row">
-                  <span className="orca-meeting-name">{meeting.title}</span>
+                  <span className="orca-meeting-name">{highlightMatch(meeting.title, query)}</span>
                   <span className="orca-meeting-meta">{formatDuration(meeting.duration_ms)}</span>
                 </div>
                 <div className="orca-meeting-meta">{formatDateShort(meeting.start_time_ms)}</div>
-                {query && matches.filter((match) => match[0] === meeting.meeting_id).slice(0, 1).map((match) => <div className="orca-meeting-meta" key={match[1]}>{match[1]}: …{match[2]}…</div>)}
+                {query && matches.filter((match) => match[0] === meeting.meeting_id).slice(0, 1).map((match) => <div className="orca-meeting-meta" key={match[1]}>{match[1]}: …{highlightMatch(match[2], query)}…</div>)}
                 <div className="orca-meeting-badges">
                   {(meeting.status === "interrupted" || meeting.status === "failed") && <span className="orca-badge is-warning">{meeting.status === "interrupted" ? "Interrupted" : "Failed"}</span>}
                   <span className="orca-badge is-codec">{codecLabel}</span>
