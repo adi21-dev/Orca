@@ -504,6 +504,16 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn merge_transcript_speakers(&self, meeting_id: &str, version_id: i64, source: &str, from: &str, into: &str) -> Result<()> {
+        anyhow::ensure!(!from.is_empty() && !into.is_empty() && from != into, "Invalid speaker merge");
+        let changed = self.connection.execute(
+            "UPDATE segments SET speaker_label=?1 WHERE meeting_id=?2 AND version_id=?3 AND source=?4 AND speaker_label=?5 AND EXISTS (SELECT 1 FROM segments target WHERE target.meeting_id=?2 AND target.version_id=?3 AND target.source=?4 AND target.speaker_label=?1)",
+            params![into, meeting_id, version_id, source, from],
+        )?;
+        anyhow::ensure!(changed > 0, "Source or target speaker not found");
+        Ok(())
+    }
+
     pub(crate) fn rename_transcript_speaker(&mut self, meeting_id: &str, version_id: i64, source: &str, old_name: &str, new_name: &str) -> Result<()> {
         let name = new_name.trim();
         anyhow::ensure!(!name.is_empty() && name.chars().count() <= 100, "Invalid speaker name");
@@ -1470,6 +1480,18 @@ mod tests {
         assert!(db.search_meeting_content("Remote 1").expect("old").is_empty());
         db.remove_meeting_tag("m", "Roadmap").expect("remove");
         assert!(db.search_meeting_content("roadmap").expect("removed").is_empty());
+    }
+
+    #[test]
+    fn speaker_merge_is_scoped_to_source_and_version() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        db.connection.execute("INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test',''),(2,'m',0,'test','')", []).expect("versions");
+        db.connection.execute("INSERT INTO segments(meeting_id,version_id,source,speaker_label,start_ms,end_ms,text) VALUES ('m',1,'system','A',0,1,'a'),('m',1,'system','B',1,2,'b'),('m',2,'system','A',0,1,'c'),('m',1,'microphone','A',0,1,'d')", []).expect("segments");
+        assert!(db.merge_transcript_speakers("m", 1, "system", "A", "missing").is_err());
+        db.merge_transcript_speakers("m", 1, "system", "A", "B").expect("merge");
+        let count: i64 = db.connection.query_row("SELECT count(*) FROM segments WHERE speaker_label='A'", [], |row| row.get(0)).expect("count");
+        assert_eq!(count, 2);
     }
 
     #[test]

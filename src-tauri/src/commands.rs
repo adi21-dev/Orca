@@ -312,6 +312,12 @@ pub(crate) fn reassign_segment_speaker(storage: tauri::State<'_, StorageManager>
 }
 
 #[tauri::command]
+pub(crate) fn merge_transcript_speakers(storage: tauri::State<'_, StorageManager>, meeting_id: String, version_id: i64, source: String, from: String, into: String) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> { Database::open(&storage.paths()?.data_root)?.merge_transcript_speakers(&meeting_id, version_id, &source, &from, &into) })()
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "merge_transcript_speakers", error))
+}
+
+#[tauri::command]
 pub(crate) fn rename_transcript_speaker(storage: tauri::State<'_, StorageManager>, meeting_id: String, version_id: i64, source: String, old_name: String, new_name: String) -> Result<(), CommandError> {
     (|| -> anyhow::Result<()> { Database::open(&storage.paths()?.data_root)?.rename_transcript_speaker(&meeting_id, version_id, &source, &old_name, &new_name) })()
         .map_err(|error| CommandError::from_error(ErrorCode::Storage, "rename_transcript_speaker", error))

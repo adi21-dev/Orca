@@ -25,6 +25,7 @@ import {
   editTranscriptSegment,
   renameTranscriptSpeaker,
   reassignSegmentSpeaker,
+  mergeTranscriptSpeakers,
   getMeetingTranscript,
   listMeetings,
   pauseRecording,
@@ -309,6 +310,18 @@ function App() {
       loadTranscript(selectedMeetingId, versionId);
       refreshMeetings();
     } catch (err) { setError(`Failed to reassign speaker: ${String(err)}`); }
+    finally { setSpeakerSaving(false); }
+  };
+
+  const mergeSpeaker = async (source: string, from: string, into: string) => {
+    const versionId = transcriptDetail?.selected_version?.id;
+    if (!selectedMeetingId || versionId == null || !into) return;
+    setSpeakerSaving(true);
+    try {
+      await mergeTranscriptSpeakers(selectedMeetingId, versionId, source, from, into);
+      loadTranscript(selectedMeetingId, versionId);
+      refreshMeetings();
+    } catch (err) { setError(`Failed to merge speakers: ${String(err)}`); }
     finally { setSpeakerSaving(false); }
   };
 
@@ -779,6 +792,14 @@ function App() {
                             <label>Assign speaker
                               <select aria-label={`Assign speaker for segment at ${formatTime(segment.start_ms)}`} value={segment.speaker} disabled={speakerSaving} onChange={(event) => void reassignSpeaker(segment.id, event.target.value)}>
                                 {[...new Set(transcriptDetail.segments.filter((item) => item.source === segment.source).map((item) => item.speaker))].map((speaker) => <option key={speaker} value={speaker}>{speaker}</option>)}
+                              </select>
+                            </label>
+                          )}
+                          {segment && transcriptDetail && transcriptDetail.segments.findIndex((item) => item.source === segment.source && item.speaker === segment.speaker) === index && new Set(transcriptDetail.segments.filter((item) => item.source === segment.source).map((item) => item.speaker)).size > 1 && (
+                            <label>Merge speaker into
+                              <select aria-label={`Merge ${segment.speaker} into`} value="" disabled={speakerSaving} onChange={(event) => void mergeSpeaker(segment.source, segment.speaker, event.target.value)}>
+                                <option value="">Choose speaker</option>
+                                {[...new Set(transcriptDetail.segments.filter((item) => item.source === segment.source && item.speaker !== segment.speaker).map((item) => item.speaker))].map((speaker) => <option key={speaker} value={speaker}>{speaker}</option>)}
                               </select>
                             </label>
                           )}
