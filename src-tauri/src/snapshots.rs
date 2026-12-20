@@ -54,9 +54,37 @@ struct Envelope {
 
 #[derive(Serialize)]
 pub(crate) struct RebuildReport {
-    pub candidate_database: String,
+    pub candidate_database: Option<String>,
     pub meetings: usize,
     pub warnings: Vec<String>,
+}
+
+fn read_record(entry: &std::fs::DirEntry) -> Result<Payload> {
+    anyhow::ensure!(
+        entry.file_type()?.is_file() && entry.metadata()?.len() <= 100 * 1024 * 1024,
+        "record is not a regular file or exceeds the size limit"
+    );
+    let envelope: Envelope =
+        serde_json::from_slice(&std::fs::read(entry.path())?).context("invalid JSON")?;
+    let expected = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&envelope.payload)?)
+    );
+    anyhow::ensure!(
+        envelope.payload.schema == 1,
+        "unsupported record version {}",
+        envelope.payload.schema
+    );
+    anyhow::ensure!(envelope.checksum == expected, "checksum mismatch");
+    anyhow::ensure!(
+        entry.file_name().to_string_lossy()
+            == format!(
+                "{:x}.json",
+                Sha256::digest(envelope.payload.meeting_id.as_bytes())
+            ),
+        "identity does not match the filename"
+    );
+    Ok(envelope.payload)
 }
 
 fn sql_value(value: &Value) -> Result<rusqlite::types::Value> {
@@ -132,36 +160,30 @@ fn restore_path(
 pub(crate) fn rebuild(paths: &crate::storage_settings::StoragePaths) -> Result<RebuildReport> {
     let directory = paths.transcripts.join("meeting-records");
     let mut records = Vec::new();
+    let mut warnings = Vec::new();
     for entry in std::fs::read_dir(&directory).context("no published meeting records found")? {
         let entry = entry?;
         if entry.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        anyhow::ensure!(
-            entry.file_type()?.is_file() && entry.metadata()?.len() <= 100 * 1024 * 1024,
-            "invalid meeting record file"
-        );
-        let envelope: Envelope = serde_json::from_slice(&std::fs::read(entry.path())?)
-            .context("invalid meeting record")?;
-        let expected = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&envelope.payload)?)
-        );
-        anyhow::ensure!(
-            envelope.checksum == expected && envelope.payload.schema == 1,
-            "meeting record checksum or version is invalid"
-        );
-        anyhow::ensure!(
-            entry.file_name().to_string_lossy()
-                == format!(
-                    "{:x}.json",
-                    Sha256::digest(envelope.payload.meeting_id.as_bytes())
-                ),
-            "meeting record identity does not match its filename"
-        );
-        records.push(envelope.payload);
+        match read_record(&entry) {
+            Ok(payload) => records.push(payload),
+            Err(error) => warnings.push(format!(
+                "Could not restore record {}: {error:#}",
+                entry.file_name().to_string_lossy()
+            )),
+        }
     }
-    anyhow::ensure!(!records.is_empty(), "no published meeting records found");
+    if records.is_empty() {
+        if warnings.is_empty() {
+            warnings.push("No published meeting records were found.".into());
+        }
+        return Ok(RebuildReport {
+            candidate_database: None,
+            meetings: 0,
+            warnings,
+        });
+    }
     let candidate_root = paths
         .backups
         .join(format!("rebuild-{}", uuid::Uuid::new_v4().simple()));
@@ -170,7 +192,6 @@ pub(crate) fn rebuild(paths: &crate::storage_settings::StoragePaths) -> Result<R
     let tx = db.connection.transaction()?;
     tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
     let mut globals: BTreeMap<(String, i64), Map<String, Value>> = BTreeMap::new();
-    let mut warnings = Vec::new();
     match Connection::open_with_flags(&paths.database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .and_then(|source| source.query_row("SELECT COUNT(*) FROM snapshot_outbox WHERE generation>published_generation", [], |row| row.get::<_, i64>(0))) {
         Ok(count) if count > 0 => warnings.push(format!("{count} meeting records have unpublished changes; this copy may not contain the latest edits.")),
@@ -264,11 +285,13 @@ pub(crate) fn rebuild(paths: &crate::storage_settings::StoragePaths) -> Result<R
     );
     db.checkpoint()?;
     Ok(RebuildReport {
-        candidate_database: candidate_root
-            .join("database")
-            .join("meetings.db")
-            .to_string_lossy()
-            .into_owned(),
+        candidate_database: Some(
+            candidate_root
+                .join("database")
+                .join("meetings.db")
+                .to_string_lossy()
+                .into_owned(),
+        ),
         meetings,
         warnings,
     })
@@ -480,7 +503,8 @@ mod tests {
         let report = rebuild(&paths).expect("rebuild");
         assert_eq!(report.meetings, 1);
         assert!(report.warnings.is_empty());
-        let rebuilt = Connection::open(&report.candidate_database).expect("candidate");
+        let rebuilt = Connection::open(report.candidate_database.as_ref().expect("candidate path"))
+            .expect("candidate");
         let values: (String, i64, String, String) = rebuilt.query_row("SELECT m.notes,m.active_version_id,s.text,s.original_text FROM meetings m JOIN segments s ON s.meeting_id=m.id", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).expect("restored");
         assert_eq!(
             values,
@@ -495,12 +519,35 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("checksum mismatch"))
         );
+        let invalid = paths
+            .transcripts
+            .join("meeting-records")
+            .join("unreadable.json");
+        std::fs::write(&invalid, b"not json").expect("damaged second record");
+        let partial = rebuild(&paths).expect("partial recovery");
+        assert_eq!(partial.meetings, 1);
+        assert!(partial.candidate_database.is_some());
+        assert!(
+            partial
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("unreadable.json"))
+        );
+        std::fs::remove_file(invalid).expect("remove damaged second record");
         let record = paths
             .transcripts
             .join("meeting-records")
             .join(format!("{:x}.json", Sha256::digest(b"m")));
         std::fs::write(record, b"damaged").expect("damage");
-        assert!(rebuild(&paths).is_err());
+        let damaged_report = rebuild(&paths).expect("damaged record report");
+        assert!(damaged_report.candidate_database.is_none());
+        assert_eq!(damaged_report.meetings, 0);
+        assert!(
+            damaged_report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Could not restore record"))
+        );
         let title: String = db
             .connection
             .query_row("SELECT title FROM meetings WHERE id='m'", [], |row| {

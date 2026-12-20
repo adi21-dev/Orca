@@ -450,7 +450,7 @@ export async function checkDatabaseIntegrity(): Promise<boolean> {
   } catch (error) { return rethrow(error); }
 }
 
-export interface RebuildReport { candidate_database: string; meetings: number; warnings: string[] }
+export interface RebuildReport { candidate_database: string | null; meetings: number; warnings: string[] }
 
 export interface StorageUsage { name: string; path: string; used_bytes: string | null; available_bytes: string | null; error: string | null }
 
@@ -471,7 +471,7 @@ export async function rebuildMeetingRecords(): Promise<RebuildReport> {
     const result: unknown = await invoke("rebuild_meeting_records");
     if (typeof result !== "object" || result === null) throw new Error("Invalid rebuild report.");
     const report = result as Record<string, unknown>;
-    if (typeof report.candidate_database !== "string" || typeof report.meetings !== "number" || !Array.isArray(report.warnings) || !report.warnings.every((item: unknown) => typeof item === "string")) throw new Error("Invalid rebuild report.");
+    if ((report.candidate_database !== null && typeof report.candidate_database !== "string") || typeof report.meetings !== "number" || !Array.isArray(report.warnings) || !report.warnings.every((item: unknown) => typeof item === "string")) throw new Error("Invalid rebuild report.");
     return report as unknown as RebuildReport;
   } catch (error) { return rethrow(error); }
 }

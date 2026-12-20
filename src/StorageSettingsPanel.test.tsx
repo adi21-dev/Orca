@@ -56,6 +56,14 @@ describe("StorageSettingsPanel", () => {
     expect(screen.getByText("Missing recording: audio.wav")).toBeInTheDocument();
   });
 
+  it("reports damaged records without presenting a recovery copy", async () => {
+    vi.mocked(recorder.rebuildMeetingRecords).mockResolvedValue({ candidate_database: null, meetings: 0, warnings: ["Could not restore record damaged.json: invalid JSON"] });
+    render(<StorageSettingsPanel disabled={false} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Build recovery copy" }));
+    expect(await screen.findByText("No recovery copy was created.")).toBeInTheDocument();
+    expect(screen.getByText(/damaged.json/)).toBeInTheDocument();
+  });
+
   it("displays measured usage and unavailable folders", async () => {
     vi.mocked(recorder.getStorageUsage).mockResolvedValue([
       { name: "Data", path: "C:\\Orca", used_bytes: "1073741824", available_bytes: "2147483648", error: null },

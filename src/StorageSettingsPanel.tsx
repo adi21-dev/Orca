@@ -259,8 +259,8 @@ export default function StorageSettingsPanel({ disabled }: Props) {
             <button type="button" className="orca-btn" onClick={() => void handleIntegrityCheck()} disabled={disabled || isBusy}>Check database</button>
             <button type="button" className="orca-btn" onClick={() => void handleRebuild()} disabled={disabled || isBusy}>Build recovery copy</button>
             {rebuildReport && <div role="status">
-              <p>Recovery copy contains {rebuildReport.meetings} meetings: {rebuildReport.candidate_database}</p>
-              <p>The current database remains active. Review the recovery copy before using it.</p>
+              {rebuildReport.candidate_database ? <><p>Recovery copy contains {rebuildReport.meetings} meetings: {rebuildReport.candidate_database}</p>
+              <p>The current database remains active. Review the recovery copy before using it.</p></> : <p>No recovery copy was created.</p>}
               {rebuildReport.warnings.length > 0 && <ul>{[...new Set(rebuildReport.warnings)].map((warning) => <li key={warning}>{warning}</li>)}</ul>}
             </div>}
           </div>
