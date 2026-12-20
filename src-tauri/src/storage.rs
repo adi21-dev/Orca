@@ -17,10 +17,10 @@ pub(crate) const MIB: u64 = 1024 * 1024;
 pub(crate) const DEFAULT_DISK_WARNING_MIB: u64 = 500;
 pub(crate) const DEFAULT_DISK_STOP_MIB: u64 = 100;
 pub(crate) const RECORDING_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
-const CURRENT_SCHEMA_VERSION: i64 = 8;
+const CURRENT_SCHEMA_VERSION: i64 = 9;
 
 pub(crate) struct Database {
-    connection: Connection,
+    pub(crate) connection: Connection,
 }
 
 pub(crate) struct JobChunkCheckpoint {
@@ -30,6 +30,18 @@ pub(crate) struct JobChunkCheckpoint {
     pub end_ms: u64,
     pub speaker_label: String,
     pub text: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct QueueJob {
+    pub id: i64,
+    pub meeting_id: String,
+    pub meeting_title: String,
+    pub status: String,
+    pub phase: String,
+    pub progress: f64,
+    pub error: Option<String>,
+    pub position: Option<i64>,
 }
 
 impl Database {
@@ -52,11 +64,23 @@ impl Database {
         let version = read_schema_version(&connection)?;
         if version > 0 && version < CURRENT_SCHEMA_VERSION {
             std::fs::create_dir_all(&backup_dir)?;
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis();
-            let backup_path = backup_dir.join(format!("meetings-pre-migration-{timestamp}.sqlite"));
+            let backup_path = backup_dir.join(format!("pre-{}.db", uuid::Uuid::new_v4().simple()));
             backup_database(&connection, &backup_path)?;
+            let backup = Connection::open_with_flags(
+                &backup_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .context("failed to open pre-migration backup")?;
+            let integrity: String =
+                backup.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+            anyhow::ensure!(
+                integrity == "ok",
+                "pre-migration backup failed integrity check: {integrity}"
+            );
+            anyhow::ensure!(
+                read_schema_version(&backup)? == version,
+                "pre-migration backup schema version mismatch"
+            );
         }
 
         Self::from_connection(connection)
@@ -65,6 +89,11 @@ impl Database {
         Self::from_connection(Connection::open_in_memory()?)
     }
     fn from_connection(mut connection: Connection) -> Result<Self> {
+        let existing_version = read_schema_version(&connection)?;
+        anyhow::ensure!(
+            existing_version <= CURRENT_SCHEMA_VERSION,
+            "database schema version {existing_version} is newer than supported version {CURRENT_SCHEMA_VERSION}"
+        );
         connection.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY); PRAGMA journal_mode=WAL;")?;
         let version: i64 = connection.query_row(
             "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
@@ -146,6 +175,9 @@ impl Database {
                 8,
                 "ALTER TABLE jobs ADD COLUMN phase TEXT NOT NULL DEFAULT 'queued';",
             )?;
+        }
+        if version < 9 {
+            Self::apply_migration(&mut connection, 9, &crate::snapshots::outbox_schema())?;
         }
         // Automatic processing applies only to recordings started after this
         // setting is initialized or re-enabled, never to a pre-existing library.
@@ -800,6 +832,25 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    pub(crate) fn processing_queue(&self) -> Result<Vec<QueueJob>> {
+        let mut statement = self.connection.prepare(
+            "SELECT j.id,j.meeting_id,m.title,j.status,j.phase,j.progress,j.error, CASE WHEN j.status='queued' THEN (SELECT COUNT(*) FROM jobs q WHERE q.queue_managed=1 AND q.status='queued' AND q.id<=j.id) ELSE NULL END FROM jobs j JOIN meetings m ON m.id=j.meeting_id WHERE j.queue_managed=1 ORDER BY CASE WHEN j.status IN ('running','pausing','cancelling') THEN 0 WHEN j.status='queued' THEN 1 WHEN j.status IN ('paused','interrupted') THEN 2 ELSE 3 END, CASE WHEN j.status='queued' THEN j.id ELSE -j.id END LIMIT 200"
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(QueueJob {
+                id: row.get(0)?,
+                meeting_id: row.get(1)?,
+                meeting_title: row.get(2)?,
+                status: row.get(3)?,
+                phase: row.get(4)?,
+                progress: row.get(5)?,
+                error: row.get(6)?,
+                position: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub(crate) fn create_job(
         &self,
         meeting_id: &str,
@@ -913,6 +964,31 @@ impl Database {
         )?)
     }
 
+    pub(crate) fn idle_plugged_scheduling(&self) -> Result<bool> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT value='1' FROM settings WHERE key='idle_plugged_scheduling'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub(crate) fn set_idle_plugged_scheduling(&self, enabled: bool) -> Result<()> {
+        self.connection.execute("INSERT INTO settings(key,value) VALUES ('idle_plugged_scheduling',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [if enabled { "1" } else { "0" }])?;
+        Ok(())
+    }
+
+    pub(crate) fn set_queued_phase(&self, phase: &str) -> Result<()> {
+        self.connection.execute(
+            "UPDATE jobs SET phase=?1 WHERE queue_managed=1 AND status='queued' AND phase<>?1",
+            [phase],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn set_automatic_transcription(&self, enabled: bool) -> Result<()> {
         let since = if enabled { current_time_ms()? } else { -1 };
         self.connection.execute(
@@ -949,6 +1025,7 @@ impl Database {
 
     /// The caller must hold the exclusive process lease for this data root.
     pub(crate) fn recover_queue(&self) -> Result<usize> {
+        self.connection.execute("UPDATE jobs SET status='paused', phase='paused' WHERE queue_managed=1 AND status='pausing'", [])?;
         self.connection.execute(
             "UPDATE jobs SET status='cancelled' WHERE queue_managed=1 AND status='cancelling'",
             [],
@@ -969,13 +1046,29 @@ impl Database {
 
     pub(crate) fn request_job_cancel(&self, job_id: i64) -> Result<Option<(String, String)>> {
         Ok(self.connection.query_row(
-            "UPDATE jobs SET status=CASE WHEN status IN ('queued','interrupted') THEN 'cancelled' ELSE 'cancelling' END, error='Cancelled by user' WHERE id=?1 AND queue_managed=1 AND status IN ('queued','running','interrupted') RETURNING meeting_id, status", [job_id],
+            "UPDATE jobs SET status=CASE WHEN status IN ('queued','interrupted','paused') THEN 'cancelled' ELSE 'cancelling' END, error='Cancelled by user' WHERE id=?1 AND queue_managed=1 AND status IN ('queued','running','interrupted','paused','pausing') RETURNING meeting_id, status", [job_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?)
     }
 
     pub(crate) fn job_cancellation_requested(&self, job_id: i64) -> Result<bool> {
-        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status IN ('cancelling','interrupted'))", [job_id], |row| row.get(0))?)
+        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status IN ('cancelling','interrupted','pausing'))", [job_id], |row| row.get(0))?)
+    }
+
+    pub(crate) fn pause_job(&self, meeting_id: &str, job_id: i64) -> Result<bool> {
+        Ok(self.connection.execute("UPDATE jobs SET status=CASE WHEN status='running' THEN 'pausing' ELSE 'paused' END, phase=CASE WHEN status='running' THEN 'pausing' ELSE 'paused' END WHERE id=?1 AND meeting_id=?2 AND queue_managed=1 AND status IN ('queued','running','interrupted')", params![job_id, meeting_id])? == 1)
+    }
+
+    pub(crate) fn finish_job_pause(&self, job_id: i64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE jobs SET status='paused', phase='paused' WHERE id=?1 AND status='pausing'",
+            [job_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn resume_job(&self, meeting_id: &str, job_id: i64) -> Result<bool> {
+        Ok(self.connection.execute("UPDATE jobs SET status='queued', phase='queued', error=NULL WHERE id=?1 AND meeting_id=?2 AND queue_managed=1 AND status='paused'", params![job_id, meeting_id])? == 1)
     }
 
     pub(crate) fn checkpoint_metadata(&self, job_id: i64) -> Result<Option<(String, String)>> {
@@ -983,6 +1076,21 @@ impl Database {
             "SELECT identity_json, diarization_json FROM job_checkpoint_metadata WHERE job_id=?1", [job_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?)
+    }
+
+    pub(crate) fn discard_stale_checkpoints(&self, job_id: i64, identity: &str) -> Result<()> {
+        let tx = self.connection.unchecked_transaction()?;
+        let deleted = tx.execute(
+            "DELETE FROM job_checkpoint_metadata WHERE job_id=?1 AND identity_json=?2 AND EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='running')",
+            params![job_id, identity],
+        )?;
+        anyhow::ensure!(
+            deleted == 1,
+            "job or checkpoint changed while resetting stale work"
+        );
+        tx.execute("DELETE FROM job_checkpoints WHERE job_id=?1", [job_id])?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) fn save_checkpoint_metadata(
@@ -1223,11 +1331,19 @@ impl Database {
             .as_millis() as i64;
         self.recover_interrupted_at(now_ms)
     }
-    fn integrity_check(&self) -> Result<bool> {
+    pub(crate) fn integrity_check(&self) -> Result<bool> {
         Ok(self
             .connection
             .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?
             == "ok")
+    }
+
+    pub(crate) fn check_file_integrity(path: &Path) -> Result<bool> {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let result: String =
+            connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        Ok(result == "ok")
     }
     fn clear_meetings(&self) -> Result<()> {
         self.connection.execute("DELETE FROM meetings", [])?;
@@ -1682,6 +1798,23 @@ mod tests {
     }
 
     #[test]
+    fn processing_queue_reports_jobs_across_meetings_in_queue_order() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute_batch("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('a','First',0,0,'','','completed',0),('b','Second',0,0,'','','completed',0)").expect("meetings");
+        let first = db.enqueue_job("a", "{}").expect("first job");
+        let second = db.enqueue_job("b", "{}").expect("second job");
+        let queue = db.processing_queue().expect("queue");
+        assert_eq!(queue.len(), 2);
+        assert_eq!((queue[0].id, queue[0].position), (first, Some(1)));
+        assert_eq!((queue[1].id, queue[1].position), (second, Some(2)));
+        assert_eq!(queue[1].meeting_title, "Second");
+        db.claim_queued_job().expect("claim");
+        let queue = db.processing_queue().expect("queue");
+        assert_eq!(queue[0].status, "running");
+        assert_eq!(queue[1].position, Some(1));
+    }
+
+    #[test]
     fn final_model_default_can_be_saved_and_cleared() {
         let db = Database::in_memory().expect("database");
         assert_eq!(db.default_final_model().expect("default"), None);
@@ -2102,13 +2235,109 @@ mod tests {
     #[test]
     fn sqlite_migrations_create_schema_and_indexes() {
         let db = Database::in_memory().expect("database");
-        assert_eq!(db.schema_version().expect("version"), 8);
+        assert_eq!(db.schema_version().expect("version"), 9);
         assert!(db.table_exists("meetings").expect("table"));
         assert!(
             db.index_exists("idx_transcript_segments_meeting_time")
                 .expect("index")
         );
         assert!(db.index_exists("idx_segments_version_time").expect("index"));
+    }
+
+    #[test]
+    fn file_integrity_check_does_not_create_missing_database() {
+        let root = std::env::temp_dir().join(format!("orca-integrity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("directory");
+        let path = root.join("missing.sqlite");
+        assert!(Database::check_file_integrity(&path).is_err());
+        assert!(!path.exists());
+        let connection = rusqlite::Connection::open(&path).expect("create database");
+        connection
+            .execute_batch("CREATE TABLE sample(value TEXT)")
+            .expect("schema");
+        drop(connection);
+        assert!(Database::check_file_integrity(&path).expect("integrity"));
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn paused_jobs_preserve_checkpoints_and_do_not_restart_automatically() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        let job = db.enqueue_job("m", "{}").expect("enqueue");
+        assert!(db.pause_job("m", job).expect("pause queued"));
+        db.recover_queue().expect("recover");
+        assert!(db.claim_queued_job().expect("claim").is_none());
+        assert!(!db.resume_job("other", job).expect("wrong meeting"));
+        assert!(db.resume_job("m", job).expect("resume"));
+        assert_eq!(db.claim_queued_job().expect("claim").expect("job").0, job);
+        let chunk = super::JobChunkCheckpoint {
+            source: "system".into(),
+            chunk_index: 0,
+            start_ms: 0,
+            end_ms: 1000,
+            speaker_label: "Remote".into(),
+            text: Some("text".into()),
+        };
+        db.save_job_checkpoint(job, &chunk).expect("checkpoint");
+        assert!(db.pause_job("m", job).expect("pause running"));
+        assert!(db.job_cancellation_requested(job).expect("worker notified"));
+        db.recover_queue().expect("crash recovery");
+        assert_eq!(db.job_status_progress(job).expect("status").0, "paused");
+        assert_eq!(db.job_checkpoints(job).expect("checkpoints").len(), 1);
+        assert!(db.resume_job("m", job).expect("resume"));
+        assert_eq!(db.claim_queued_job().expect("claim").expect("job").0, job);
+    }
+
+    #[test]
+    fn stale_checkpoints_are_discarded_only_for_the_running_matching_job() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        let job = db.enqueue_job("m", "{}").expect("enqueue");
+        db.claim_queued_job().expect("claim");
+        db.save_checkpoint_metadata(job, "old", "{}")
+            .expect("metadata");
+        let chunk = super::JobChunkCheckpoint {
+            source: "microphone".into(),
+            chunk_index: 0,
+            start_ms: 0,
+            end_ms: 100,
+            speaker_label: "speaker".into(),
+            text: Some("saved".into()),
+        };
+        db.save_job_checkpoint(job, &chunk).expect("chunk");
+        assert!(db.discard_stale_checkpoints(job, "wrong").is_err());
+        assert_eq!(db.job_checkpoints(job).expect("chunks").len(), 1);
+        db.discard_stale_checkpoints(job, "old").expect("discard");
+        assert!(db.checkpoint_metadata(job).expect("metadata").is_none());
+        assert!(db.job_checkpoints(job).expect("chunks").is_empty());
+    }
+
+    #[test]
+    fn rejects_newer_schema_without_mutating_database() {
+        let root =
+            std::env::temp_dir().join(format!("orca-future-schema-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("database")).expect("directory");
+        let path = root.join("database/meetings.db");
+        let connection = rusqlite::Connection::open(&path).expect("connection");
+        connection.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY); INSERT INTO schema_migrations VALUES (999);").expect("future schema");
+        drop(connection);
+        assert!(Database::open(&root).is_err());
+        let connection = rusqlite::Connection::open(&path).expect("reopen");
+        assert_eq!(
+            super::read_schema_version(&connection).expect("version"),
+            999
+        );
+        let settings: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='settings'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("settings");
+        assert_eq!(settings, 0);
+        drop(connection);
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]
@@ -2191,7 +2420,7 @@ mod tests {
 
         let db = Database::from_connection(connection).expect("migrate v2 database");
 
-        assert_eq!(db.schema_version().expect("version"), 8);
+        assert_eq!(db.schema_version().expect("version"), 9);
         assert_eq!(
             db.meeting_status("legacy-1").expect("legacy meeting"),
             Some("completed".to_string())

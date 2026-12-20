@@ -4,6 +4,9 @@ import StorageSettingsPanel from "./StorageSettingsPanel";
 import * as recorder from "./api/recorder";
 
 vi.mock("./api/recorder", () => ({
+  checkDatabaseIntegrity: vi.fn().mockResolvedValue(true),
+  rebuildMeetingRecords: vi.fn(),
+  getStorageUsage: vi.fn(),
   checkStorageLocation: vi.fn(),
   confirmStorageMoveCleanup: vi.fn(),
   getStorageMigrationState: vi.fn(),
@@ -37,6 +40,31 @@ describe("StorageSettingsPanel", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it("reports a successful database integrity check", async () => {
+    render(<StorageSettingsPanel disabled={false} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Check database" }));
+    expect(await screen.findByText("Database integrity check passed.")).toBeInTheDocument();
+  });
+
+  it("shows the separate recovery copy and any missing recording warnings", async () => {
+    vi.mocked(recorder.rebuildMeetingRecords).mockResolvedValue({ candidate_database: "C:\\backup\\meetings.db", meetings: 2, warnings: ["Missing recording: audio.wav"] });
+    render(<StorageSettingsPanel disabled={false} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Build recovery copy" }));
+    expect(await screen.findByText(/Recovery copy contains 2 meetings/)).toBeInTheDocument();
+    expect(screen.getByText("Missing recording: audio.wav")).toBeInTheDocument();
+  });
+
+  it("displays measured usage and unavailable folders", async () => {
+    vi.mocked(recorder.getStorageUsage).mockResolvedValue([
+      { name: "Data", path: "C:\\Orca", used_bytes: "1073741824", available_bytes: "2147483648", error: null },
+      { name: "Models", path: "D:\\Models", used_bytes: null, available_bytes: null, error: "offline" },
+    ]);
+    render(<StorageSettingsPanel disabled={false} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Measure storage" }));
+    expect(await screen.findByText(/1.00 GiB used, 2.00 GiB free/)).toBeInTheDocument();
+    expect(screen.getByText(/Unavailable: offline/)).toBeInTheDocument();
   });
 
   it("saves optional locations as null when their fields are blank", async () => {

@@ -6,6 +6,7 @@ mod meetings;
 mod models;
 mod models_catalog;
 mod pipeline;
+mod snapshots;
 mod state;
 mod storage;
 mod storage_settings;
@@ -80,6 +81,21 @@ pub fn run() {
             }
             transcription::retranscribe::spawn_scheduler(app.handle().clone(), app.state::<RetranscriptionManager>().inner().clone());
 
+            let snapshot_handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                let result = (|| -> anyhow::Result<()> {
+                    let storage = snapshot_handle.state::<StorageManager>();
+                    if storage.has_active_recordings() { return Ok(()); }
+                    let _guard = storage.begin_recording()?;
+                    let paths = storage.paths()?;
+                    let database = storage::Database::open(&paths.data_root)?;
+                    snapshots::publish_pending(&database, &paths)?;
+                    Ok(())
+                })();
+                if let Err(error) = result { tracing::warn!(%error, "meeting snapshot publication deferred"); }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            });
+
             // Recheck legacy heartbeats and recordings whose capture thread was
             // still flushing during startup. Never hold up the UI or a migration.
             let handle = app.handle().clone();
@@ -110,6 +126,8 @@ pub fn run() {
             set_default_final_model,
             get_automatic_transcription,
             set_automatic_transcription,
+            commands::get_idle_plugged_scheduling,
+            commands::set_idle_plugged_scheduling,
             get_disk_guard,
             set_disk_guard,
             start_recording,
@@ -120,8 +138,12 @@ pub fn run() {
             pause_recording,
             resume_recording,
             get_storage_settings,
+            commands::check_database_integrity,
+            commands::get_storage_usage,
+            commands::rebuild_meeting_records,
             list_meetings,
             meeting_jobs,
+            commands::processing_queue,
             edit_transcript_segment,
             rename_transcript_speaker,
             merge_transcript_speakers,
@@ -140,6 +162,8 @@ pub fn run() {
             set_active_transcript_version,
             start_retranscription,
             retry_retranscription,
+            commands::pause_processing_job,
+            commands::resume_processing_job,
             cancel_retranscription,
             save_storage_settings,
             check_storage_location,

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import {
   cancelRetranscription,
   getMeetingJobs,
+  pauseProcessingJob,
+  resumeProcessingJob,
   type MeetingJob,
   listModels,
   getDefaultFinalModel,
@@ -62,6 +64,7 @@ export default function RetranscribeModal({
     progress.meeting_id === meetingId &&
     progress.phase !== "completed" &&
     progress.phase !== "failed" &&
+    progress.phase !== "paused" &&
     progress.phase !== "cancelled";
 
   useEffect(() => {
@@ -193,7 +196,9 @@ export default function RetranscribeModal({
                   {kind} - {status} ({Math.round(fraction * 100)}%){position !== null && ` · queue position ${position}`}
                   {status === "queued" && <span> (waits during recording or when battery is at 20% or less)</span>}
                   {jobError && <span> — {jobError}</span>}
-                  {["queued", "running", "interrupted"].includes(status) && <button type="button" onClick={() => void cancelRetranscription(id).then(() => getMeetingJobs(meetingId)).then(setJobs).catch((cause) => setError(String(cause)))}>Cancel</button>}
+                  {["queued", "running", "interrupted"].includes(status) && <button type="button" onClick={() => void pauseProcessingJob(meetingId, id).then(() => getMeetingJobs(meetingId)).then(setJobs).catch((cause) => setError(String(cause)))}>Pause</button>}
+                  {status === "paused" && <button type="button" onClick={() => void resumeProcessingJob(meetingId, id).then(() => getMeetingJobs(meetingId)).then(setJobs).catch((cause) => setError(String(cause)))}>Resume</button>}
+                  {["queued", "running", "interrupted", "paused", "pausing"].includes(status) && <button type="button" onClick={() => void cancelRetranscription(id).then(() => getMeetingJobs(meetingId)).then(setJobs).catch((cause) => setError(String(cause)))}>Cancel</button>}
                   {canRetry && ["failed", "interrupted", "cancelled"].includes(status) && <button type="button" disabled={submitting || isRunning} onClick={() => void handleRetry(id)}>Retry</button>}
                 </li>)}
               </ul>}

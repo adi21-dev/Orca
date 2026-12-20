@@ -142,6 +142,47 @@ pub(super) fn low_battery() -> bool {
     ok != 0 && should_defer_for_power(status.ACLineStatus, status.BatteryLifePercent)
 }
 
+fn idle_plugged_block_reason(ac_status: u8, idle_ms: Option<u32>) -> Option<&'static str> {
+    if ac_status != 1 {
+        Some("waiting_for_power")
+    } else if idle_ms.is_none_or(|elapsed| elapsed < 5 * 60 * 1000) {
+        Some("waiting_for_idle")
+    } else {
+        None
+    }
+}
+
+fn idle_plugged_status() -> Option<&'static str> {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut power = SYSTEM_POWER_STATUS::default();
+    let mut input = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: both Windows APIs receive initialized, correctly sized output structures.
+    let (power_ok, input_ok, ticks) = unsafe {
+        (
+            GetSystemPowerStatus(&mut power),
+            GetLastInputInfo(&mut input),
+            GetTickCount64(),
+        )
+    };
+    idle_plugged_block_reason(
+        if power_ok == 0 {
+            255
+        } else {
+            power.ACLineStatus
+        },
+        if input_ok == 0 {
+            None
+        } else {
+            Some((ticks as u32).wrapping_sub(input.dwTime))
+        },
+    )
+}
+
 /// A single scheduler per application, with a cross-process lease per data root.
 pub(crate) fn spawn_scheduler(app: tauri::AppHandle, manager: RetranscriptionManager) {
     std::thread::spawn(move || {
@@ -194,10 +235,18 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
             emit_progress(app, id, &meeting_id, "queued", 0.0, None, None, None);
         }
     }
+    db.recover_queue()?;
     if low_battery() {
+        db.set_queued_phase("waiting_for_power")?;
         return Ok(());
     }
-    db.recover_queue()?;
+    if db.idle_plugged_scheduling()?
+        && let Some(reason) = idle_plugged_status()
+    {
+        db.set_queued_phase(reason)?;
+        return Ok(());
+    }
+    db.set_queued_phase("queued")?;
     if manager.stopping.load(Ordering::SeqCst) {
         return Ok(());
     }
@@ -251,7 +300,10 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
                 .job_status_progress(job_id)
                 .map(|value| value.0)
                 .unwrap_or_default();
-            if current_status == "interrupted" {
+            if current_status == "pausing" {
+                db.finish_job_pause(job_id)?;
+                emit_progress(app, job_id, &meeting_id, "paused", 0.0, None, None, None);
+            } else if current_status == "interrupted" {
                 emit_progress(app, job_id, &meeting_id, "deferred", 0.0, None, None, None);
             } else {
                 let cancelled =
@@ -367,12 +419,12 @@ pub(super) fn run_job(
         diarizer_model_resolved,
         num_speakers,
     )?;
-    let saved_metadata = db.checkpoint_metadata(job_id)?;
+    let mut saved_metadata = db.checkpoint_metadata(job_id)?;
     if let Some((saved_identity, _)) = &saved_metadata {
-        anyhow::ensure!(
-            saved_identity == &identity,
-            "Recording or model changed since this job was interrupted; start a new job"
-        );
+        if saved_identity != &identity {
+            db.discard_stale_checkpoints(job_id, saved_identity)?;
+            saved_metadata = None;
+        }
     }
     check_cancelled(cancel_token)?;
     db.update_job_phase(job_id, "decoding_audio", 0.05)?;
@@ -721,6 +773,27 @@ mod tests {
         assert!(!super::should_defer_for_power(0, 21));
         assert!(!super::should_defer_for_power(1, 10));
         assert!(!super::should_defer_for_power(255, 255));
+    }
+
+    #[test]
+    fn idle_policy_requires_power_and_five_minutes_of_idle_time() {
+        assert_eq!(
+            super::idle_plugged_block_reason(0, Some(600_000)),
+            Some("waiting_for_power")
+        );
+        assert_eq!(
+            super::idle_plugged_block_reason(255, None),
+            Some("waiting_for_power")
+        );
+        assert_eq!(
+            super::idle_plugged_block_reason(1, None),
+            Some("waiting_for_idle")
+        );
+        assert_eq!(
+            super::idle_plugged_block_reason(1, Some(299_999)),
+            Some("waiting_for_idle")
+        );
+        assert_eq!(super::idle_plugged_block_reason(1, Some(300_000)), None);
     }
 
     #[test]

@@ -6,6 +6,7 @@ import DiskGuardSettings from "./DiskGuardSettings";
 import InstalledModels from "./InstalledModels";
 import SpeakerOverview from "./SpeakerOverview";
 import TranscriptionSettings from "./TranscriptionSettings";
+import ProcessingQueue from "./ProcessingQueue";
 import MeetingsList from "./MeetingsList";
 import { subtitles } from "./subtitles";
 import RecordingPlayer, { type RecordingPlayerHandle } from "./RecordingPlayer";
@@ -618,6 +619,7 @@ function App() {
             <RecordingHotkeySettings />
             <InstalledModels />
             <TranscriptionSettings />
+            <ProcessingQueue />
           </>
         ) : (
           <>

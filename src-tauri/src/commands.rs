@@ -755,6 +755,100 @@ pub(crate) fn retry_retranscription(
 }
 
 #[tauri::command]
+pub(crate) fn get_idle_plugged_scheduling(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<bool, CommandError> {
+    (|| -> anyhow::Result<bool> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.idle_plugged_scheduling()
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "get_idle_plugged_scheduling", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) fn set_idle_plugged_scheduling(
+    storage: tauri::State<'_, StorageManager>,
+    enabled: bool,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.set_idle_plugged_scheduling(enabled)
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "set_idle_plugged_scheduling", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) fn processing_queue(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<Vec<crate::storage::QueueJob>, CommandError> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.processing_queue()
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "processing_queue", error))
+}
+
+#[tauri::command]
+pub(crate) fn pause_processing_job(
+    app: tauri::AppHandle,
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    job_id: i64,
+) -> Result<bool, CommandError> {
+    (|| -> anyhow::Result<bool> {
+        let db = Database::open(&storage.paths()?.data_root)?;
+        let changed = db.pause_job(&meeting_id, job_id)?;
+        if changed {
+            let (status, _, progress) = db.job_status_progress(job_id)?;
+            retranscribe::emit_progress(
+                &app,
+                job_id,
+                &meeting_id,
+                &status,
+                progress as f32,
+                None,
+                None,
+                None,
+            );
+        }
+        Ok(changed)
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "pause_processing_job", error))
+}
+
+#[tauri::command]
+pub(crate) fn resume_processing_job(
+    app: tauri::AppHandle,
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    job_id: i64,
+) -> Result<bool, CommandError> {
+    (|| -> anyhow::Result<bool> {
+        let db = Database::open(&storage.paths()?.data_root)?;
+        let changed = db.resume_job(&meeting_id, job_id)?;
+        if changed {
+            let (_, _, progress) = db.job_status_progress(job_id)?;
+            retranscribe::emit_progress(
+                &app,
+                job_id,
+                &meeting_id,
+                "queued",
+                progress as f32,
+                None,
+                None,
+                None,
+            );
+        }
+        Ok(changed)
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "resume_processing_job", error))
+}
+
+#[tauri::command]
 pub(crate) fn cancel_retranscription(
     app: tauri::AppHandle,
     manager: tauri::State<'_, RetranscriptionManager>,
@@ -785,6 +879,52 @@ pub(crate) fn cancel_retranscription(
     .map_err(|error| {
         CommandError::from_error(ErrorCode::Recording, "cancel_retranscription", error)
     })
+}
+
+#[tauri::command]
+pub(crate) async fn check_database_integrity(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<bool, CommandError> {
+    let storage = storage.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<bool> {
+        let _guard = storage.begin_recording()?;
+        let paths = storage.paths()?;
+        anyhow::ensure!(paths.database.is_file(), "database is unavailable");
+        Database::check_file_integrity(&paths.database)
+    })
+    .await
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "check_database_integrity", error)
+    })?
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "check_database_integrity", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn get_storage_usage(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<Vec<crate::storage_settings::StorageUsageDto>, CommandError> {
+    let storage = storage.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || storage.usage())
+        .await
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_storage_usage", error))?
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_storage_usage", error))
+}
+
+#[tauri::command]
+pub(crate) async fn rebuild_meeting_records(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<crate::snapshots::RebuildReport, CommandError> {
+    let storage = storage.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || storage.rebuild_from_records())
+        .await
+        .map_err(|error| {
+            CommandError::from_error(ErrorCode::Storage, "rebuild_meeting_records", error)
+        })?
+        .map_err(|error| {
+            CommandError::from_error(ErrorCode::Storage, "rebuild_meeting_records", error)
+        })
 }
 
 #[tauri::command]

@@ -317,7 +317,49 @@ export async function setAutomaticTranscription(enabled: boolean): Promise<void>
   catch (error) { return rethrow(error); }
 }
 
+export async function getIdlePluggedScheduling(): Promise<boolean> {
+  try {
+    const value: unknown = await invoke("get_idle_plugged_scheduling");
+    if (typeof value !== "boolean") throw new Error("Invalid scheduling response.");
+    return value;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function setIdlePluggedScheduling(enabled: boolean): Promise<void> {
+  try { await invoke("set_idle_plugged_scheduling", { enabled }); }
+  catch (error) { return rethrow(error); }
+}
+
 export type MeetingJob = [number, string, string, number, string | null, boolean, number | null];
+
+export interface QueueJob {
+  id: number; meeting_id: string; meeting_title: string; status: string; phase: string;
+  progress: number; error: string | null; position: number | null;
+}
+
+export async function getProcessingQueue(): Promise<QueueJob[]> {
+  try {
+    const result: unknown = await invoke("processing_queue");
+    if (!Array.isArray(result) || !result.every((row: unknown) => {
+      if (typeof row !== "object" || row === null) return false;
+      const job = row as Record<string, unknown>;
+      return typeof job.id === "number" && typeof job.meeting_id === "string" &&
+        typeof job.meeting_title === "string" && typeof job.status === "string" &&
+        typeof job.phase === "string" && typeof job.progress === "number" &&
+        (job.error === null || typeof job.error === "string") &&
+        (job.position === null || typeof job.position === "number");
+    })) throw new Error("Invalid processing queue response.");
+    return result as QueueJob[];
+  } catch (error) { return rethrow(error); }
+}
+
+export async function pauseProcessingJob(meetingId: string, jobId: number): Promise<boolean> {
+  try { return await invoke<boolean>("pause_processing_job", { meetingId, jobId }); } catch (error) { return rethrow(error); }
+}
+
+export async function resumeProcessingJob(meetingId: string, jobId: number): Promise<boolean> {
+  try { return await invoke<boolean>("resume_processing_job", { meetingId, jobId }); } catch (error) { return rethrow(error); }
+}
 
 export async function getMeetingJobs(meetingId: string): Promise<MeetingJob[]> {
   try {
@@ -397,6 +439,40 @@ export async function getStorageSettings(): Promise<StorageSettingsDto> {
     const result: unknown = await invoke("get_storage_settings");
     if (!isStorageSettings(result)) throw new Error("Invalid storage settings response.");
     return result;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function checkDatabaseIntegrity(): Promise<boolean> {
+  try {
+    const result: unknown = await invoke("check_database_integrity");
+    if (typeof result !== "boolean") throw new Error("Invalid integrity check response.");
+    return result;
+  } catch (error) { return rethrow(error); }
+}
+
+export interface RebuildReport { candidate_database: string; meetings: number; warnings: string[] }
+
+export interface StorageUsage { name: string; path: string; used_bytes: string | null; available_bytes: string | null; error: string | null }
+
+export async function getStorageUsage(): Promise<StorageUsage[]> {
+  try {
+    const result: unknown = await invoke("get_storage_usage");
+    if (!Array.isArray(result) || !result.every((value: unknown) => {
+      if (typeof value !== "object" || value === null) return false;
+      const item = value as Record<string, unknown>;
+      return typeof item.name === "string" && typeof item.path === "string" && [item.used_bytes, item.available_bytes, item.error].every((field) => field === null || typeof field === "string");
+    })) throw new Error("Invalid storage usage response.");
+    return result as StorageUsage[];
+  } catch (error) { return rethrow(error); }
+}
+
+export async function rebuildMeetingRecords(): Promise<RebuildReport> {
+  try {
+    const result: unknown = await invoke("rebuild_meeting_records");
+    if (typeof result !== "object" || result === null) throw new Error("Invalid rebuild report.");
+    const report = result as Record<string, unknown>;
+    if (typeof report.candidate_database !== "string" || typeof report.meetings !== "number" || !Array.isArray(report.warnings) || !report.warnings.every((item: unknown) => typeof item === "string")) throw new Error("Invalid rebuild report.");
+    return report as unknown as RebuildReport;
   } catch (error) { return rethrow(error); }
 }
 

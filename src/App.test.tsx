@@ -42,10 +42,14 @@ vi.mock("./api/recorder", () => ({
   saveMeetingNotes: vi.fn().mockResolvedValue(undefined),
   listModels: vi.fn(),
   getMeetingJobs: vi.fn().mockResolvedValue([]),
+  pauseProcessingJob: vi.fn().mockResolvedValue(true),
+  resumeProcessingJob: vi.fn().mockResolvedValue(true),
   getDefaultFinalModel: vi.fn().mockResolvedValue(null),
   setDefaultFinalModel: vi.fn().mockResolvedValue(undefined),
   getAutomaticTranscription: vi.fn().mockResolvedValue(true),
   setAutomaticTranscription: vi.fn().mockResolvedValue(undefined),
+  getIdlePluggedScheduling: vi.fn().mockResolvedValue(false),
+  setIdlePluggedScheduling: vi.fn().mockResolvedValue(undefined),
   importModel: vi.fn(),
   getMeetingTranscript: vi.fn(),
   setActiveTranscriptVersion: vi.fn(),
@@ -55,6 +59,7 @@ vi.mock("./api/recorder", () => ({
   subscribeToRecoveredRecordings: vi.fn().mockResolvedValue(() => {}),
   subscribeToRetranscriptionProgress: vi.fn(),
   checkStorageLocation: vi.fn(),
+  checkDatabaseIntegrity: vi.fn().mockResolvedValue(true),
   getStorageSettings: vi.fn(),
   saveStorageSettings: vi.fn(),
   getStorageMigrationState: vi.fn(),
@@ -141,6 +146,17 @@ describe("App", () => {
 
   afterEach(() => cleanup());
 
+  it("pauses and resumes a queued transcription job", async () => {
+    vi.mocked(recorder.getMeetingJobs).mockResolvedValueOnce([[12, "retranscribe", "queued", 0.25, null, true, 1]])
+      .mockResolvedValueOnce([[12, "retranscribe", "paused", 0.25, null, true, null]])
+      .mockResolvedValue([[12, "retranscribe", "queued", 0.25, null, true, 1]]);
+    render(<RetranscribeModal meetingId="m" isOpen progress={null} onClose={vi.fn()} onStarted={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Pause" }));
+    await waitFor(() => expect(recorder.pauseProcessingJob).toHaveBeenCalledWith("m", 12));
+    fireEvent.click(await screen.findByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(recorder.resumeProcessingJob).toHaveBeenCalledWith("m", 12));
+  });
+
   it("warns about low disk space while recording continues", async () => {
     let onWarning = () => {};
     vi.mocked(recorder.subscribeToDiskWarning).mockImplementationOnce(async (handler) => {
@@ -210,6 +226,15 @@ describe("App", () => {
     fireEvent.click(checkbox);
     await waitFor(() => expect(recorder.setAutomaticTranscription).toHaveBeenCalledWith(false));
     await waitFor(() => expect(checkbox).not.toBeChecked());
+  });
+
+  it("persists the idle and power scheduling setting", async () => {
+    render(<TranscriptionSettings />);
+    const checkbox = await screen.findByRole("checkbox", { name: /plugged in and idle/i });
+    await waitFor(() => expect(checkbox).toBeEnabled());
+    fireEvent.click(checkbox);
+    await waitFor(() => expect(recorder.setIdlePluggedScheduling).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(checkbox).toBeChecked());
   });
 
   it("selects the saved final model for manual retranscription", async () => {

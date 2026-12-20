@@ -148,6 +148,15 @@ pub(crate) struct StorageLocationValidationDto {
     pub warnings: Vec<String>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct StorageUsageDto {
+    pub name: String,
+    pub path: String,
+    pub used_bytes: Option<String>,
+    pub available_bytes: Option<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StoragePaths {
     pub(crate) data_root: PathBuf,
@@ -163,6 +172,7 @@ pub(crate) struct StoragePaths {
 pub(crate) struct StorageManager {
     settings_path: PathBuf,
     migration_path: PathBuf,
+    lease_path: PathBuf,
     settings: Arc<RwLock<StorageSettings>>,
     operation_lock: Arc<RwLock<()>>,
     active_recordings: Arc<AtomicUsize>,
@@ -170,6 +180,7 @@ pub(crate) struct StorageManager {
 
 pub(crate) struct RecordingStorageGuard {
     active_recordings: Arc<AtomicUsize>,
+    _lease: File,
 }
 
 impl Drop for RecordingStorageGuard {
@@ -215,6 +226,7 @@ impl StorageManager {
         Ok(Self {
             settings_path,
             migration_path: config_dir.join(MIGRATION_FILE),
+            lease_path: config_dir.join("storage-operation.lock"),
             settings: Arc::new(RwLock::new(settings)),
             operation_lock: Arc::new(RwLock::new(())),
             active_recordings: Arc::new(AtomicUsize::new(0)),
@@ -236,6 +248,62 @@ impl StorageManager {
         Ok(self.settings()?.resolved_paths())
     }
 
+    pub(crate) fn usage(&self) -> Result<Vec<StorageUsageDto>> {
+        let _guard = self.begin_recording()?;
+        let paths = self.paths()?;
+        Ok([
+            ("Data", &paths.data_root),
+            ("Recordings", &paths.recordings),
+            ("Models", &paths.models),
+        ]
+        .into_iter()
+        .map(|(name, path)| {
+            let result = (|| -> Result<(u64, u64)> {
+                let mut used = 0u64;
+                for relative in collect_files(path)? {
+                    used = used.saturating_add(fs::metadata(path.join(relative))?.len());
+                }
+                Ok((used, available_space(path)?))
+            })();
+            match result {
+                Ok((used, free)) => StorageUsageDto {
+                    name: name.into(),
+                    path: path.to_string_lossy().into_owned(),
+                    used_bytes: Some(used.to_string()),
+                    available_bytes: Some(free.to_string()),
+                    error: None,
+                },
+                Err(error) => StorageUsageDto {
+                    name: name.into(),
+                    path: path.to_string_lossy().into_owned(),
+                    used_bytes: None,
+                    available_bytes: None,
+                    error: Some(error.to_string()),
+                },
+            }
+        })
+        .collect())
+    }
+
+    pub(crate) fn rebuild_from_records(&self) -> Result<crate::snapshots::RebuildReport> {
+        let _operation = self
+            .operation_lock
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("another storage operation is in progress"))?;
+        let _lease = self.storage_lease(true)?;
+        self.ensure_settings_current()?;
+        anyhow::ensure!(
+            self.active_recordings.load(Ordering::SeqCst) == 0,
+            "storage is in use"
+        );
+        let paths = self.paths()?;
+        anyhow::ensure!(
+            paths.data_root.is_dir(),
+            "configured data root is unavailable"
+        );
+        crate::snapshots::rebuild(&paths)
+    }
+
     pub(crate) fn has_active_recordings(&self) -> bool {
         self.active_recordings.load(Ordering::SeqCst) != 0
     }
@@ -245,10 +313,47 @@ impl StorageManager {
             .operation_lock
             .try_read()
             .map_err(|_| anyhow::anyhow!("storage migration is in progress"))?;
+        let lease = self.storage_lease(false)?;
+        self.ensure_settings_current()?;
+        anyhow::ensure!(
+            self.settings()?.data_root.is_dir(),
+            "configured data root is unavailable"
+        );
         self.active_recordings.fetch_add(1, Ordering::SeqCst);
         Ok(RecordingStorageGuard {
             active_recordings: self.active_recordings.clone(),
+            _lease: lease,
         })
+    }
+
+    fn storage_lease(&self, exclusive: bool) -> Result<File> {
+        use fs2::FileExt;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.lease_path)
+            .context("failed to open storage operation lease")?;
+        if exclusive {
+            file.try_lock_exclusive()
+        } else {
+            FileExt::try_lock_shared(&file)
+        }
+        .context("storage is in use by another operation")?;
+        Ok(file)
+    }
+
+    fn ensure_settings_current(&self) -> Result<()> {
+        if self.settings_path.exists() {
+            let persisted: StorageSettings =
+                serde_json::from_slice(&fs::read(&self.settings_path)?)?;
+            anyhow::ensure!(
+                persisted == self.settings()?,
+                "storage settings changed in another process; restart Orca before continuing"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn update_overrides(&self, dto: StorageSettingsDto) -> Result<StorageSettingsDto> {
@@ -256,6 +361,8 @@ impl StorageManager {
             .operation_lock
             .try_write()
             .map_err(|_| anyhow::anyhow!("another storage operation is in progress"))?;
+        let _lease = self.storage_lease(true)?;
+        self.ensure_settings_current()?;
         if self.active_recordings.load(Ordering::SeqCst) != 0 {
             anyhow::bail!("storage settings cannot be changed while a recording is active");
         }
@@ -313,6 +420,8 @@ impl StorageManager {
             .operation_lock
             .try_write()
             .map_err(|_| anyhow::anyhow!("another storage operation is in progress"))?;
+        let _lease = self.storage_lease(true)?;
+        self.ensure_settings_current()?;
 
         let current = self.settings()?;
         if self.active_recordings.load(Ordering::SeqCst) != 0 {
@@ -322,12 +431,14 @@ impl StorageManager {
         let destination_root = destination
             .canonicalize()
             .context("destination data root is unavailable")?;
+        let current_root = current
+            .data_root
+            .canonicalize()
+            .context("current data root is unavailable")?;
         if mode == StorageMigrationMode::StartFresh {
-            let overlaps_current = current.data_root.canonicalize().is_ok_and(|current_root| {
-                current_root == destination_root
-                    || current_root.starts_with(&destination_root)
-                    || destination_root.starts_with(&current_root)
-            });
+            let overlaps_current = current_root == destination_root
+                || current_root.starts_with(&destination_root)
+                || destination_root.starts_with(&current_root);
             if overlaps_current || !directory_is_empty(&destination_root)? {
                 anyhow::bail!("start-fresh destination must be a different empty directory");
             }
@@ -344,10 +455,6 @@ impl StorageManager {
             self.activate_data_root(settings)?;
             return self.settings_dto();
         }
-        let current_root = current
-            .data_root
-            .canonicalize()
-            .context("current data root is unavailable")?;
         let existing_manifest = if self.migration_path.exists() {
             Some(self.read_manifest()?)
         } else {
@@ -402,6 +509,14 @@ impl StorageManager {
         let source_database = Database::open(&source_root)?;
         source_database.checkpoint()?;
         drop(source_database);
+        // A previous attempt may have stopped after verification but before the
+        // settings switch. Recheck the source and recopy changed files: both the
+        // source library and the already-relocated destination database may have
+        // changed since that verification.
+        if manifest.verified {
+            manifest.verified = false;
+            persist_json(&self.migration_path, &manifest)?;
+        }
         let files = collect_files(&source_root)?;
         let source_files = files
             .iter()
@@ -474,6 +589,10 @@ impl StorageManager {
         let mut destination_database = Database::open(&destination_root)?;
         destination_database.relocate_paths_under(&source_root, &destination_root)?;
         destination_database.checkpoint()?;
+        anyhow::ensure!(
+            destination_database.integrity_check()?,
+            "destination database failed integrity check"
+        );
         drop(destination_database);
 
         report_progress(StorageMigrationProgressDto {
@@ -501,6 +620,8 @@ impl StorageManager {
             .operation_lock
             .try_write()
             .map_err(|_| anyhow::anyhow!("another storage operation is in progress"))?;
+        let _lease = self.storage_lease(true)?;
+        self.ensure_settings_current()?;
         let manifest = self.read_manifest()?;
         if self.active_recordings.load(Ordering::SeqCst) != 0 {
             anyhow::bail!("storage cleanup is unavailable while a recording is active");
@@ -838,12 +959,25 @@ fn persist_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
 
+    let source = source
+        .canonicalize()
+        .context("failed to resolve temporary file")?;
+    let destination = destination
+        .parent()
+        .context("destination has no parent")?
+        .canonicalize()
+        .context("failed to resolve destination directory")?
+        .join(
+            destination
+                .file_name()
+                .context("destination has no file name")?,
+        );
     let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
     let destination: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
     // Windows rename does not replace an existing file atomically through std::fs::rename.
@@ -862,7 +996,7 @@ fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
     fs::rename(source, destination).context("failed to atomically replace storage settings")
 }
 
@@ -872,6 +1006,7 @@ mod tests {
         StorageManager, StorageMigrationMode, StorageSettingsDto,
         config_directory_outside_data_root,
     };
+    use crate::storage::Database;
     use std::path::PathBuf;
 
     fn test_directory(label: &str) -> PathBuf {
@@ -1094,6 +1229,76 @@ mod tests {
     }
 
     #[test]
+    fn migration_revalidates_files_after_interruption_before_switch() {
+        let config_dir = test_directory("config");
+        let source_root = test_directory("source");
+        let destination_root = test_directory("destination");
+        std::fs::create_dir_all(&source_root).expect("source");
+        std::fs::create_dir_all(&destination_root).expect("destination");
+        std::fs::write(source_root.join("recording.wav"), b"original").expect("source file");
+        let manager = StorageManager::open(&config_dir, &source_root).expect("manager");
+
+        assert!(
+            manager
+                .migrate_data_root(&destination_root, StorageMigrationMode::Copy, |progress| {
+                    if progress.phase == super::StorageMigrationPhase::Switching {
+                        anyhow::bail!("simulated interruption before switch");
+                    }
+                    Ok(())
+                })
+                .is_err()
+        );
+        std::fs::write(source_root.join("recording.wav"), b"updated").expect("updated source");
+        manager
+            .migrate_data_root(&destination_root, StorageMigrationMode::Copy, |_| Ok(()))
+            .expect("resume");
+        assert_eq!(
+            std::fs::read(destination_root.join("recording.wav")).expect("copy"),
+            b"updated"
+        );
+
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        std::fs::remove_dir_all(source_root).expect("remove source");
+        std::fs::remove_dir_all(destination_root).expect("remove destination");
+    }
+
+    #[test]
+    fn start_fresh_does_not_switch_away_from_an_unavailable_root() {
+        let config_dir = test_directory("config");
+        let source_root = test_directory("source");
+        let destination_root = test_directory("destination");
+        std::fs::create_dir_all(&source_root).expect("source");
+        std::fs::create_dir_all(&destination_root).expect("destination");
+        let manager = StorageManager::open(&config_dir, &source_root).expect("manager");
+        std::fs::remove_dir_all(&source_root).expect("simulate unavailable drive");
+        assert!(
+            manager
+                .migrate_data_root(&destination_root, StorageMigrationMode::StartFresh, |_| Ok(
+                    ()
+                ))
+                .is_err()
+        );
+        assert_eq!(manager.settings().expect("settings").data_root, source_root);
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        std::fs::remove_dir_all(destination_root).expect("remove destination");
+    }
+
+    #[test]
+    fn usage_reports_bytes_and_unavailable_custom_roots() {
+        let config_dir = test_directory("config");
+        let data_root = test_directory("data");
+        std::fs::create_dir_all(&data_root).expect("data");
+        std::fs::write(data_root.join("sample"), b"abc").expect("file");
+        let manager = StorageManager::open(&config_dir, &data_root).expect("manager");
+        let result = manager.usage().expect("usage");
+        assert_eq!(result[0].used_bytes.as_deref(), Some("3"));
+        assert!(result[0].available_bytes.is_some());
+        assert!(result[1].error.is_some());
+        std::fs::remove_dir_all(config_dir).expect("cleanup config");
+        std::fs::remove_dir_all(data_root).expect("cleanup data");
+    }
+
+    #[test]
     fn move_keeps_the_source_until_explicit_verified_cleanup() {
         let config_dir = test_directory("config");
         let source_root = test_directory("source");
@@ -1194,6 +1399,50 @@ mod tests {
     }
 
     #[test]
+    fn copy_preserves_external_recording_root_and_queued_jobs() {
+        let config = test_directory("config");
+        let source = test_directory("source");
+        let destination = test_directory("destination");
+        let recordings = test_directory("recordings");
+        for path in [&source, &destination, &recordings] {
+            std::fs::create_dir_all(path).expect("directory");
+        }
+        let audio = recordings.join("audio.wav");
+        std::fs::write(&audio, b"native audio").expect("audio");
+        let db = Database::open(&source).expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        db.connection.execute("INSERT INTO recording_sources(meeting_id,source,file_path) VALUES ('m','system',?1)", [audio.to_string_lossy().as_ref()]).expect("source");
+        let job = db.enqueue_job("m", "{}").expect("job");
+        drop(db);
+        let manager = StorageManager::open(&config, &source).expect("manager");
+        manager
+            .update_overrides(StorageSettingsDto {
+                data_root: source.to_string_lossy().into_owned(),
+                recordings_root: Some(recordings.to_string_lossy().into_owned()),
+                models_root: None,
+            })
+            .expect("override");
+        manager
+            .migrate_data_root(&destination, StorageMigrationMode::Copy, |_| Ok(()))
+            .expect("copy");
+        assert_eq!(manager.paths().expect("paths").recordings, recordings);
+        let moved = Database::open(&destination).expect("destination database");
+        assert_eq!(
+            moved.get_recording_source_paths("m").expect("sources")["system"],
+            audio
+        );
+        assert_eq!(
+            moved.claim_queued_job().expect("claim").expect("queued").0,
+            job
+        );
+        assert_eq!(std::fs::read(&audio).expect("original"), b"native audio");
+        drop(moved);
+        for path in [&config, &source, &destination, &recordings] {
+            std::fs::remove_dir_all(path).expect("cleanup");
+        }
+    }
+
+    #[test]
     fn migration_is_rejected_while_a_recording_holds_the_storage_root() {
         let config_dir = test_directory("config");
         let source_root = test_directory("source");
@@ -1213,6 +1462,32 @@ mod tests {
             .migrate_data_root(&destination_root, StorageMigrationMode::Copy, |_| Ok(()))
             .expect("migration after recording");
 
+        std::fs::remove_dir_all(config_dir).expect("remove config");
+        std::fs::remove_dir_all(source_root).expect("remove source");
+        std::fs::remove_dir_all(destination_root).expect("remove destination");
+    }
+
+    #[test]
+    fn migration_coordinates_with_other_managers_and_rejects_stale_settings() {
+        let config_dir = test_directory("config");
+        let source_root = test_directory("source");
+        let destination_root = test_directory("destination");
+        std::fs::create_dir_all(&source_root).expect("source");
+        std::fs::create_dir_all(&destination_root).expect("destination");
+        let first = StorageManager::open(&config_dir, &source_root).expect("first manager");
+        let second = StorageManager::open(&config_dir, &source_root).expect("second manager");
+        let active = second.begin_recording().expect("recording");
+        assert!(
+            first
+                .migrate_data_root(&destination_root, StorageMigrationMode::Copy, |_| Ok(()))
+                .is_err()
+        );
+        drop(active);
+        first
+            .migrate_data_root(&destination_root, StorageMigrationMode::Copy, |_| Ok(()))
+            .expect("migration");
+        assert!(second.begin_recording().is_err());
+        assert!(first.begin_recording().is_ok());
         std::fs::remove_dir_all(config_dir).expect("remove config");
         std::fs::remove_dir_all(source_root).expect("remove source");
         std::fs::remove_dir_all(destination_root).expect("remove destination");

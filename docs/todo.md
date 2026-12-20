@@ -2,6 +2,8 @@
 
 Complete V2 roadmap based on the [Product Requirements Document](./Product%20Requirements%20Document%20(PRD)%20v2.md). This is not an audit of the current implementation: unchecked items describe planned scope, not confirmed missing features.
 
+The prioritized implementation plan tracks P1 capture work in the [P1 capture plan](./p1-capture-plan.md) and P2 storage and background processing in the [P2 implementation plan](./p2-storage-processing-plan.md).
+
 ## Implementation order
 
 Follow Phases 0–9, matching PRD milestones M0–M9. Complete the technology decisions and data/API foundation first. Within each phase, work through the checklist in order. Phase 8 UI work can overlap Phases 2–4 once the API boundary is stable; build the functional UI for each feature in its own phase rather than waiting for the redesign.

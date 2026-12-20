@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import {
   checkStorageLocation,
+  checkDatabaseIntegrity,
+  rebuildMeetingRecords,
+  getStorageUsage,
   confirmStorageMoveCleanup,
   getStorageMigrationState,
   getStorageSettings,
@@ -30,6 +33,8 @@ export default function StorageSettingsPanel({ disabled }: Props) {
   const [message, setMessage] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [isBusy, setIsBusy] = useState(false);
+  const [rebuildReport, setRebuildReport] = useState<Awaited<ReturnType<typeof rebuildMeetingRecords>> | null>(null);
+  const [usage, setUsage] = useState<Awaited<ReturnType<typeof getStorageUsage>> | null>(null);
 
   useEffect(() => {
     let isUnmounted = false;
@@ -94,6 +99,33 @@ export default function StorageSettingsPanel({ disabled }: Props) {
     } finally {
       setIsBusy(false);
     }
+  };
+
+  const handleIntegrityCheck = async () => {
+    if (isBusy) return;
+    setIsBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const healthy = await checkDatabaseIntegrity();
+      if (healthy) setMessage("Database integrity check passed.");
+      else setError("Database integrity check found a problem. Preserve your data folder and backup before recovery.");
+    } catch (cause) { setError(`Unable to check the database: ${String(cause)}`); }
+    finally { setIsBusy(false); }
+  };
+
+  const handleRebuild = async () => {
+    setIsBusy(true); setError(null); setRebuildReport(null);
+    try { setRebuildReport(await rebuildMeetingRecords()); }
+    catch (cause) { setError(`Unable to rebuild meeting records: ${String(cause)}`); }
+    finally { setIsBusy(false); }
+  };
+
+  const handleUsage = async () => {
+    setIsBusy(true); setError(null);
+    try { setUsage(await getStorageUsage()); }
+    catch (cause) { setError(`Unable to measure storage: ${String(cause)}`); }
+    finally { setIsBusy(false); }
   };
 
   const handleMigrate = async (mode: StorageMigrationMode) => {
@@ -214,6 +246,23 @@ export default function StorageSettingsPanel({ disabled }: Props) {
                 Save locations
               </button>
             </div>
+          </div>
+
+          <div className="orca-settings-group">
+            <h3>Storage usage</h3>
+            <button type="button" className="orca-btn" onClick={() => void handleUsage()} disabled={disabled || isBusy}>Measure storage</button>
+            {usage && <><p>Data usage includes recordings and models when those folders are inside the data folder.</p><ul>{usage.map((item) => <li key={item.name}>{item.name} ({item.path}): {item.error ? `Unavailable: ${item.error}` : `${(Number(item.used_bytes) / 1073741824).toFixed(2)} GiB used, ${(Number(item.available_bytes) / 1073741824).toFixed(2)} GiB free`}</li>)}</ul></>}
+          </div>
+
+          <div className="orca-settings-group">
+            <h3>Database integrity</h3>
+            <button type="button" className="orca-btn" onClick={() => void handleIntegrityCheck()} disabled={disabled || isBusy}>Check database</button>
+            <button type="button" className="orca-btn" onClick={() => void handleRebuild()} disabled={disabled || isBusy}>Build recovery copy</button>
+            {rebuildReport && <div role="status">
+              <p>Recovery copy contains {rebuildReport.meetings} meetings: {rebuildReport.candidate_database}</p>
+              <p>The current database remains active. Review the recovery copy before using it.</p>
+              {rebuildReport.warnings.length > 0 && <ul>{[...new Set(rebuildReport.warnings)].map((warning) => <li key={warning}>{warning}</li>)}</ul>}
+            </div>}
           </div>
 
           <div className="orca-settings-group">

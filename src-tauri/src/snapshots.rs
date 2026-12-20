@@ -1,0 +1,514 @@
+//! Durable, versioned meeting records. The outbox is updated in the same
+//! transaction as the data it describes; publication can be replayed.
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, types::ValueRef};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fs::OpenOptions, io::Write, path::Path};
+
+const MEETING_TABLES: &[&str] = &[
+    "speakers",
+    "audio_files",
+    "transcript_segments",
+    "transcript_versions",
+    "recording_sources",
+    "capture_events",
+    "meeting_tags",
+    "markers",
+    "segments",
+];
+
+pub(crate) fn outbox_schema() -> String {
+    let mut sql = String::from(
+        "CREATE TABLE snapshot_outbox (meeting_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, published_generation INTEGER NOT NULL DEFAULT 0); INSERT INTO snapshot_outbox(meeting_id,generation) SELECT id, 1 FROM meetings;",
+    );
+    for (table, key) in std::iter::once(("meetings", "id"))
+        .chain(MEETING_TABLES.iter().map(|table| (*table, "meeting_id")))
+    {
+        for (event, row) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
+            sql.push_str(&format!("CREATE TRIGGER snapshot_{table}_{} AFTER {event} ON {table} BEGIN INSERT INTO snapshot_outbox(meeting_id,generation) VALUES ({row}.{key},1) ON CONFLICT(meeting_id) DO UPDATE SET generation=generation+1; END;", event.to_lowercase()));
+        }
+    }
+    for table in ["projects", "tags"] {
+        for event in ["INSERT", "UPDATE", "DELETE"] {
+            sql.push_str(&format!("CREATE TRIGGER snapshot_{table}_{} AFTER {event} ON {table} BEGIN INSERT INTO snapshot_outbox(meeting_id,generation) SELECT id,1 FROM meetings WHERE true ON CONFLICT(meeting_id) DO UPDATE SET generation=generation+1; END;", event.to_lowercase()));
+        }
+    }
+    sql
+}
+
+#[derive(Serialize, Deserialize)]
+struct Payload {
+    schema: u32,
+    meeting_id: String,
+    generation: i64,
+    tables: BTreeMap<String, Vec<Map<String, Value>>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    checksum: String,
+    payload: Payload,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RebuildReport {
+    pub candidate_database: String,
+    pub meetings: usize,
+    pub warnings: Vec<String>,
+}
+
+fn sql_value(value: &Value) -> Result<rusqlite::types::Value> {
+    use rusqlite::types::Value as Sql;
+    Ok(match value {
+        Value::Null => Sql::Null,
+        Value::String(v) => Sql::Text(v.clone()),
+        Value::Number(v) => {
+            if let Some(n) = v.as_i64() {
+                Sql::Integer(n)
+            } else {
+                Sql::Real(v.as_f64().context("invalid number")?)
+            }
+        }
+        _ => anyhow::bail!("invalid value in meeting record"),
+    })
+}
+
+fn insert_record(connection: &Connection, table: &str, row: &Map<String, Value>) -> Result<()> {
+    let mut stmt = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        columns.len() == row.len() && columns.iter().all(|name| row.contains_key(name)),
+        "invalid columns in {table} record"
+    );
+    let names = columns
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let placeholders = vec!["?"; columns.len()].join(",");
+    let values = columns
+        .iter()
+        .map(|name| sql_value(&row[name]))
+        .collect::<Result<Vec<_>>>()?;
+    connection.execute(
+        &format!("INSERT INTO {table} ({names}) VALUES ({placeholders})"),
+        rusqlite::params_from_iter(values),
+    )?;
+    Ok(())
+}
+
+fn restore_path(
+    value: &str,
+    paths: &crate::storage_settings::StoragePaths,
+) -> Result<std::path::PathBuf> {
+    let (root, relative) = if let Some(rest) = value.strip_prefix("recordings:") {
+        (&paths.recordings, rest)
+    } else if let Some(rest) = value.strip_prefix("data:") {
+        (&paths.data_root, rest)
+    } else {
+        anyhow::bail!("recording path is outside the configured roots");
+    };
+    let relative = Path::new(relative);
+    anyhow::ensure!(
+        relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_))),
+        "invalid relative recording path"
+    );
+    let path = root.join(relative);
+    if path.exists() {
+        anyhow::ensure!(
+            path.canonicalize()?.starts_with(root.canonicalize()?),
+            "recording resolves outside its configured root"
+        );
+    }
+    Ok(path)
+}
+
+pub(crate) fn rebuild(paths: &crate::storage_settings::StoragePaths) -> Result<RebuildReport> {
+    let directory = paths.transcripts.join("meeting-records");
+    let mut records = Vec::new();
+    for entry in std::fs::read_dir(&directory).context("no published meeting records found")? {
+        let entry = entry?;
+        if entry.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        anyhow::ensure!(
+            entry.file_type()?.is_file() && entry.metadata()?.len() <= 100 * 1024 * 1024,
+            "invalid meeting record file"
+        );
+        let envelope: Envelope = serde_json::from_slice(&std::fs::read(entry.path())?)
+            .context("invalid meeting record")?;
+        let expected = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&envelope.payload)?)
+        );
+        anyhow::ensure!(
+            envelope.checksum == expected && envelope.payload.schema == 1,
+            "meeting record checksum or version is invalid"
+        );
+        anyhow::ensure!(
+            entry.file_name().to_string_lossy()
+                == format!(
+                    "{:x}.json",
+                    Sha256::digest(envelope.payload.meeting_id.as_bytes())
+                ),
+            "meeting record identity does not match its filename"
+        );
+        records.push(envelope.payload);
+    }
+    anyhow::ensure!(!records.is_empty(), "no published meeting records found");
+    let candidate_root = paths
+        .backups
+        .join(format!("rebuild-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&candidate_root)?;
+    let mut db = crate::storage::Database::open(&candidate_root)?;
+    let tx = db.connection.transaction()?;
+    tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
+    let mut globals: BTreeMap<(String, i64), Map<String, Value>> = BTreeMap::new();
+    let mut warnings = Vec::new();
+    match Connection::open_with_flags(&paths.database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|source| source.query_row("SELECT COUNT(*) FROM snapshot_outbox WHERE generation>published_generation", [], |row| row.get::<_, i64>(0))) {
+        Ok(count) if count > 0 => warnings.push(format!("{count} meeting records have unpublished changes; this copy may not contain the latest edits.")),
+        Err(_) => warnings.push("Could not check for unpublished changes in the original database.".into()),
+        _ => {}
+    }
+    let mut meetings = 0;
+    for payload in &mut records {
+        let meeting_rows = payload
+            .tables
+            .get("meetings")
+            .context("missing meeting data")?;
+        anyhow::ensure!(meeting_rows.len() <= 1, "conflicting meeting records");
+        if meeting_rows.is_empty() {
+            continue;
+        }
+        anyhow::ensure!(
+            meeting_rows[0].get("id").and_then(Value::as_str) == Some(payload.meeting_id.as_str()),
+            "meeting identity mismatch"
+        );
+        for table in ["projects", "tags"] {
+            for row in payload
+                .tables
+                .get(table)
+                .context("missing referenced data")?
+            {
+                let id = row
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .context("invalid reference identity")?;
+                if let Some(previous) = globals.insert((table.into(), id), row.clone()) {
+                    anyhow::ensure!(
+                        previous == *row,
+                        "conflicting {table} records; allow snapshot publication to finish and retry"
+                    );
+                }
+            }
+        }
+        for (table, column) in [("audio_files", "path"), ("recording_sources", "file_path")] {
+            for row in payload
+                .tables
+                .get_mut(table)
+                .context("missing recording data")?
+            {
+                let value = row
+                    .get(column)
+                    .and_then(Value::as_str)
+                    .context("invalid recording path")?;
+                let path = restore_path(value, paths)?;
+                if !path.is_file() {
+                    warnings.push(format!("Missing recording: {}", path.display()));
+                } else if let Some(checksum) = row.get("checksum").and_then(Value::as_str) {
+                    if crate::audio::codec::sha256_file(&path)? != checksum {
+                        warnings.push(format!("Recording checksum mismatch: {}", path.display()));
+                    }
+                }
+                row.insert(column.into(), path.to_string_lossy().into_owned().into());
+            }
+        }
+        meetings += 1;
+    }
+    for ((table, _), row) in globals {
+        insert_record(&tx, &table, &row)?;
+    }
+    for payload in &records {
+        for row in payload.tables.get("meetings").context("missing meeting")? {
+            insert_record(&tx, "meetings", row)?;
+        }
+    }
+    for table in MEETING_TABLES {
+        for payload in &records {
+            for row in payload
+                .tables
+                .get(*table)
+                .context("missing meeting table")?
+            {
+                anyhow::ensure!(
+                    row.get("meeting_id").and_then(Value::as_str)
+                        == Some(payload.meeting_id.as_str()),
+                    "record belongs to a different meeting"
+                );
+                insert_record(&tx, table, row)?;
+            }
+        }
+    }
+    tx.commit()
+        .context("rebuilt database has conflicting references")?;
+    anyhow::ensure!(
+        db.integrity_check()?,
+        "rebuilt database failed integrity check"
+    );
+    db.checkpoint()?;
+    Ok(RebuildReport {
+        candidate_database: candidate_root
+            .join("database")
+            .join("meetings.db")
+            .to_string_lossy()
+            .into_owned(),
+        meetings,
+        warnings,
+    })
+}
+
+fn rows(connection: &Connection, sql: &str, id: Option<&str>) -> Result<Vec<Map<String, Value>>> {
+    let mut statement = connection.prepare(sql)?;
+    let names = statement
+        .column_names()
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>();
+    let mut query = if let Some(id) = id {
+        statement.query([id])?
+    } else {
+        statement.query([])?
+    };
+    let mut result = Vec::new();
+    while let Some(row) = query.next()? {
+        let mut values = Map::new();
+        for (index, name) in names.iter().enumerate() {
+            let value = match row.get_ref(index)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(v) => v.into(),
+                ValueRef::Real(v) => serde_json::Number::from_f64(v)
+                    .context("non-finite database value")?
+                    .into(),
+                ValueRef::Text(v) => std::str::from_utf8(v)?.to_owned().into(),
+                ValueRef::Blob(_) => anyhow::bail!("unsupported binary value in meeting record"),
+            };
+            values.insert(name.clone(), value);
+        }
+        result.push(values);
+    }
+    Ok(result)
+}
+
+pub(crate) fn publish_pending(
+    db: &crate::storage::Database,
+    paths: &crate::storage_settings::StoragePaths,
+) -> Result<usize> {
+    use fs2::FileExt;
+    let directory = paths.transcripts.join("meeting-records");
+    std::fs::create_dir_all(&directory)?;
+    let lease = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("publisher.lock"))?;
+    if lease.try_lock_exclusive().is_err() {
+        return Ok(0);
+    }
+    let mut count = 0;
+    loop {
+        let tx = db.connection.unchecked_transaction()?;
+        let pending: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT meeting_id,generation FROM snapshot_outbox WHERE generation>published_generation ORDER BY meeting_id LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((id, generation)) = pending else {
+            break;
+        };
+        let mut tables = BTreeMap::new();
+        tables.insert(
+            "meetings".into(),
+            rows(&tx, "SELECT * FROM meetings WHERE id=?1", Some(&id))?,
+        );
+        for table in MEETING_TABLES {
+            tables.insert(
+                (*table).into(),
+                rows(
+                    &tx,
+                    &format!("SELECT * FROM {table} WHERE meeting_id=?1 ORDER BY rowid"),
+                    Some(&id),
+                )?,
+            );
+        }
+        for table in ["projects", "tags"] {
+            tables.insert(
+                table.into(),
+                rows(&tx, &format!("SELECT * FROM {table} ORDER BY id"), None)?,
+            );
+        }
+        for (table, column) in [("audio_files", "path"), ("recording_sources", "file_path")] {
+            if let Some(records) = tables.get_mut(table) {
+                for record in records {
+                    if let Some(Value::String(value)) = record.get_mut(column) {
+                        let path = Path::new(value.as_str());
+                        if let Ok(relative) = path.strip_prefix(&paths.recordings) {
+                            *value = format!("recordings:{}", relative.to_string_lossy());
+                        } else if let Ok(relative) = path.strip_prefix(&paths.data_root) {
+                            *value = format!("data:{}", relative.to_string_lossy());
+                        }
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        let payload = Payload {
+            schema: 1,
+            meeting_id: id.clone(),
+            generation,
+            tables,
+        };
+        let checksum = format!("{:x}", Sha256::digest(serde_json::to_vec(&payload)?));
+        let bytes = serde_json::to_vec(&Envelope { checksum, payload })?;
+        let name = format!("{:x}.json", Sha256::digest(id.as_bytes()));
+        let destination = directory.join(name);
+        let temporary = directory.join(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+        let result = (|| -> Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            crate::storage_settings::atomic_replace(&temporary, &destination)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result?;
+        db.connection.execute(
+            "UPDATE snapshot_outbox SET published_generation=?2 WHERE meeting_id=?1 AND generation=?2",
+            rusqlite::params![id, generation],
+        )?;
+        count += 1;
+        // Bound work per pass, including when capture keeps changing a meeting.
+        if count >= 32 {
+            break;
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Database;
+    use crate::storage_settings::StorageManager;
+
+    #[test]
+    fn publishes_and_replays_transactional_meeting_changes() {
+        let root =
+            std::env::temp_dir().join(format!("orca-snapshot-{}", uuid::Uuid::new_v4().simple()));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data");
+        let manager = StorageManager::open(&root.join("config"), &data).expect("settings");
+        let paths = manager.paths().expect("paths");
+        let db = Database::open(&data).expect("database");
+        db.connection.execute_batch("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Original',0,0,'','','completed',0)").expect("meeting");
+        assert_eq!(publish_pending(&db, &paths).expect("publish"), 1);
+        assert_eq!(publish_pending(&db, &paths).expect("no work"), 0);
+        let name = format!("{:x}.json", Sha256::digest(b"m"));
+        let path = paths.transcripts.join("meeting-records").join(name);
+        let first: Envelope =
+            serde_json::from_slice(&std::fs::read(&path).expect("record")).expect("parse");
+        assert_eq!(first.payload.tables["meetings"][0]["title"], "Original");
+        assert_eq!(
+            first.checksum,
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&first.payload).expect("encode"))
+            )
+        );
+        db.connection
+            .execute_batch("BEGIN; UPDATE meetings SET title='Rolled back' WHERE id='m'; ROLLBACK;")
+            .expect("rollback");
+        assert_eq!(
+            publish_pending(&db, &paths).expect("no rolled back publication"),
+            0
+        );
+        db.connection
+            .execute("UPDATE meetings SET title='Edited' WHERE id='m'", [])
+            .expect("edit");
+        drop(db);
+        let reopened = Database::open(&data).expect("restart");
+        assert_eq!(publish_pending(&reopened, &paths).expect("replay"), 1);
+        let second: Envelope =
+            serde_json::from_slice(&std::fs::read(path).expect("record")).expect("parse");
+        assert!(second.payload.generation > first.payload.generation);
+        assert_eq!(second.payload.tables["meetings"][0]["title"], "Edited");
+        drop(reopened);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn rebuild_restores_edited_transcripts_and_rejects_damaged_records() {
+        let root =
+            std::env::temp_dir().join(format!("orca-rebuild-{}", uuid::Uuid::new_v4().simple()));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data");
+        let manager = StorageManager::open(&root.join("config"), &data).expect("settings");
+        let paths = manager.paths().expect("paths");
+        let db = Database::open(&data).expect("database");
+        db.connection.execute_batch("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms,notes) VALUES ('m','Meeting',0,0,'','','completed',0,'notes'); INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (7,'m',0,'test','original'); UPDATE meetings SET active_version_id=7 WHERE id='m'; INSERT INTO segments(meeting_id,version_id,source,start_ms,end_ms,text,original_text,is_edited) VALUES ('m',7,'system',0,100,'edited','original',1);").expect("fixture");
+        std::fs::create_dir_all(&paths.recordings).expect("recordings");
+        let audio = paths.recordings.join("audio.wav");
+        std::fs::write(&audio, b"audio").expect("audio");
+        let digest = crate::audio::codec::sha256_file(&audio).expect("checksum");
+        db.connection.execute("INSERT INTO recording_sources(meeting_id,source,file_path,checksum) VALUES ('m','system',?1,?2)", rusqlite::params![audio.to_string_lossy(), digest]).expect("source");
+        assert_eq!(publish_pending(&db, &paths).expect("publish"), 1);
+        let report = rebuild(&paths).expect("rebuild");
+        assert_eq!(report.meetings, 1);
+        assert!(report.warnings.is_empty());
+        let rebuilt = Connection::open(&report.candidate_database).expect("candidate");
+        let values: (String, i64, String, String) = rebuilt.query_row("SELECT m.notes,m.active_version_id,s.text,s.original_text FROM meetings m JOIN segments s ON s.meeting_id=m.id", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).expect("restored");
+        assert_eq!(
+            values,
+            ("notes".into(), 7, "edited".into(), "original".into())
+        );
+        drop(rebuilt);
+        std::fs::write(&audio, b"changed").expect("damage audio");
+        assert!(
+            rebuild(&paths)
+                .expect("rebuild with warning")
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("checksum mismatch"))
+        );
+        let record = paths
+            .transcripts
+            .join("meeting-records")
+            .join(format!("{:x}.json", Sha256::digest(b"m")));
+        std::fs::write(record, b"damaged").expect("damage");
+        assert!(rebuild(&paths).is_err());
+        let title: String = db
+            .connection
+            .query_row("SELECT title FROM meetings WHERE id='m'", [], |row| {
+                row.get(0)
+            })
+            .expect("source intact");
+        assert_eq!(title, "Meeting");
+        drop(db);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+}
