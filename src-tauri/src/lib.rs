@@ -11,20 +11,26 @@ mod storage_settings;
 mod transcription;
 
 use commands::{
-    merge_transcript_speakers, reassign_segment_speaker, rename_transcript_speaker, edit_transcript_segment, recording_playback_path, list_meeting_tags, add_meeting_tag, remove_meeting_tag, search_meeting_content, cancel_retranscription, check_storage_location, confirm_storage_move_cleanup, get_meeting_notes, save_meeting_notes,
-    get_audio_devices, get_meeting_transcript, get_storage_migration_state, get_storage_settings,
-    get_automatic_transcription, set_automatic_transcription, get_default_final_model, set_default_final_model,
-    retry_retranscription, meeting_jobs, import_model, list_meetings, list_models, migrate_storage, pause_recording, rename_meeting, resume_recording,
-    save_storage_settings, set_active_transcript_version, start_recording, start_retranscription,
-    stop_recording,
+    add_meeting_tag, cancel_retranscription, check_storage_location, confirm_storage_move_cleanup,
+    edit_transcript_segment, get_audio_devices, get_automatic_transcription,
+    get_default_final_model, get_meeting_notes, get_meeting_transcript,
+    get_storage_migration_state, get_storage_settings, import_model, list_meeting_tags,
+    list_meetings, list_models, meeting_jobs, merge_transcript_speakers, migrate_storage,
+    pause_recording, reassign_segment_speaker, recording_playback_path, remove_meeting_tag,
+    rename_meeting, rename_transcript_speaker, resume_recording, retry_retranscription,
+    save_meeting_notes, save_storage_settings, search_meeting_content,
+    set_active_transcript_version, set_automatic_transcription, set_default_final_model,
+    start_recording, start_retranscription, stop_recording,
 };
 use state::RecorderState;
 use storage_settings::StorageManager;
 use tauri::{Emitter, Manager, RunEvent};
 use transcription::retranscribe::RetranscriptionManager;
 fn current_time_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
 }
 
 /// Entry point for the isolated inference process launched by this application.

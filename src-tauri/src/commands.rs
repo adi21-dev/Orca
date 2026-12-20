@@ -204,19 +204,32 @@ pub(crate) fn start_recording(
             thread_paused.clone(),
         );
         let failed = pipeline_result.is_err();
-        let low_disk = pipeline_result.as_ref().err().is_some_and(|e| e.downcast_ref::<crate::audio::LowDiskStop>().is_some());
-        let sleep_interrupted = pipeline_result.as_ref().err().is_some_and(|e| e.downcast_ref::<crate::audio::SleepInterrupted>().is_some());
+        let low_disk = pipeline_result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.downcast_ref::<crate::audio::LowDiskStop>().is_some());
+        let sleep_interrupted = pipeline_result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.downcast_ref::<crate::audio::SleepInterrupted>().is_some());
         if let Err(e) = pipeline_result {
             tracing::error!(error = %e, "recording pipeline stopped");
-            if !low_disk && !sleep_interrupted && let Ok(paths) = app.state::<StorageManager>().paths() {
+            if !low_disk
+                && !sleep_interrupted
+                && let Ok(paths) = app.state::<StorageManager>().paths()
+            {
                 meetings::update_status(&paths, &meeting_id, "failed", None);
             }
         }
 
         recorder_state.finish(&meeting_id);
-        if low_disk { let _ = app.emit("recording-low-disk", ()); }
-        else if sleep_interrupted { let _ = app.emit("recording-sleep-stop", ()); }
-        else if failed { let _ = app.emit("recording-failed", ()); }
+        if low_disk {
+            let _ = app.emit("recording-low-disk", ());
+        } else if sleep_interrupted {
+            let _ = app.emit("recording-sleep-stop", ());
+        } else if failed {
+            let _ = app.emit("recording-failed", ());
+        }
 
         tracing::info!("recording pipeline stopped");
     });
@@ -252,124 +265,270 @@ pub(crate) fn rename_meeting(
 }
 
 #[tauri::command]
-pub(crate) fn get_meeting_notes(storage: tauri::State<'_, StorageManager>, meeting_id: String) -> Result<String, CommandError> {
-    (|| -> anyhow::Result<String> { Database::open(&storage.paths()?.data_root)?.meeting_notes(&meeting_id) })()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_meeting_notes", error))
-}
-
-#[tauri::command]
-pub(crate) fn save_meeting_notes(storage: tauri::State<'_, StorageManager>, meeting_id: String, notes: String) -> Result<(), CommandError> {
-    (|| -> anyhow::Result<()> { Database::open(&storage.paths()?.data_root)?.save_meeting_notes(&meeting_id, &notes) })()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "save_meeting_notes", error))
-}
-
-#[tauri::command]
-pub(crate) fn search_meeting_content(storage: tauri::State<'_, StorageManager>, query: String) -> Result<Vec<(String, String, String)>, CommandError> {
-    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.search_meeting_content(&query) })()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "search_meeting_content", error))
-}
-
-#[tauri::command]
-pub(crate) fn list_meeting_tags(storage: tauri::State<'_, StorageManager>) -> Result<Vec<(String, String)>, CommandError> {
-    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.list_meeting_tags() })().map_err(|e| CommandError::from_error(ErrorCode::Storage, "list_meeting_tags", e))
-}
-#[tauri::command]
-pub(crate) fn add_meeting_tag(storage: tauri::State<'_, StorageManager>, meeting_id: String, name: String) -> Result<(), CommandError> {
-    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.add_meeting_tag(&meeting_id, &name) })().map_err(|e| CommandError::from_error(ErrorCode::Storage, "add_meeting_tag", e))
-}
-#[tauri::command]
-pub(crate) fn remove_meeting_tag(storage: tauri::State<'_, StorageManager>, meeting_id: String, name: String) -> Result<(), CommandError> {
-    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.remove_meeting_tag(&meeting_id, &name) })().map_err(|e| CommandError::from_error(ErrorCode::Storage, "remove_meeting_tag", e))
-}
-
-#[tauri::command]
-pub(crate) fn recording_playback_path(app: tauri::AppHandle, storage: tauri::State<'_, StorageManager>, meeting_id: String, source: String) -> Result<String, CommandError> {
+pub(crate) fn get_meeting_notes(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+) -> Result<String, CommandError> {
     (|| -> anyhow::Result<String> {
-        anyhow::ensure!(source == "microphone" || source == "system", "Invalid source");
+        Database::open(&storage.paths()?.data_root)?.meeting_notes(&meeting_id)
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_meeting_notes", error))
+}
+
+#[tauri::command]
+pub(crate) fn save_meeting_notes(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    notes: String,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        Database::open(&storage.paths()?.data_root)?.save_meeting_notes(&meeting_id, &notes)
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "save_meeting_notes", error))
+}
+
+#[tauri::command]
+pub(crate) fn search_meeting_content(
+    storage: tauri::State<'_, StorageManager>,
+    query: String,
+) -> Result<Vec<(String, String, String)>, CommandError> {
+    (|| -> anyhow::Result<_> {
+        Database::open(&storage.paths()?.data_root)?.search_meeting_content(&query)
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "search_meeting_content", error))
+}
+
+#[tauri::command]
+pub(crate) fn list_meeting_tags(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<Vec<(String, String)>, CommandError> {
+    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.list_meeting_tags() })()
+        .map_err(|e| CommandError::from_error(ErrorCode::Storage, "list_meeting_tags", e))
+}
+#[tauri::command]
+pub(crate) fn add_meeting_tag(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    name: String,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<_> {
+        Database::open(&storage.paths()?.data_root)?.add_meeting_tag(&meeting_id, &name)
+    })()
+    .map_err(|e| CommandError::from_error(ErrorCode::Storage, "add_meeting_tag", e))
+}
+#[tauri::command]
+pub(crate) fn remove_meeting_tag(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    name: String,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<_> {
+        Database::open(&storage.paths()?.data_root)?.remove_meeting_tag(&meeting_id, &name)
+    })()
+    .map_err(|e| CommandError::from_error(ErrorCode::Storage, "remove_meeting_tag", e))
+}
+
+#[tauri::command]
+pub(crate) fn recording_playback_path(
+    app: tauri::AppHandle,
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    source: String,
+) -> Result<String, CommandError> {
+    (|| -> anyhow::Result<String> {
+        anyhow::ensure!(
+            source == "microphone" || source == "system",
+            "Invalid source"
+        );
         let paths = storage.paths()?;
         let database = Database::open(&paths.data_root)?;
         let sources = database.get_recording_source_paths(&meeting_id)?;
-        let path = sources.get(&source).ok_or_else(|| anyhow::anyhow!("Recording unavailable"))?.canonicalize()?;
+        let path = sources
+            .get(&source)
+            .ok_or_else(|| anyhow::anyhow!("Recording unavailable"))?
+            .canonicalize()?;
         let root = paths.recordings.canonicalize()?;
-        anyhow::ensure!(path.starts_with(root) && path.is_file(), "Recording outside storage root");
-        anyhow::ensure!(path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("flac") || ext.eq_ignore_ascii_case("wav")), "Unsupported audio format");
+        anyhow::ensure!(
+            path.starts_with(root) && path.is_file(),
+            "Recording outside storage root"
+        );
+        anyhow::ensure!(
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(
+                    |ext| ext.eq_ignore_ascii_case("flac") || ext.eq_ignore_ascii_case("wav")
+                ),
+            "Unsupported audio format"
+        );
         app.asset_protocol_scope().allow_file(&path)?;
         Ok(path.to_string_lossy().into_owned())
-    })().map_err(|error| CommandError::from_error(ErrorCode::Storage, "recording_playback_path", error))
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "recording_playback_path", error))
 }
 
 #[tauri::command]
-pub(crate) fn edit_transcript_segment(storage: tauri::State<'_, StorageManager>, meeting_id: String, version_id: i64, segment_id: i64, text: Option<String>) -> Result<(), CommandError> {
-    (|| -> anyhow::Result<()> { Database::open(&storage.paths()?.data_root)?.edit_transcript_segment(&meeting_id, version_id, segment_id, text.as_deref()) })()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "edit_transcript_segment", error))
-}
-
-#[tauri::command]
-pub(crate) fn reassign_segment_speaker(storage: tauri::State<'_, StorageManager>, meeting_id: String, version_id: i64, segment_id: i64, speaker: String) -> Result<(), CommandError> {
+pub(crate) fn edit_transcript_segment(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    version_id: i64,
+    segment_id: i64,
+    text: Option<String>,
+) -> Result<(), CommandError> {
     (|| -> anyhow::Result<()> {
-        Database::open(&storage.paths()?.data_root)?.reassign_segment_speaker(&meeting_id, version_id, segment_id, &speaker)
-    })().map_err(|error| CommandError::from_error(ErrorCode::Storage, "reassign_segment_speaker", error))
+        Database::open(&storage.paths()?.data_root)?.edit_transcript_segment(
+            &meeting_id,
+            version_id,
+            segment_id,
+            text.as_deref(),
+        )
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "edit_transcript_segment", error))
 }
 
 #[tauri::command]
-pub(crate) fn merge_transcript_speakers(storage: tauri::State<'_, StorageManager>, meeting_id: String, version_id: i64, source: String, from: String, into: String) -> Result<(), CommandError> {
-    (|| -> anyhow::Result<()> { Database::open(&storage.paths()?.data_root)?.merge_transcript_speakers(&meeting_id, version_id, &source, &from, &into) })()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "merge_transcript_speakers", error))
+pub(crate) fn reassign_segment_speaker(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    version_id: i64,
+    segment_id: i64,
+    speaker: String,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        Database::open(&storage.paths()?.data_root)?.reassign_segment_speaker(
+            &meeting_id,
+            version_id,
+            segment_id,
+            &speaker,
+        )
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "reassign_segment_speaker", error)
+    })
 }
 
 #[tauri::command]
-pub(crate) fn rename_transcript_speaker(storage: tauri::State<'_, StorageManager>, meeting_id: String, version_id: i64, source: String, old_name: String, new_name: String) -> Result<(), CommandError> {
-    (|| -> anyhow::Result<()> { Database::open(&storage.paths()?.data_root)?.rename_transcript_speaker(&meeting_id, version_id, &source, &old_name, &new_name) })()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "rename_transcript_speaker", error))
+pub(crate) fn merge_transcript_speakers(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    version_id: i64,
+    source: String,
+    from: String,
+    into: String,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        Database::open(&storage.paths()?.data_root)?.merge_transcript_speakers(
+            &meeting_id,
+            version_id,
+            &source,
+            &from,
+            &into,
+        )
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "merge_transcript_speakers", error)
+    })
 }
 
 #[tauri::command]
-pub(crate) async fn import_model(app: tauri::AppHandle, source_path: String) -> Result<(), CommandError> {
+pub(crate) fn rename_transcript_speaker(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    version_id: i64,
+    source: String,
+    old_name: String,
+    new_name: String,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        Database::open(&storage.paths()?.data_root)?.rename_transcript_speaker(
+            &meeting_id,
+            version_id,
+            &source,
+            &old_name,
+            &new_name,
+        )
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "rename_transcript_speaker", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn import_model(
+    app: tauri::AppHandle,
+    source_path: String,
+) -> Result<(), CommandError> {
     tauri::async_runtime::spawn_blocking(move || {
         models_catalog::import_model(&app, std::path::Path::new(&source_path))
-    }).await
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "import_model", error))?
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "import_model", error))
+    })
+    .await
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "import_model", error))?
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "import_model", error))
 }
 
 #[tauri::command]
-pub(crate) fn get_default_final_model(storage: tauri::State<'_, StorageManager>) -> Result<Option<String>, CommandError> {
+pub(crate) fn get_default_final_model(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<Option<String>, CommandError> {
     (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.default_final_model() })()
         .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_default_final_model", error))
 }
 
 #[tauri::command]
-pub(crate) fn set_default_final_model(app: tauri::AppHandle, storage: tauri::State<'_, StorageManager>, model_id: Option<String>) -> Result<(), CommandError> {
+pub(crate) fn set_default_final_model(
+    app: tauri::AppHandle,
+    storage: tauri::State<'_, StorageManager>,
+    model_id: Option<String>,
+) -> Result<(), CommandError> {
     (|| -> anyhow::Result<()> {
         if let Some(id) = model_id.as_deref() {
             let model = crate::models_catalog::resolve_model_by_id(&app, id)?;
-            anyhow::ensure!(model.info.roles.iter().any(|role| role == "asr"), "Model is not listed as a speech model");
+            anyhow::ensure!(
+                model.info.roles.iter().any(|role| role == "asr"),
+                "Model is not listed as a speech model"
+            );
         }
         Database::open(&storage.paths()?.data_root)?.set_default_final_model(model_id.as_deref())
-    })().map_err(|error| CommandError::from_error(ErrorCode::Storage, "set_default_final_model", error))
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "set_default_final_model", error))
 }
 
 #[tauri::command]
-pub(crate) fn get_automatic_transcription(storage: tauri::State<'_, StorageManager>) -> Result<bool, CommandError> {
-    (|| -> anyhow::Result<bool> { Database::open(&storage.paths()?.data_root)?.automatic_transcription_enabled() })()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_automatic_transcription", error))
+pub(crate) fn get_automatic_transcription(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<bool, CommandError> {
+    (|| -> anyhow::Result<bool> {
+        Database::open(&storage.paths()?.data_root)?.automatic_transcription_enabled()
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "get_automatic_transcription", error)
+    })
 }
 
 #[tauri::command]
-pub(crate) fn set_automatic_transcription(storage: tauri::State<'_, StorageManager>, enabled: bool) -> Result<(), CommandError> {
-    (|| -> anyhow::Result<()> { Database::open(&storage.paths()?.data_root)?.set_automatic_transcription(enabled) })()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "set_automatic_transcription", error))
+pub(crate) fn set_automatic_transcription(
+    storage: tauri::State<'_, StorageManager>,
+    enabled: bool,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        Database::open(&storage.paths()?.data_root)?.set_automatic_transcription(enabled)
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "set_automatic_transcription", error)
+    })
 }
 
 #[tauri::command]
-pub(crate) fn meeting_jobs(storage: tauri::State<'_, StorageManager>, meeting_id: String) -> Result<Vec<(i64, String, String, f64, Option<String>, bool, Option<i64>)>, CommandError> {
+pub(crate) fn meeting_jobs(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+) -> Result<Vec<(i64, String, String, f64, Option<String>, bool, Option<i64>)>, CommandError> {
     (|| -> anyhow::Result<_> {
         let paths = storage.paths()?;
         let db = Database::open(&paths.data_root)?;
         retranscribe::recover_abandoned(&paths.data_root, &db)?;
         db.meeting_jobs(&meeting_id)
     })()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "meeting_jobs", error))
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "meeting_jobs", error))
 }
 
 #[tauri::command]
@@ -430,7 +589,12 @@ pub(crate) fn start_retranscription(
 }
 
 #[tauri::command]
-pub(crate) fn retry_retranscription(app: tauri::AppHandle, manager: tauri::State<'_, RetranscriptionManager>, meeting_id: String, job_id: i64) -> Result<i64, CommandError> {
+pub(crate) fn retry_retranscription(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, RetranscriptionManager>,
+    meeting_id: String,
+    job_id: i64,
+) -> Result<i64, CommandError> {
     (|| -> anyhow::Result<i64> {
         let paths = app.state::<StorageManager>().paths()?;
         let db = Database::open(&paths.data_root)?;
@@ -442,7 +606,8 @@ pub(crate) fn retry_retranscription(app: tauri::AppHandle, manager: tauri::State
         let request: RetranscribeRequestDto = serde_json::from_str(&json)?;
         anyhow::ensure!(request.meeting_id == meeting_id, "invalid job meeting");
         retranscribe::start(app, manager.inner().clone(), request)
-    })().map_err(|error| CommandError::from_error(ErrorCode::Recording, "retry_retranscription", error))
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Recording, "retry_retranscription", error))
 }
 
 #[tauri::command]
@@ -454,14 +619,28 @@ pub(crate) fn cancel_retranscription(
 ) -> std::result::Result<bool, CommandError> {
     (|| -> anyhow::Result<bool> {
         let db = Database::open(&storage.paths()?.data_root)?;
-        let Some((meeting_id, status)) = db.request_job_cancel(job_id)? else { return Ok(false); };
+        let Some((meeting_id, status)) = db.request_job_cancel(job_id)? else {
+            return Ok(false);
+        };
         if status == "cancelled" {
-            retranscribe::emit_progress(&app, job_id, &meeting_id, "cancelled", 0.0, None, None, None);
+            retranscribe::emit_progress(
+                &app,
+                job_id,
+                &meeting_id,
+                "cancelled",
+                0.0,
+                None,
+                None,
+                None,
+            );
         } else {
             manager.cancel(job_id);
         }
         Ok(true)
-    })().map_err(|error| CommandError::from_error(ErrorCode::Recording, "cancel_retranscription", error))
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Recording, "cancel_retranscription", error)
+    })
 }
 
 #[tauri::command]

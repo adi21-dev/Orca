@@ -29,7 +29,9 @@ const SLEEP_GAP_THRESHOLD: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub(crate) struct LowDiskStop;
 impl std::fmt::Display for LowDiskStop {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Recording stopped because disk space is low") }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Recording stopped because disk space is low")
+    }
 }
 impl std::error::Error for LowDiskStop {}
 
@@ -355,13 +357,20 @@ pub(crate) fn run_pipeline(
             let now = std::time::Instant::now();
             if now.duration_since(last_heartbeat) >= Duration::from_secs(5) {
                 match available_space(&recording_paths.directory) {
-                    Ok(bytes) if !has_sufficient_space(bytes) => { low_disk = true; break; }
+                    Ok(bytes) if !has_sufficient_space(bytes) => {
+                        low_disk = true;
+                        break;
+                    }
                     Err(error) => tracing::warn!(%error, "unable to check recording disk space"),
                     _ => {}
                 }
                 // Checkpoint headers and buffered audio before advertising the heartbeat.
-                mic_writer.flush().context("failed to checkpoint microphone WAV")?;
-                sys_writer.flush().context("failed to checkpoint system WAV")?;
+                mic_writer
+                    .flush()
+                    .context("failed to checkpoint microphone WAV")?;
+                sys_writer
+                    .flush()
+                    .context("failed to checkpoint system WAV")?;
                 meetings::heartbeat(&storage_paths, &meeting_id);
                 last_heartbeat = now;
             }
@@ -547,8 +556,17 @@ pub(crate) fn run_pipeline(
     // 13. CHECK CLEANUP RESULTS
     // --------------------------------------------------
 
-    if capture_result.as_ref().err().is_some_and(|error| error.downcast_ref::<SleepInterrupted>().is_some()) {
-        meetings::update_status(&storage_paths, &meeting_id, "interrupted", Some(duration_ms));
+    if capture_result
+        .as_ref()
+        .err()
+        .is_some_and(|error| error.downcast_ref::<SleepInterrupted>().is_some())
+    {
+        meetings::update_status(
+            &storage_paths,
+            &meeting_id,
+            "interrupted",
+            Some(duration_ms),
+        );
         return Err(SleepInterrupted.into());
     }
     capture_result?;
@@ -568,11 +586,24 @@ pub(crate) fn run_pipeline(
         if let Ok(db) = Database::open(&storage_paths.data_root) {
             for (source, path) in [("microphone", &mic_path), ("system", &sys_path)] {
                 if let Ok(metadata) = std::fs::metadata(path) {
-                    let _ = db.finalize_recording_source(&meeting_id, source, path, "wav", metadata.len(), Some(metadata.len()), None);
+                    let _ = db.finalize_recording_source(
+                        &meeting_id,
+                        source,
+                        path,
+                        "wav",
+                        metadata.len(),
+                        Some(metadata.len()),
+                        None,
+                    );
                 }
             }
         }
-        meetings::update_status(&storage_paths, &meeting_id, "interrupted", Some(duration_ms));
+        meetings::update_status(
+            &storage_paths,
+            &meeting_id,
+            "interrupted",
+            Some(duration_ms),
+        );
         return Err(LowDiskStop.into());
     }
 
@@ -726,7 +757,10 @@ mod tests {
     fn calculates_duration_without_float_rounding() {
         assert_eq!(duration_ms_for_samples(16_000, 16_000), 1000);
         assert_eq!(duration_ms_for_samples(8_000, 16_000), 500);
-        assert_eq!(duration_ms_for_samples(16_000 * 60 * 60 * 4 + 12_000, 16_000), 14_400_750);
+        assert_eq!(
+            duration_ms_for_samples(16_000 * 60 * 60 * 4 + 12_000, 16_000),
+            14_400_750
+        );
     }
 }
 

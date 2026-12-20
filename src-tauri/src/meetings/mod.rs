@@ -7,8 +7,12 @@ use fs2::FileExt;
 const LEASE_NAME: &str = ".recording.lock";
 
 pub(crate) fn acquire_recording_lease(directory: &std::path::Path) -> Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new().read(true).write(true).create(true)
-        .truncate(false).open(directory.join(LEASE_NAME))?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(LEASE_NAME))?;
     file.try_lock_exclusive()?;
     Ok(file)
 }
@@ -19,21 +23,42 @@ pub(crate) fn recover_abandoned(paths: &StoragePaths, db: &Database, now_ms: i64
     for (id, heartbeat) in db.recording_candidates()? {
         let recording = match meeting_recording_paths_at(&paths.recordings, &id) {
             Ok(path) => path,
-            Err(error) => { tracing::warn!(%error, "invalid recording identifier"); continue; }
+            Err(error) => {
+                tracing::warn!(%error, "invalid recording identifier");
+                continue;
+            }
         };
         let lease_path = recording.directory.join(LEASE_NAME);
-        let lease = match std::fs::OpenOptions::new().read(true).write(true).open(&lease_path) {
+        let lease = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lease_path)
+        {
             Ok(file) => match file.try_lock_exclusive() {
                 Ok(()) => Some(file),
-                Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => continue,
-                Err(error) => { tracing::warn!(%error, "cannot check recording lease"); continue; }
+                Err(error)
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "cannot check recording lease");
+                    continue;
+                }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // Older recordings have no lease and retain the heartbeat grace period.
-                if heartbeat.is_some_and(|value| now_ms.saturating_sub(value) <= crate::storage::RECORDING_HEARTBEAT_TIMEOUT_MS) { continue; }
+                if heartbeat.is_some_and(|value| {
+                    now_ms.saturating_sub(value) <= crate::storage::RECORDING_HEARTBEAT_TIMEOUT_MS
+                }) {
+                    continue;
+                }
                 None
             }
-            Err(error) => { tracing::warn!(%error, "cannot open recording lease"); continue; }
+            Err(error) => {
+                tracing::warn!(%error, "cannot open recording lease");
+                continue;
+            }
         };
         recovered += db.interrupt_recording(&id)?;
         drop(lease);
@@ -92,24 +117,42 @@ pub(crate) fn recover_recording_audio(paths: &StoragePaths, db: &Database) -> Re
             Ok(path) => path,
             Err(_) => continue,
         };
-        let _lease = match std::fs::OpenOptions::new().read(true).write(true)
-            .open(recording.directory.join(LEASE_NAME)) {
+        let _lease = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(recording.directory.join(LEASE_NAME))
+        {
             Ok(file) => match file.try_lock_exclusive() {
                 Ok(()) => Some(file),
-                Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => continue,
-                Err(error) => { tracing::warn!(%error, "cannot lock recording for repair"); continue; }
+                Err(error)
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "cannot lock recording for repair");
+                    continue;
+                }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => { tracing::warn!(%error, "cannot open recording lease for repair"); continue; }
+            Err(error) => {
+                tracing::warn!(%error, "cannot open recording lease for repair");
+                continue;
+            }
         };
-        let Ok(path) = path.canonicalize() else { continue };
+        let Ok(path) = path.canonicalize() else {
+            continue;
+        };
         if !path.starts_with(&root) || path.extension().and_then(|v| v.to_str()) != Some("wav") {
             continue;
         }
         match crate::audio::codec::wav_needs_recovery(&path) {
             Ok(false) => continue,
-            Ok(true) => {},
-            Err(error) => { tracing::warn!(%error, meeting_id, source, "cannot inspect WAV"); continue; }
+            Ok(true) => {}
+            Err(error) => {
+                tracing::warn!(%error, meeting_id, source, "cannot inspect WAV");
+                continue;
+            }
         }
         let recovered = path.with_file_name(format!("{}-recovered.wav", source));
         if !recovered.exists() {
@@ -120,7 +163,15 @@ pub(crate) fn recover_recording_audio(paths: &StoragePaths, db: &Database) -> Re
         }
         if let Ok(reader) = hound::WavReader::open(&recovered) {
             if reader.duration() > 0 {
-                db.finalize_recording_source(&meeting_id, &source, &recovered, "wav", recovered.metadata()?.len(), None, None)?;
+                db.finalize_recording_source(
+                    &meeting_id,
+                    &source,
+                    &recovered,
+                    "wav",
+                    recovered.metadata()?.len(),
+                    None,
+                    None,
+                )?;
                 recovered_count += 1;
             }
         }
@@ -171,7 +222,9 @@ pub(crate) fn update_status(
         if let Err(error) = db.upsert_meeting(&metadata) {
             tracing::warn!(error = %error, "failed to update meeting status in the database");
         }
-        let existing_paths = db.get_recording_source_paths(meeting_id).unwrap_or_default();
+        let existing_paths = db
+            .get_recording_source_paths(meeting_id)
+            .unwrap_or_default();
         for (source, fallback_path) in [
             ("microphone", &recording_paths.microphone),
             ("system", &recording_paths.system),
@@ -227,21 +280,35 @@ mod tests {
     fn recovery_respects_leases_and_legacy_heartbeats() {
         let root = std::env::temp_dir().join(format!("orca-lease-{}", uuid::Uuid::new_v4()));
         let paths = StoragePaths {
-            database: root.join("database/meetings.db"), recordings: root.join("recordings"),
-            transcripts: root.join("transcripts"), models: root.join("models"),
-            trash: root.join("trash"), backups: root.join("backups"), data_root: root.clone(),
+            database: root.join("database/meetings.db"),
+            recordings: root.join("recordings"),
+            transcripts: root.join("transcripts"),
+            models: root.join("models"),
+            trash: root.join("trash"),
+            backups: root.join("backups"),
+            data_root: root.clone(),
         };
         std::fs::create_dir_all(paths.recordings.join("active")).expect("directory");
-        let lease = super::acquire_recording_lease(&paths.recordings.join("active")).expect("lease");
+        let lease =
+            super::acquire_recording_lease(&paths.recordings.join("active")).expect("lease");
         super::initialize(&paths, "active", "mic", "sys").expect("meeting");
         super::initialize(&paths, "legacy", "mic", "sys").expect("legacy meeting");
         let db = crate::storage::Database::open(&root).expect("database");
         db.heartbeat("legacy", 100).expect("heartbeat");
-        assert_eq!(super::recover_abandoned(&paths, &db, 30_100).expect("active recovery"), 0);
+        assert_eq!(
+            super::recover_abandoned(&paths, &db, 30_100).expect("active recovery"),
+            0
+        );
         drop(lease);
-        assert_eq!(super::recover_abandoned(&paths, &db, 30_100).expect("crash recovery"), 1);
+        assert_eq!(
+            super::recover_abandoned(&paths, &db, 30_100).expect("crash recovery"),
+            1
+        );
         assert_eq!(db.recording_candidates().expect("candidates").len(), 1);
-        assert_eq!(super::recover_abandoned(&paths, &db, 30_101).expect("legacy recovery"), 1);
+        assert_eq!(
+            super::recover_abandoned(&paths, &db, 30_101).expect("legacy recovery"),
+            1
+        );
         drop(db);
         std::fs::remove_dir_all(root).expect("cleanup");
     }
@@ -251,27 +318,54 @@ mod tests {
         use std::io::Write;
         let root = std::env::temp_dir().join(format!("orca-repair-{}", uuid::Uuid::new_v4()));
         let paths = StoragePaths {
-            database: root.join("database/meetings.db"), recordings: root.join("recordings"),
-            transcripts: root.join("transcripts"), models: root.join("models"),
-            trash: root.join("trash"), backups: root.join("backups"), data_root: root.clone(),
+            database: root.join("database/meetings.db"),
+            recordings: root.join("recordings"),
+            transcripts: root.join("transcripts"),
+            models: root.join("models"),
+            trash: root.join("trash"),
+            backups: root.join("backups"),
+            data_root: root.clone(),
         };
         super::initialize(&paths, "meeting", "mic", "sys").expect("meeting");
-        let recording = crate::storage::meeting_recording_paths_at(&paths.recordings, "meeting").expect("paths");
+        let recording = crate::storage::meeting_recording_paths_at(&paths.recordings, "meeting")
+            .expect("paths");
         let lease = super::acquire_recording_lease(&recording.directory).expect("lease");
-        let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
         let mut writer = hound::WavWriter::create(&recording.microphone, spec).expect("writer");
         writer.write_sample(1i16).expect("sample");
         writer.finalize().expect("finalize");
-        std::fs::OpenOptions::new().append(true).open(&recording.microphone).expect("open")
-            .write_all(&2i16.to_le_bytes()).expect("append");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&recording.microphone)
+            .expect("open")
+            .write_all(&2i16.to_le_bytes())
+            .expect("append");
         let db = crate::storage::Database::open(&root).expect("database");
         db.interrupt_recording("meeting").expect("interrupt");
-        assert_eq!(super::recover_recording_audio(&paths, &db).expect("locked"), 0);
+        assert_eq!(
+            super::recover_recording_audio(&paths, &db).expect("locked"),
+            0
+        );
         drop(lease);
-        assert_eq!(super::recover_recording_audio(&paths, &db).expect("unlocked"), 1);
-        let source = db.get_recording_source_paths("meeting").expect("sources").remove("microphone").expect("mic");
-        let samples = hound::WavReader::open(source).expect("reader").samples::<i16>()
-            .collect::<Result<Vec<_>, _>>().expect("samples");
+        assert_eq!(
+            super::recover_recording_audio(&paths, &db).expect("unlocked"),
+            1
+        );
+        let source = db
+            .get_recording_source_paths("meeting")
+            .expect("sources")
+            .remove("microphone")
+            .expect("mic");
+        let samples = hound::WavReader::open(source)
+            .expect("reader")
+            .samples::<i16>()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("samples");
         assert_eq!(samples, vec![1, 2]);
         drop(db);
         std::fs::remove_dir_all(root).expect("cleanup");

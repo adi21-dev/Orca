@@ -34,9 +34,14 @@ pub(crate) fn wav_needs_recovery(path: &Path) -> Result<bool> {
     let len = file.metadata()?.len();
     let mut header = [0u8; 12];
     file.read_exact(&mut header)?;
-    anyhow::ensure!(&header[..4] == b"RIFF" && &header[8..] == b"WAVE", "invalid WAV header");
+    anyhow::ensure!(
+        &header[..4] == b"RIFF" && &header[8..] == b"WAVE",
+        "invalid WAV header"
+    );
     let declared = u32::from_le_bytes(header[4..8].try_into()?) as u64 + 8;
-    if len != declared { return Ok(true); }
+    if len != declared {
+        return Ok(true);
+    }
     let reader = WavReader::open(path)?;
     Ok(reader.duration() == 0)
 }
@@ -46,10 +51,16 @@ pub(crate) fn recover_interrupted_wav(source: &Path, destination: &Path) -> Resu
     use std::io::{Seek, SeekFrom};
     let mut input = File::open(source)?;
     let len = input.metadata()?.len();
-    anyhow::ensure!(len >= 44 && len <= u32::MAX as u64, "unsupported WAV length");
+    anyhow::ensure!(
+        len >= 44 && len <= u32::MAX as u64,
+        "unsupported WAV length"
+    );
     let mut header = [0u8; 12];
     input.read_exact(&mut header)?;
-    anyhow::ensure!(&header[..4] == b"RIFF" && &header[8..] == b"WAVE", "invalid WAV header");
+    anyhow::ensure!(
+        &header[..4] == b"RIFF" && &header[8..] == b"WAVE",
+        "invalid WAV header"
+    );
     let mut offset = 12u64;
     let mut block_align = None;
     let (data_offset, data_size_offset) = loop {
@@ -58,7 +69,9 @@ pub(crate) fn recover_interrupted_wav(source: &Path, destination: &Path) -> Resu
         let mut chunk = [0u8; 8];
         input.read_exact(&mut chunk)?;
         let size = u32::from_le_bytes(chunk[4..8].try_into()?) as u64;
-        if &chunk[..4] == b"data" { break (offset + 8, offset + 4); }
+        if &chunk[..4] == b"data" {
+            break (offset + 8, offset + 4);
+        }
         anyhow::ensure!(offset + 8 + size <= len, "invalid WAV chunk");
         if &chunk[..4] == b"fmt " {
             anyhow::ensure!(size >= 16, "invalid WAV format");
@@ -70,9 +83,14 @@ pub(crate) fn recover_interrupted_wav(source: &Path, destination: &Path) -> Resu
         }
         offset += 8 + size + (size & 1);
     };
-    let align = block_align.filter(|v| *v > 0).context("invalid WAV block alignment")?;
+    let align = block_align
+        .filter(|v| *v > 0)
+        .context("invalid WAV block alignment")?;
     let data_len = (len - data_offset) / align * align;
-    anyhow::ensure!(data_len > 0 && data_offset + data_len >= 8, "no recoverable audio");
+    anyhow::ensure!(
+        data_len > 0 && data_offset + data_len >= 8,
+        "no recoverable audio"
+    );
     // A crash during a previous repair must not block the next attempt.
     let tmp = destination.with_extension(format!("wav.{}.tmp", uuid::Uuid::new_v4()));
     anyhow::ensure!(!destination.exists(), "recovery file already exists");
@@ -91,14 +109,16 @@ pub(crate) fn recover_interrupted_wav(source: &Path, destination: &Path) -> Resu
         fs::rename(&tmp, destination)?;
         Ok(())
     })();
-    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
     result
 }
 
 /// Computes the hex-encoded SHA-256 checksum of a file on disk.
 pub(crate) fn sha256_file(path: &Path) -> Result<String> {
-    let mut file =
-        File::open(path).with_context(|| format!("failed to open {} for hashing", path.display()))?;
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open {} for hashing", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -113,7 +133,10 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
 
 /// Encodes a WAV file into a verified FLAC file atomically.
 /// Leaves the source WAV intact so the caller can decide when to remove it.
-pub(crate) fn compress_wav_to_flac(wav_path: &Path, flac_path: &Path) -> Result<CompressedAudioInfo> {
+pub(crate) fn compress_wav_to_flac(
+    wav_path: &Path,
+    flac_path: &Path,
+) -> Result<CompressedAudioInfo> {
     let original_size_bytes = fs::metadata(wav_path)
         .with_context(|| format!("failed to stat {}", wav_path.display()))?
         .len();
@@ -145,7 +168,9 @@ pub(crate) fn compress_wav_to_flac(wav_path: &Path, flac_path: &Path) -> Result<
             .samples::<f32>()
             .map(|s| s.map(|v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i32))
             .collect::<std::result::Result<Vec<_>, _>>()?,
-        (fmt, bits) => anyhow::bail!("unsupported WAV format for FLAC compression: {fmt:?} {bits}-bit"),
+        (fmt, bits) => {
+            anyhow::bail!("unsupported WAV format for FLAC compression: {fmt:?} {bits}-bit")
+        }
     };
 
     if samples_i32.is_empty() {
@@ -162,12 +187,9 @@ pub(crate) fn compress_wav_to_flac(wav_path: &Path, flac_path: &Path) -> Result<
         bits_per_sample,
         sample_rate as usize,
     );
-    let flac_stream = flacenc::encode_with_fixed_block_size(
-        &encoder_config,
-        source,
-        encoder_config.block_size,
-    )
-    .map_err(|err| anyhow::anyhow!("FLAC encoding failed: {err:?}"))?;
+    let flac_stream =
+        flacenc::encode_with_fixed_block_size(&encoder_config, source, encoder_config.block_size)
+            .map_err(|err| anyhow::anyhow!("FLAC encoding failed: {err:?}"))?;
 
     let mut sink = ByteSink::new();
     flac_stream
@@ -204,9 +226,7 @@ pub(crate) fn compress_wav_to_flac(wav_path: &Path, flac_path: &Path) -> Result<
         && actual_frames != expected_frames
     {
         let _ = fs::remove_file(&tmp_path);
-        anyhow::bail!(
-            "FLAC frame count mismatch: expected {expected_frames}, got {actual_frames}"
-        );
+        anyhow::bail!("FLAC frame count mismatch: expected {expected_frames}, got {actual_frames}");
     }
     drop(verify_reader);
 
@@ -239,7 +259,10 @@ pub(crate) fn load_audio_pcm_16k(path: &Path) -> Result<Vec<f32>> {
     let (mono, sample_rate) = match ext.as_str() {
         "flac" => load_flac_mono(path)?,
         "wav" => load_wav_mono(path)?,
-        other => anyhow::bail!("unsupported audio file extension '{other}' for {}", path.display()),
+        other => anyhow::bail!(
+            "unsupported audio file extension '{other}' for {}",
+            path.display()
+        ),
     };
 
     if sample_rate == TARGET_SAMPLE_RATE_HZ || mono.is_empty() {
@@ -266,7 +289,8 @@ fn load_flac_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
     let mut ch_idx = 0usize;
 
     for sample in reader.samples() {
-        let s = sample.with_context(|| format!("failed to decode FLAC sample in {}", path.display()))?;
+        let s = sample
+            .with_context(|| format!("failed to decode FLAC sample in {}", path.display()))?;
         frame_sum += (s as f32) / scale;
         ch_idx += 1;
         if ch_idx == channels {
@@ -280,8 +304,8 @@ fn load_flac_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
 }
 
 fn load_wav_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
-    let mut reader = WavReader::open(path)
-        .with_context(|| format!("failed to open WAV {}", path.display()))?;
+    let mut reader =
+        WavReader::open(path).with_context(|| format!("failed to open WAV {}", path.display()))?;
     let spec = reader.spec();
     let channels = spec.channels as usize;
     let sample_rate = spec.sample_rate;
@@ -353,11 +377,19 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("directory");
         let source = dir.join("original.wav");
         let output = dir.join("recovered.wav");
-        let spec = hound::WavSpec { channels: 1, sample_rate: 16000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
         let mut writer = hound::WavWriter::create(&source, spec).expect("writer");
         writer.write_sample(1234i16).expect("sample");
         writer.finalize().expect("finalize");
-        let mut file = std::fs::OpenOptions::new().write(true).open(&source).expect("open");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .expect("open");
         file.seek(SeekFrom::Start(40)).expect("seek");
         file.write_all(&0u32.to_le_bytes()).expect("stale header");
         drop(file);
@@ -366,7 +398,11 @@ mod tests {
         std::fs::write(output.with_extension("wav.tmp"), b"partial").expect("orphan");
         super::recover_interrupted_wav(&source, &output).expect("recover");
         assert_eq!(std::fs::read(&source).expect("read"), original);
-        let samples: Vec<i16> = hound::WavReader::open(&output).expect("open recovered").samples::<i16>().map(|v| v.expect("sample")).collect();
+        let samples: Vec<i16> = hound::WavReader::open(&output)
+            .expect("open recovered")
+            .samples::<i16>()
+            .map(|v| v.expect("sample"))
+            .collect();
         assert_eq!(samples, vec![1234]);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
@@ -378,17 +414,29 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("directory");
         let source = dir.join("source.wav");
         let output = dir.join("recovered.wav");
-        let spec = WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: SampleFormat::Int };
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
         let mut writer = WavWriter::create(&source, spec).expect("writer");
         writer.write_sample(100i16).expect("sample");
         writer.finalize().expect("checkpoint");
         assert!(!super::wav_needs_recovery(&source).expect("valid"));
-        std::fs::OpenOptions::new().append(true).open(&source).expect("open")
-            .write_all(&200i16.to_le_bytes()).expect("append");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .expect("open")
+            .write_all(&200i16.to_le_bytes())
+            .expect("append");
         assert!(super::wav_needs_recovery(&source).expect("stale"));
         super::recover_interrupted_wav(&source, &output).expect("recover");
-        let samples = hound::WavReader::open(output).expect("reader").samples::<i16>()
-            .collect::<Result<Vec<_>, _>>().expect("samples");
+        let samples = hound::WavReader::open(output)
+            .expect("reader")
+            .samples::<i16>()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("samples");
         assert_eq!(samples, vec![100, 200]);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }

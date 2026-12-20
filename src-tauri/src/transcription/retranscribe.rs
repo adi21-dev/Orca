@@ -5,8 +5,8 @@ use crate::storage::{Database, JobChunkCheckpoint};
 use crate::storage_settings::StorageManager;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Emitter, Manager};
 use transcribe_cpp::{CancelToken, DiarizeOptions, Model, Role, RunOptions, SpeakerSegment};
@@ -18,15 +18,21 @@ const SILENCE_RMS_THRESHOLD: f32 = 0.001;
 
 fn lease_file(data_root: &std::path::Path) -> Result<std::fs::File> {
     std::fs::create_dir_all(data_root.join("database"))?;
-    Ok(std::fs::OpenOptions::new().read(true).write(true).create(true)
-        .truncate(false).open(data_root.join("database").join("processing.lock"))?)
+    Ok(std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_root.join("database").join("processing.lock"))?)
 }
 
 pub(crate) fn recover_abandoned(data_root: &std::path::Path, db: &Database) -> Result<()> {
     use fs2::FileExt;
     let file = lease_file(data_root)?;
     match file.try_lock_exclusive() {
-        Ok(()) => { db.recover_abandoned_jobs()?; }
+        Ok(()) => {
+            db.recover_abandoned_jobs()?;
+        }
         Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
         Err(error) => return Err(error.into()),
     }
@@ -46,10 +52,14 @@ impl RetranscriptionManager {
 
     pub(crate) fn register(&self, job_id: i64, token: CancelToken) -> bool {
         if let Ok(mut guard) = self.tokens.lock() {
-            if self.stopping.load(Ordering::SeqCst) { return false; }
+            if self.stopping.load(Ordering::SeqCst) {
+                return false;
+            }
             guard.insert(job_id, token);
             true
-        } else { false }
+        } else {
+            false
+        }
     }
 
     pub(crate) fn cancel(&self, job_id: i64) -> bool {
@@ -66,7 +76,10 @@ impl RetranscriptionManager {
 
     pub(crate) fn interrupt_all(&self, db: &Database) -> Result<()> {
         self.stopping.store(true, Ordering::SeqCst);
-        let guard = self.tokens.lock().map_err(|_| anyhow::anyhow!("job manager unavailable"))?;
+        let guard = self
+            .tokens
+            .lock()
+            .map_err(|_| anyhow::anyhow!("job manager unavailable"))?;
         for (job_id, token) in guard.iter() {
             token.cancel();
             db.interrupt_running_job(*job_id)?;
@@ -91,13 +104,29 @@ pub(crate) fn start(
     let paths = storage.paths()?;
     let db = Database::open(&paths.data_root)?;
     let sources = db.get_recording_source_paths(&request.meeting_id)?;
-    anyhow::ensure!(sources.values().any(|path| path.is_file()), "no recording audio files found for this meeting");
+    anyhow::ensure!(
+        sources.values().any(|path| path.is_file()),
+        "no recording audio files found for this meeting"
+    );
     models_catalog::resolve_model_by_id(&app, &request.asr_model_id)?;
-    if let Some(id) = request.diarization_model_id.as_deref().filter(|id| !id.trim().is_empty()) {
+    if let Some(id) = request
+        .diarization_model_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+    {
         models_catalog::resolve_model_by_id(&app, id)?;
     }
     let job_id = db.enqueue_job(&request.meeting_id, &serde_json::to_string(&request)?)?;
-    emit_progress(&app, job_id, &request.meeting_id, "queued", 0.0, None, None, None);
+    emit_progress(
+        &app,
+        job_id,
+        &request.meeting_id,
+        "queued",
+        0.0,
+        None,
+        None,
+        None,
+    );
     Ok(job_id)
 }
 
@@ -129,30 +158,52 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
     use fs2::FileExt;
     let storage = app.state::<StorageManager>();
     // Do not add inference load while capture or its finalization is active.
-    if storage.has_active_recordings() { return Ok(()); }
+    if storage.has_active_recordings() {
+        return Ok(());
+    }
     let _guard = storage.begin_recording()?;
     let paths = storage.paths()?;
     let lease = lease_file(&paths.data_root)?;
     match lease.try_lock_exclusive() {
-        Ok(()) => {},
-        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => return Ok(()),
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            return Ok(());
+        }
         Err(error) => return Err(error.into()),
     }
     let db = Database::open(&paths.data_root)?;
-    if db.has_active_recording()? { return Ok(()); }
+    if db.has_active_recording()? {
+        return Ok(());
+    }
     let preferred_model = db.default_final_model()?;
     if let Some(meeting_id) = db.pending_automatic_meeting()?
-        && let Some(model) = models_catalog::list_models(app)?.into_iter().find(|model| model.roles.iter().any(|role| role == "asr") && preferred_model.as_ref().is_none_or(|id| &model.id == id))
+        && let Some(model) = models_catalog::list_models(app)?.into_iter().find(|model| {
+            model.roles.iter().any(|role| role == "asr")
+                && preferred_model.as_ref().is_none_or(|id| &model.id == id)
+        })
     {
-        let request = RetranscribeRequestDto { meeting_id: meeting_id.clone(), asr_model_id: model.id, diarization_model_id: None, num_speakers: None };
-        if let Some(id) = db.enqueue_automatic_job(&meeting_id, &serde_json::to_string(&request)?)? {
+        let request = RetranscribeRequestDto {
+            meeting_id: meeting_id.clone(),
+            asr_model_id: model.id,
+            diarization_model_id: None,
+            num_speakers: None,
+        };
+        if let Some(id) =
+            db.enqueue_automatic_job(&meeting_id, &serde_json::to_string(&request)?)?
+        {
             emit_progress(app, id, &meeting_id, "queued", 0.0, None, None, None);
         }
     }
-    if low_battery() { return Ok(()); }
+    if low_battery() {
+        return Ok(());
+    }
     db.recover_queue()?;
-    if manager.stopping.load(Ordering::SeqCst) { return Ok(()); }
-    let Some((job_id, meeting_id, request_json)) = db.claim_queued_job()? else { return Ok(()); };
+    if manager.stopping.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let Some((job_id, meeting_id, request_json)) = db.claim_queued_job()? else {
+        return Ok(());
+    };
     let token = CancelToken::new();
     if !manager.register(job_id, token.clone()) {
         db.interrupt_running_job(job_id)?;
@@ -162,30 +213,68 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
         let request: RetranscribeRequestDto = serde_json::from_str(&request_json)?;
         anyhow::ensure!(request.meeting_id == meeting_id, "job meeting mismatch");
         let sources = db.get_recording_source_paths(&meeting_id)?;
-        anyhow::ensure!(sources.values().any(|path| path.is_file()), "recording audio is unavailable");
+        anyhow::ensure!(
+            sources.values().any(|path| path.is_file()),
+            "recording audio is unavailable"
+        );
         let asr = models_catalog::resolve_model_by_id(app, &request.asr_model_id)?;
-        let diarizer = request.diarization_model_id.as_deref().filter(|id| !id.trim().is_empty())
-            .map(|id| models_catalog::resolve_model_by_id(app, id)).transpose()?;
+        let diarizer = request
+            .diarization_model_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| models_catalog::resolve_model_by_id(app, id))
+            .transpose()?;
         let work = super::isolated::WorkerRequest {
-            data_root: paths.data_root.clone(), job_id, meeting_id: meeting_id.clone(), sources,
-            asr, diarizer, num_speakers: request.num_speakers,
+            data_root: paths.data_root.clone(),
+            job_id,
+            meeting_id: meeting_id.clone(),
+            sources,
+            asr,
+            diarizer,
+            num_speakers: request.num_speakers,
         };
         super::isolated::run_worker(app, &db, work, &token, &manager.stopping)
     })();
     match result {
-        Ok((version_id, warning)) => emit_progress(app, job_id, &meeting_id, "completed", 1.0, version_id, warning, None),
+        Ok((version_id, warning)) => emit_progress(
+            app,
+            job_id,
+            &meeting_id,
+            "completed",
+            1.0,
+            version_id,
+            warning,
+            None,
+        ),
         Err(error) => {
-            let current_status = db.job_status_progress(job_id).map(|value| value.0).unwrap_or_default();
+            let current_status = db
+                .job_status_progress(job_id)
+                .map(|value| value.0)
+                .unwrap_or_default();
             if current_status == "interrupted" {
                 emit_progress(app, job_id, &meeting_id, "deferred", 0.0, None, None, None);
             } else {
-                let cancelled = token.is_cancelled() || db.job_cancellation_requested(job_id).unwrap_or(false);
-                let (phase, status) = if cancelled { ("cancelled", "cancelled") } else { ("failed", "failed") };
+                let cancelled =
+                    token.is_cancelled() || db.job_cancellation_requested(job_id).unwrap_or(false);
+                let (phase, status) = if cancelled {
+                    ("cancelled", "cancelled")
+                } else {
+                    ("failed", "failed")
+                };
                 let message = error.to_string();
                 if let Err(update_error) = db.finish_job_error(job_id, status, &message) {
                     tracing::error!(%update_error, job_id, "failed to persist job failure");
                 }
-                emit_progress(app, job_id, &meeting_id, phase, 0.0, None, None, Some(message));
+                emit_progress(
+                    app,
+                    job_id,
+                    &meeting_id,
+                    phase,
+                    0.0,
+                    None,
+                    None,
+                    Some(message),
+                );
             }
         }
     }
@@ -208,8 +297,11 @@ fn recording_identity(
     speakers: Option<u32>,
 ) -> Result<String> {
     let hash_source = |name: &str| -> Result<Option<String>> {
-        sources.get(name).filter(|path| path.is_file())
-            .map(|path| codec::sha256_file(path)).transpose()
+        sources
+            .get(name)
+            .filter(|path| path.is_file())
+            .map(|path| codec::sha256_file(path))
+            .transpose()
     };
     Ok(serde_json::json!({
         "schema": 1, "sample_rate": SAMPLE_RATE, "chunk_samples": CHUNK_SAMPLES,
@@ -217,21 +309,38 @@ fn recording_identity(
         "asr": codec::sha256_file(&asr.path)?,
         "diarizer": diarizer.map(|model| codec::sha256_file(&model.path)).transpose()?,
         "requested_speakers": speakers,
-    }).to_string())
+    })
+    .to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn checkpointed_chunk(
-    db: &Database, job_id: i64, saved_chunks: &mut HashMap<(String, usize), JobChunkCheckpoint>,
-    source: &str, idx: usize, start_ms: u64, end_ms: u64, speaker_label: String,
+    db: &Database,
+    job_id: i64,
+    saved_chunks: &mut HashMap<(String, usize), JobChunkCheckpoint>,
+    source: &str,
+    idx: usize,
+    start_ms: u64,
+    end_ms: u64,
+    speaker_label: String,
     transcribe: impl FnOnce() -> Result<Option<String>>,
 ) -> Result<JobChunkCheckpoint> {
     if let Some(saved) = saved_chunks.remove(&(source.to_string(), idx)) {
-        anyhow::ensure!(saved.start_ms == start_ms && saved.end_ms == end_ms, "checkpoint timing does not match recording");
+        anyhow::ensure!(
+            saved.start_ms == start_ms && saved.end_ms == end_ms,
+            "checkpoint timing does not match recording"
+        );
         return Ok(saved);
     }
     let text = transcribe()?;
-    let saved = JobChunkCheckpoint { source: source.to_string(), chunk_index: idx, start_ms, end_ms, speaker_label, text };
+    let saved = JobChunkCheckpoint {
+        source: source.to_string(),
+        chunk_index: idx,
+        start_ms,
+        end_ms,
+        speaker_label,
+        text,
+    };
     db.save_job_checkpoint(job_id, &saved)?;
     Ok(saved)
 }
@@ -252,10 +361,18 @@ pub(super) fn run_job(
 
     check_cancelled(cancel_token)?;
     db.update_job_phase(job_id, "checking_inputs", 0.01)?;
-    let identity = recording_identity(source_paths, asr_model_resolved, diarizer_model_resolved, num_speakers)?;
+    let identity = recording_identity(
+        source_paths,
+        asr_model_resolved,
+        diarizer_model_resolved,
+        num_speakers,
+    )?;
     let saved_metadata = db.checkpoint_metadata(job_id)?;
     if let Some((saved_identity, _)) = &saved_metadata {
-        anyhow::ensure!(saved_identity == &identity, "Recording or model changed since this job was interrupted; start a new job");
+        anyhow::ensure!(
+            saved_identity == &identity,
+            "Recording or model changed since this job was interrupted; start a new job"
+        );
     }
     check_cancelled(cancel_token)?;
     db.update_job_phase(job_id, "decoding_audio", 0.05)?;
@@ -277,9 +394,16 @@ pub(super) fn run_job(
 
     if let Some((_, serialized)) = saved_metadata {
         let saved: DiarizationCheckpoint = serde_json::from_str(&serialized)?;
-        speaker_turns = saved.turns.into_iter().map(|(speaker_id, t0_ms, t1_ms)| SpeakerSegment {
-            speaker_id, t0_ms, t1_ms, p: 1.0,
-        }).collect();
+        speaker_turns = saved
+            .turns
+            .into_iter()
+            .map(|(speaker_id, t0_ms, t1_ms)| SpeakerSegment {
+                speaker_id,
+                t0_ms,
+                t1_ms,
+                p: 1.0,
+            })
+            .collect();
         detected_speakers = saved.detected_speakers;
         warnings = saved.warnings;
     } else {
@@ -329,7 +453,10 @@ pub(super) fn run_job(
         }
         check_cancelled(cancel_token)?;
         let saved = DiarizationCheckpoint {
-            turns: speaker_turns.iter().map(|turn| (turn.speaker_id, turn.t0_ms, turn.t1_ms)).collect(),
+            turns: speaker_turns
+                .iter()
+                .map(|turn| (turn.speaker_id, turn.t0_ms, turn.t1_ms))
+                .collect(),
             detected_speakers,
             warnings: warnings.clone(),
         };
@@ -349,43 +476,85 @@ pub(super) fn run_job(
     session.set_cancel_token(cancel_token);
     let run_options = RunOptions::default();
 
-    let mic_chunks = mic_pcm.as_deref().map_or(0, |p| p.len().div_ceil(CHUNK_SAMPLES));
-    let sys_chunks = sys_pcm.as_deref().map_or(0, |p| p.len().div_ceil(CHUNK_SAMPLES));
+    let mic_chunks = mic_pcm
+        .as_deref()
+        .map_or(0, |p| p.len().div_ceil(CHUNK_SAMPLES));
+    let sys_chunks = sys_pcm
+        .as_deref()
+        .map_or(0, |p| p.len().div_ceil(CHUNK_SAMPLES));
     let total_chunks = (mic_chunks + sys_chunks).max(1);
     let mut completed_chunks = 0usize;
     let mut segments: Vec<NewSegment> = Vec::new();
-    let mut saved_chunks: HashMap<(String, usize), JobChunkCheckpoint> = db.job_checkpoints(job_id)?
-        .into_iter().map(|chunk| ((chunk.source.clone(), chunk.chunk_index), chunk)).collect();
+    let mut saved_chunks: HashMap<(String, usize), JobChunkCheckpoint> = db
+        .job_checkpoints(job_id)?
+        .into_iter()
+        .map(|chunk| ((chunk.source.clone(), chunk.chunk_index), chunk))
+        .collect();
 
-    for (source, audio) in [("microphone", mic_pcm.as_deref()), ("system", sys_pcm.as_deref())] {
+    for (source, audio) in [
+        ("microphone", mic_pcm.as_deref()),
+        ("system", sys_pcm.as_deref()),
+    ] {
         let Some(audio) = audio else { continue };
         for (idx, chunk) in audio.chunks(CHUNK_SAMPLES).enumerate() {
             check_cancelled(cancel_token)?;
             let start_ms = ((idx * CHUNK_SAMPLES) as u64 * 1000) / SAMPLE_RATE as u64;
             let end_ms = (((idx * CHUNK_SAMPLES) + chunk.len()) as u64 * 1000) / SAMPLE_RATE as u64;
-            let speaker_label = if source == "microphone" { "You".to_string() }
-                else if num_speakers == Some(1) { "Remote 1".to_string() }
-                else if !speaker_turns.is_empty() { assign_speaker_for_window(start_ms, end_ms, &speaker_turns) }
-                else { "Remote".to_string() };
-            let checkpoint = checkpointed_chunk(&db, job_id, &mut saved_chunks, source, idx, start_ms, end_ms, speaker_label, || {
-                let text = transcribe_chunk(&mut session, chunk, &run_options)?;
-                check_cancelled(cancel_token)?;
-                Ok(text)
-            })?;
+            let speaker_label = if source == "microphone" {
+                "You".to_string()
+            } else if num_speakers == Some(1) {
+                "Remote 1".to_string()
+            } else if !speaker_turns.is_empty() {
+                assign_speaker_for_window(start_ms, end_ms, &speaker_turns)
+            } else {
+                "Remote".to_string()
+            };
+            let checkpoint = checkpointed_chunk(
+                &db,
+                job_id,
+                &mut saved_chunks,
+                source,
+                idx,
+                start_ms,
+                end_ms,
+                speaker_label,
+                || {
+                    let text = transcribe_chunk(&mut session, chunk, &run_options)?;
+                    check_cancelled(cancel_token)?;
+                    Ok(text)
+                },
+            )?;
             if let Some(text) = checkpoint.text {
-                segments.push(NewSegment { source: checkpoint.source, speaker_label: checkpoint.speaker_label, start_ms, end_ms, text });
+                segments.push(NewSegment {
+                    source: checkpoint.source,
+                    speaker_label: checkpoint.speaker_label,
+                    start_ms,
+                    end_ms,
+                    text,
+                });
             }
             completed_chunks += 1;
             let progress = 0.35 + (completed_chunks as f32 / total_chunks as f32) * 0.55;
             db.update_job_phase(job_id, "transcribing", progress)?;
         }
     }
-    anyhow::ensure!(saved_chunks.is_empty(), "checkpoint contains audio chunks not present in the recording");
+    anyhow::ensure!(
+        saved_chunks.is_empty(),
+        "checkpoint contains audio chunks not present in the recording"
+    );
 
     segments.sort_by_key(|s| (s.start_ms, if s.source == "microphone" { 0 } else { 1 }));
 
     check_cancelled(cancel_token)?;
-    anyhow::ensure!(recording_identity(source_paths, asr_model_resolved, diarizer_model_resolved, num_speakers)? == identity, "Recording or model changed during processing; start a new job");
+    anyhow::ensure!(
+        recording_identity(
+            source_paths,
+            asr_model_resolved,
+            diarizer_model_resolved,
+            num_speakers
+        )? == identity,
+        "Recording or model changed during processing; start a new job"
+    );
     db.update_job_phase(job_id, "saving", 0.95)?;
     let settings_json = serde_json::json!({
         "asr_model_id": asr_model_resolved.info.id,
@@ -563,14 +732,31 @@ mod tests {
         let model_path = root.join("model.gguf");
         std::fs::write(&audio, b"audio one").expect("audio");
         std::fs::write(&model_path, b"model one").expect("model");
-        let model = crate::models_catalog::ResolvedModel { path: model_path.clone(), info: crate::models::ModelInfoDto { id: "model".into(), name: "model".into(), file_name: "model.gguf".into(), size_bytes: 9, is_bundled: false, roles: vec!["asr".into()], max_speakers: None } };
+        let model = crate::models_catalog::ResolvedModel {
+            path: model_path.clone(),
+            info: crate::models::ModelInfoDto {
+                id: "model".into(),
+                name: "model".into(),
+                file_name: "model.gguf".into(),
+                size_bytes: 9,
+                is_bundled: false,
+                roles: vec!["asr".into()],
+                max_speakers: None,
+            },
+        };
         let sources = HashMap::from([("microphone".to_string(), audio.clone())]);
         let original = super::recording_identity(&sources, &model, None, None).expect("identity");
         std::fs::write(&audio, b"audio two").expect("changed audio");
-        assert_ne!(original, super::recording_identity(&sources, &model, None, None).expect("changed"));
+        assert_ne!(
+            original,
+            super::recording_identity(&sources, &model, None, None).expect("changed")
+        );
         std::fs::write(&audio, b"audio one").expect("restore audio");
         std::fs::write(&model_path, b"model two").expect("changed model");
-        assert_ne!(original, super::recording_identity(&sources, &model, None, None).expect("changed"));
+        assert_ne!(
+            original,
+            super::recording_identity(&sources, &model, None, None).expect("changed")
+        );
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -579,18 +765,53 @@ mod tests {
         use std::collections::HashMap;
         let root = std::env::temp_dir().join(format!("orca-chunk-resume-{}", uuid::Uuid::new_v4()));
         let db = crate::storage::Database::open(&root).expect("database");
-        let meeting = crate::models::MeetingMetadata { meeting_id: "m".into(), title: "meeting".into(), start_time_ms: 1, duration_ms: 1, mic_device: "m".into(), sys_device: "s".into(), status: "completed".into() };
+        let meeting = crate::models::MeetingMetadata {
+            meeting_id: "m".into(),
+            title: "meeting".into(),
+            start_time_ms: 1,
+            duration_ms: 1,
+            mic_device: "m".into(),
+            sys_device: "s".into(),
+            status: "completed".into(),
+        };
         db.upsert_meeting(&meeting).expect("meeting");
         let job = db.enqueue_job("m", "{}").expect("enqueue");
         db.claim_queued_job().expect("claim");
         let mut saved = HashMap::new();
-        let first = super::checkpointed_chunk(&db, job, &mut saved, "microphone", 0, 0, 500, "You".into(), || Ok(Some("hello".into()))).expect("first");
+        let first = super::checkpointed_chunk(
+            &db,
+            job,
+            &mut saved,
+            "microphone",
+            0,
+            0,
+            500,
+            "You".into(),
+            || Ok(Some("hello".into())),
+        )
+        .expect("first");
         assert_eq!(first.text.as_deref(), Some("hello"));
         db.interrupt_running_job(job).expect("interrupt");
         db.recover_queue().expect("recover");
         db.claim_queued_job().expect("claim again");
-        let mut saved = db.job_checkpoints(job).expect("checkpoints").into_iter().map(|chunk| ((chunk.source.clone(), chunk.chunk_index), chunk)).collect();
-        let recovered = super::checkpointed_chunk(&db, job, &mut saved, "microphone", 0, 0, 500, "You".into(), || panic!("completed chunk must not be rerun")).expect("recover");
+        let mut saved = db
+            .job_checkpoints(job)
+            .expect("checkpoints")
+            .into_iter()
+            .map(|chunk| ((chunk.source.clone(), chunk.chunk_index), chunk))
+            .collect();
+        let recovered = super::checkpointed_chunk(
+            &db,
+            job,
+            &mut saved,
+            "microphone",
+            0,
+            0,
+            500,
+            "You".into(),
+            || panic!("completed chunk must not be rerun"),
+        )
+        .expect("recover");
         assert_eq!(recovered.text.as_deref(), Some("hello"));
         assert!(saved.is_empty());
         drop(db);
@@ -643,7 +864,11 @@ mod tests {
 
         let (remapped, count) = reconcile_speaker_count(turns, Some(2));
         assert_eq!(count, 2);
-        assert!(remapped.iter().all(|t| t.speaker_id == 1 || t.speaker_id == 2));
+        assert!(
+            remapped
+                .iter()
+                .all(|t| t.speaker_id == 1 || t.speaker_id == 2)
+        );
     }
 }
 
@@ -669,11 +894,12 @@ mod lease_tests {
     fn active_process_lease_protects_running_jobs_from_recovery() {
         let root = std::env::temp_dir().join(format!("orca-job-lease-{}", uuid::Uuid::new_v4()));
         let db = Database::open(&root).expect("database");
-        let connection = rusqlite::Connection::open(root.join("database").join("meetings.db")).expect("connection");
+        let connection = rusqlite::Connection::open(root.join("database").join("meetings.db"))
+            .expect("connection");
         connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
         let file = lease_file(&root).expect("lease");
         fs2::FileExt::lock_shared(&file).expect("lock");
-        let id = db.create_job("m", "retranscribe", Some("{}" )).expect("job");
+        let id = db.create_job("m", "retranscribe", Some("{}")).expect("job");
         recover_abandoned(&root, &db).expect("recovery");
         assert_eq!(db.meeting_jobs("m").expect("jobs")[0].2, "running");
         drop(file);

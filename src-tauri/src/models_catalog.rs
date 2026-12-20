@@ -71,9 +71,9 @@ fn scan_models_internal(app: &tauri::AppHandle) -> Result<BTreeMap<String, Resol
 
     // 2. Discover local user-supplied GGUF models in <models_root>.
     if paths.models.is_dir() {
-        for entry in fs::read_dir(&paths.models)
-            .with_context(|| format!("failed to read models directory {}", paths.models.display()))?
-        {
+        for entry in fs::read_dir(&paths.models).with_context(|| {
+            format!("failed to read models directory {}", paths.models.display())
+        })? {
             let entry = entry?;
             let path = entry.path();
             if !path.is_file() {
@@ -144,21 +144,29 @@ pub(crate) fn resolve_model_by_id(app: &tauri::AppHandle, model_id: &str) -> Res
 }
 
 pub(crate) fn import_model(app: &tauri::AppHandle, source: &Path) -> Result<()> {
-    anyhow::ensure!(is_model_file_name(source), "model must have a .gguf extension");
+    anyhow::ensure!(
+        is_model_file_name(source),
+        "model must have a .gguf extension"
+    );
     validate_model_path(source)?;
     let name = source.file_name().context("model filename missing")?;
     let paths = app.state::<StorageManager>().paths()?;
     fs::create_dir_all(&paths.models)?;
     let destination = paths.models.join(name);
     anyhow::ensure!(!destination.exists(), "model already exists");
-    let temporary = paths.models.join(format!(".import-{}.tmp", uuid::Uuid::new_v4()));
+    let temporary = paths
+        .models
+        .join(format!(".import-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> Result<()> {
         let mut input = fs::File::open(source)?;
         let mut magic = [0u8; 4];
         std::io::Read::read_exact(&mut input, &mut magic)?;
         anyhow::ensure!(&magic == b"GGUF", "file is not a GGUF model");
         std::io::Seek::rewind(&mut input)?;
-        let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
         std::io::copy(&mut input, &mut output)?;
         output.sync_all()?;
         drop(output);
@@ -168,7 +176,9 @@ pub(crate) fn import_model(app: &tauri::AppHandle, source: &Path) -> Result<()> 
         Ok(())
     })();
     if let Err(error) = fs::remove_file(&temporary) {
-        if error.kind() != std::io::ErrorKind::NotFound { tracing::warn!(%error, "unable to remove temporary model file"); }
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%error, "unable to remove temporary model file");
+        }
     }
     result
 }
