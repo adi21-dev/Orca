@@ -52,6 +52,23 @@ impl Database {
         let database_path = database_dir.join("meetings.db");
         let legacy_path = data_root.join("orca.sqlite");
 
+        if !database_path.exists() {
+            let records = data_root.join("transcripts").join("meeting-records");
+            if records.is_dir() {
+                let mut has_records = false;
+                for entry in std::fs::read_dir(&records)? {
+                    if entry?.path().extension().and_then(|value| value.to_str()) == Some("json") {
+                        has_records = true;
+                        break;
+                    }
+                }
+                anyhow::ensure!(
+                    !has_records,
+                    "database is missing while meeting records exist; use storage recovery"
+                );
+            }
+        }
+
         if !database_path.exists() && legacy_path.is_file() {
             let source = Connection::open(&legacy_path).with_context(|| {
                 format!("failed to open legacy database {}", legacy_path.display())
@@ -1003,6 +1020,10 @@ impl Database {
         ).optional()?)
     }
 
+    pub(crate) fn pending_automatic_count(&self) -> Result<i64> {
+        Ok(self.connection.query_row("SELECT COUNT(*) FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' WHERE CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND m.status='completed' AND m.deleted_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='retranscribe') AND NOT EXISTS(SELECT 1 FROM transcript_versions v WHERE v.meeting_id=m.id AND v.kind='retranscribe')", [], |row| row.get(0))?)
+    }
+
     pub(crate) fn enqueue_automatic_job(
         &self,
         meeting_id: &str,
@@ -1849,6 +1870,7 @@ mod tests {
             db.pending_automatic_meeting().expect("pending").as_deref(),
             Some("new")
         );
+        assert_eq!(db.pending_automatic_count().expect("count"), 1);
         assert!(
             db.enqueue_automatic_job("new", "{}")
                 .expect("enqueue")
@@ -1860,6 +1882,7 @@ mod tests {
                 .is_none()
         );
         assert!(db.pending_automatic_meeting().expect("none").is_none());
+        assert_eq!(db.pending_automatic_count().expect("count"), 0);
         db.set_automatic_transcription(false).expect("disable");
         assert!(!db.automatic_transcription_enabled().expect("disabled"));
     }

@@ -6,6 +6,7 @@ import * as recorder from "./api/recorder";
 vi.mock("./api/recorder", () => ({
   checkDatabaseIntegrity: vi.fn().mockResolvedValue(true),
   rebuildMeetingRecords: vi.fn(),
+  activateRecovery: vi.fn(),
   getStorageUsage: vi.fn(),
   checkStorageLocation: vi.fn(),
   confirmStorageMoveCleanup: vi.fn(),
@@ -49,7 +50,7 @@ describe("StorageSettingsPanel", () => {
   });
 
   it("shows the separate recovery copy and any missing recording warnings", async () => {
-    vi.mocked(recorder.rebuildMeetingRecords).mockResolvedValue({ candidate_database: "C:\\backup\\meetings.db", meetings: 2, warnings: ["Missing recording: audio.wav"] });
+    vi.mocked(recorder.rebuildMeetingRecords).mockResolvedValue({ candidate_database: "C:\\backup\\meetings.db", meetings: 2, warnings: ["Missing recording: audio.wav"], can_activate: false });
     render(<StorageSettingsPanel disabled={false} />);
     fireEvent.click(await screen.findByRole("button", { name: "Build recovery copy" }));
     expect(await screen.findByText(/Recovery copy contains 2 meetings/)).toBeInTheDocument();
@@ -57,11 +58,33 @@ describe("StorageSettingsPanel", () => {
   });
 
   it("reports damaged records without presenting a recovery copy", async () => {
-    vi.mocked(recorder.rebuildMeetingRecords).mockResolvedValue({ candidate_database: null, meetings: 0, warnings: ["Could not restore record damaged.json: invalid JSON"] });
+    vi.mocked(recorder.rebuildMeetingRecords).mockResolvedValue({ candidate_database: null, meetings: 0, warnings: ["Could not restore record damaged.json: invalid JSON"], can_activate: false });
     render(<StorageSettingsPanel disabled={false} />);
     fireEvent.click(await screen.findByRole("button", { name: "Build recovery copy" }));
     expect(await screen.findByText("No recovery copy was created.")).toBeInTheDocument();
     expect(screen.getByText(/damaged.json/)).toBeInTheDocument();
+  });
+
+  it("activates a reviewed recovery copy after confirmation and shows the backup", async () => {
+    vi.mocked(recorder.rebuildMeetingRecords).mockResolvedValue({ candidate_database: "C:\\recovery\\meetings.db", meetings: 2, warnings: [], can_activate: true });
+    vi.mocked(recorder.activateRecovery).mockResolvedValue({ backup_path: "C:\\backup\\original.db" });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<StorageSettingsPanel disabled={false} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Build recovery copy" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Activate recovery copy" }));
+    await waitFor(() => expect(recorder.activateRecovery).toHaveBeenCalledOnce());
+    expect(await screen.findByText(/Original database backup/)).toBeInTheDocument();
+  });
+
+  it("explains missing operational state before activating a missing-database recovery", async () => {
+    vi.mocked(recorder.rebuildMeetingRecords).mockResolvedValue({ candidate_database: "C:\\recovery\\meetings.db", meetings: 1, warnings: ["Queue, checkpoints, and application settings could not be copied from the original database."], can_activate: true });
+    vi.mocked(recorder.activateRecovery).mockResolvedValue({ backup_path: null });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<StorageSettingsPanel disabled={false} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Build recovery copy" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Activate recovery copy" }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/queue, checkpoints, and settings cannot be recovered/));
+    expect(await screen.findByText(/original database was missing/)).toBeInTheDocument();
   });
 
   it("displays measured usage and unavailable folders", async () => {

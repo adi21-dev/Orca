@@ -264,15 +264,16 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
         let sources = db.get_recording_source_paths(&meeting_id)?;
         anyhow::ensure!(
             sources.values().any(|path| path.is_file()),
-            "recording audio is unavailable"
+            "Recording audio is unavailable. Reconnect its storage drive or restore the audio, then retry."
         );
-        let asr = models_catalog::resolve_model_by_id(app, &request.asr_model_id)?;
+        let asr = models_catalog::resolve_model_by_id(app, &request.asr_model_id)
+            .context("Transcription model is unavailable. Restore or install the selected model, then retry; to use another model, start a new transcription.")?;
         let diarizer = request
             .diarization_model_id
             .as_deref()
             .filter(|id| !id.trim().is_empty())
             .map(|id| models_catalog::resolve_model_by_id(app, id))
-            .transpose()?;
+            .transpose().context("Speaker model is unavailable. Restore the selected model, then retry; to use another model, start a new transcription.")?;
         let work = super::isolated::WorkerRequest {
             data_root: paths.data_root.clone(),
             job_id,

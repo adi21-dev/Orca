@@ -337,6 +337,14 @@ export interface QueueJob {
   progress: number; error: string | null; position: number | null;
 }
 
+export async function getAutomaticModelBlockedCount(): Promise<number> {
+  try {
+    const result: unknown = await invoke("automatic_model_blocked_count");
+    if (typeof result !== "number" || !Number.isSafeInteger(result) || result < 0) throw new Error("Invalid automatic queue status.");
+    return result;
+  } catch (error) { return rethrow(error); }
+}
+
 export async function getProcessingQueue(): Promise<QueueJob[]> {
   try {
     const result: unknown = await invoke("processing_queue");
@@ -450,7 +458,15 @@ export async function checkDatabaseIntegrity(): Promise<boolean> {
   } catch (error) { return rethrow(error); }
 }
 
-export interface RebuildReport { candidate_database: string | null; meetings: number; warnings: string[] }
+export interface RebuildReport { candidate_database: string | null; meetings: number; warnings: string[]; can_activate: boolean }
+
+export async function activateRecovery(): Promise<{ backup_path: string | null }> {
+  try {
+    const result: unknown = await invoke("activate_recovery");
+    if (typeof result !== "object" || result === null || !((result as Record<string, unknown>).backup_path === null || typeof (result as Record<string, unknown>).backup_path === "string")) throw new Error("Invalid recovery activation response.");
+    return result as { backup_path: string | null };
+  } catch (error) { return rethrow(error); }
+}
 
 export interface StorageUsage { name: string; path: string; used_bytes: string | null; available_bytes: string | null; error: string | null }
 
@@ -471,7 +487,7 @@ export async function rebuildMeetingRecords(): Promise<RebuildReport> {
     const result: unknown = await invoke("rebuild_meeting_records");
     if (typeof result !== "object" || result === null) throw new Error("Invalid rebuild report.");
     const report = result as Record<string, unknown>;
-    if ((report.candidate_database !== null && typeof report.candidate_database !== "string") || typeof report.meetings !== "number" || !Array.isArray(report.warnings) || !report.warnings.every((item: unknown) => typeof item === "string")) throw new Error("Invalid rebuild report.");
+    if ((report.candidate_database !== null && typeof report.candidate_database !== "string") || typeof report.meetings !== "number" || typeof report.can_activate !== "boolean" || !Array.isArray(report.warnings) || !report.warnings.every((item: unknown) => typeof item === "string")) throw new Error("Invalid rebuild report.");
     return report as unknown as RebuildReport;
   } catch (error) { return rethrow(error); }
 }

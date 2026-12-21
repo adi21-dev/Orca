@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use ts_rs::TS;
 
 const SETTINGS_FILE: &str = "storage-settings.json";
@@ -176,6 +176,85 @@ pub(crate) struct StorageManager {
     settings: Arc<RwLock<StorageSettings>>,
     operation_lock: Arc<RwLock<()>>,
     active_recordings: Arc<AtomicUsize>,
+    recovery_ticket: Arc<Mutex<Option<RecoveryTicket>>>,
+}
+
+struct RecoveryTicket {
+    paths: StoragePaths,
+    candidate: PathBuf,
+    checksum: String,
+    original: RecoveryOriginal,
+}
+
+enum RecoveryOriginal {
+    Existing {
+        watcher: rusqlite::Connection,
+        data_version: i64,
+        database_checksum: String,
+        wal_checksum: Option<String>,
+    },
+    Missing,
+    Unreadable {
+        checksum: String,
+    },
+}
+
+fn database_sidecars_absent(path: &Path) -> Result<bool> {
+    for candidate in [
+        PathBuf::from(format!("{}-wal", path.display())),
+        PathBuf::from(format!("{}-shm", path.display())),
+        PathBuf::from(format!("{}-journal", path.display())),
+    ] {
+        match fs::symlink_metadata(candidate) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(true)
+}
+
+fn database_and_sidecars_absent(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            database_sidecars_absent(path)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn original_database_unreadable(path: &Path) -> bool {
+    let result =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|connection| {
+                connection.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+            });
+    match result {
+        Ok(status) => status != "ok",
+        Err(rusqlite::Error::SqliteFailure(error, _)) => matches!(
+            error.code,
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+        ),
+        Err(_) => false,
+    }
+}
+
+fn database_files_checksum(path: &Path) -> Result<(String, Option<String>)> {
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    Ok((
+        checksum_file(path)?,
+        if wal.exists() {
+            Some(checksum_file(&wal)?)
+        } else {
+            None
+        },
+    ))
+}
+
+#[derive(Serialize)]
+pub(crate) struct RecoveryActivation {
+    pub backup_path: Option<String>,
 }
 
 pub(crate) struct RecordingStorageGuard {
@@ -230,6 +309,7 @@ impl StorageManager {
             settings: Arc::new(RwLock::new(settings)),
             operation_lock: Arc::new(RwLock::new(())),
             active_recordings: Arc::new(AtomicUsize::new(0)),
+            recovery_ticket: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -301,7 +381,304 @@ impl StorageManager {
             paths.data_root.is_dir(),
             "configured data root is unavailable"
         );
-        crate::snapshots::rebuild(&paths)
+        let mut ticket = self
+            .recovery_ticket
+            .lock()
+            .map_err(|_| anyhow::anyhow!("recovery state unavailable"))?;
+        *ticket = None;
+        let watcher = rusqlite::Connection::open_with_flags(
+            &paths.database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok();
+        let before = watcher.as_ref().and_then(|db| {
+            db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .ok()
+        });
+        let mut report = crate::snapshots::rebuild(&paths)?;
+        if report.meetings > 0
+            && let Some(candidate) = report.candidate_database.as_ref()
+        {
+            let missing_only = report.warnings.iter().all(|warning| warning == "Queue, checkpoints, and application settings could not be copied from the original database." || warning == "Could not check for unpublished changes in the original database.");
+            let original = if report.warnings.is_empty() {
+                match (watcher, before) {
+                    (Some(watcher), Some(before)) => {
+                        let after: i64 =
+                            watcher.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+                        if before == after {
+                            let (database_checksum, wal_checksum) =
+                                database_files_checksum(&paths.database)?;
+                            Some(RecoveryOriginal::Existing {
+                                watcher,
+                                data_version: after,
+                                database_checksum,
+                                wal_checksum,
+                            })
+                        } else {
+                            report.warnings.push("The original database changed during recovery; build a new recovery copy.".into());
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            } else if missing_only && !database_sidecars_absent(&paths.database)? {
+                report.warnings.push("Unverified database journal or WAL files are present. Preserve them with the original database; activation is disabled.".into());
+                None
+            } else if missing_only && database_and_sidecars_absent(&paths.database)? {
+                Some(RecoveryOriginal::Missing)
+            } else if missing_only
+                && fs::symlink_metadata(&paths.database)
+                    .is_ok_and(|metadata| metadata.file_type().is_file())
+                && database_sidecars_absent(&paths.database)?
+                && original_database_unreadable(&paths.database)
+            {
+                Some(RecoveryOriginal::Unreadable {
+                    checksum: checksum_file(&paths.database)?,
+                })
+            } else {
+                None
+            };
+            if let Some(original) = original {
+                let candidate = PathBuf::from(candidate);
+                *ticket = Some(RecoveryTicket {
+                    paths,
+                    checksum: checksum_file(&candidate)?,
+                    candidate,
+                    original,
+                });
+                report.can_activate = true;
+            }
+        }
+        Ok(report)
+    }
+
+    pub(crate) fn activate_recovery(&self) -> Result<RecoveryActivation> {
+        use rusqlite::backup::Backup;
+        use std::time::Duration;
+        let _operation = self
+            .operation_lock
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("another storage operation is in progress"))?;
+        let _lease = self.storage_lease(true)?;
+        self.ensure_settings_current()?;
+        anyhow::ensure!(
+            self.active_recordings.load(Ordering::SeqCst) == 0,
+            "storage is in use"
+        );
+        let mut state = self
+            .recovery_ticket
+            .lock()
+            .map_err(|_| anyhow::anyhow!("recovery state unavailable"))?;
+        let ticket = state
+            .take()
+            .context("build and review a recovery copy before activation")?;
+        anyhow::ensure!(
+            self.paths()? == ticket.paths,
+            "storage locations changed; rebuild the recovery copy"
+        );
+        if let RecoveryOriginal::Existing {
+            watcher,
+            data_version,
+            database_checksum,
+            wal_checksum,
+        } = &ticket.original
+        {
+            let current_version: i64 =
+                watcher.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+            anyhow::ensure!(
+                current_version == *data_version,
+                "the original database changed; rebuild the recovery copy"
+            );
+            anyhow::ensure!(
+                database_files_checksum(&ticket.paths.database)?
+                    == (database_checksum.clone(), wal_checksum.clone()),
+                "the original database files changed; rebuild the recovery copy"
+            );
+        } else if let RecoveryOriginal::Unreadable { checksum } = &ticket.original {
+            anyhow::ensure!(
+                database_sidecars_absent(&ticket.paths.database)?
+                    && checksum_file(&ticket.paths.database)? == *checksum,
+                "unreadable database changed since recovery review"
+            );
+        } else {
+            anyhow::ensure!(
+                database_and_sidecars_absent(&ticket.paths.database)?,
+                "database files appeared after recovery review"
+            );
+        }
+        anyhow::ensure!(
+            checksum_file(&ticket.candidate)? == ticket.checksum,
+            "the recovery copy changed; rebuild it before activation"
+        );
+        let wal = PathBuf::from(format!("{}-wal", ticket.candidate.display()));
+        anyhow::ensure!(
+            !wal.exists() || fs::metadata(&wal)?.len() == 0,
+            "the recovery copy has unverified changes"
+        );
+        let candidate = rusqlite::Connection::open_with_flags(
+            &ticket.candidate,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let integrity: String =
+            candidate.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        anyhow::ensure!(integrity == "ok", "recovery copy failed integrity check");
+        let violations: i64 =
+            candidate.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })?;
+        anyhow::ensure!(violations == 0, "recovery copy has invalid references");
+        crate::snapshots::validate_candidate_audio(&candidate, &ticket.paths)?;
+        if matches!(
+            &ticket.original,
+            RecoveryOriginal::Missing | RecoveryOriginal::Unreadable { .. }
+        ) {
+            let parent = ticket
+                .paths
+                .database
+                .parent()
+                .context("database has no directory")?;
+            fs::create_dir_all(parent)?;
+            let temporary = parent.join(format!("restore-{}.db", uuid::Uuid::new_v4().simple()));
+            let result = (|| -> Result<Option<PathBuf>> {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temporary)?;
+                let mut restored = rusqlite::Connection::open(&temporary)?;
+                Backup::new(&candidate, &mut restored)?.run_to_completion(
+                    64,
+                    Duration::from_millis(20),
+                    None,
+                )?;
+                let integrity: String =
+                    restored.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+                anyhow::ensure!(integrity == "ok", "recovery copy failed integrity check");
+                drop(restored);
+                match &ticket.original {
+                    RecoveryOriginal::Missing => {
+                        anyhow::ensure!(
+                            database_and_sidecars_absent(&ticket.paths.database)?,
+                            "database files appeared after recovery review"
+                        );
+                        atomic_install_new(&temporary, &ticket.paths.database)?;
+                        Ok(None)
+                    }
+                    RecoveryOriginal::Unreadable { checksum } => {
+                        anyhow::ensure!(
+                            database_sidecars_absent(&ticket.paths.database)?
+                                && checksum_file(&ticket.paths.database)? == *checksum,
+                            "unreadable database changed since recovery review"
+                        );
+                        fs::create_dir_all(&ticket.paths.backups)?;
+                        let backup_path = ticket
+                            .paths
+                            .backups
+                            .join(format!("u-{}.db", uuid::Uuid::new_v4().simple()));
+                        let mut source = File::open(&ticket.paths.database)?;
+                        let mut backup = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&backup_path)?;
+                        std::io::copy(&mut source, &mut backup)?;
+                        backup.sync_all()?;
+                        drop(backup);
+                        drop(source);
+                        anyhow::ensure!(
+                            checksum_file(&backup_path)? == *checksum,
+                            "unreadable database backup failed verification"
+                        );
+                        anyhow::ensure!(
+                            database_sidecars_absent(&ticket.paths.database)?
+                                && checksum_file(&ticket.paths.database)? == *checksum,
+                            "unreadable database changed during backup"
+                        );
+                        atomic_replace(&temporary, &ticket.paths.database)?;
+                        Ok(Some(backup_path))
+                    }
+                    RecoveryOriginal::Existing { .. } => unreachable!(),
+                }
+            })();
+            let _ = fs::remove_file(&temporary);
+            return Ok(RecoveryActivation {
+                backup_path: result?.map(|path| path.to_string_lossy().into_owned()),
+            });
+        }
+        let mut original = rusqlite::Connection::open_with_flags(
+            &ticket.paths.database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        let backup_path = ticket
+            .paths
+            .backups
+            .join(format!("r-{}.db", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&ticket.paths.backups)?;
+        {
+            let mut backup = rusqlite::Connection::open(&backup_path)?;
+            Backup::new(&original, &mut backup)?.run_to_completion(
+                64,
+                Duration::from_millis(20),
+                None,
+            )?;
+            let result: String =
+                backup.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+            anyhow::ensure!(result == "ok", "original backup failed integrity check");
+        }
+        if let RecoveryOriginal::Existing {
+            watcher,
+            data_version,
+            database_checksum,
+            wal_checksum,
+        } = &ticket.original
+        {
+            let version: i64 = watcher.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+            anyhow::ensure!(
+                version == *data_version,
+                "the original database changed during backup; rebuild the recovery copy"
+            );
+            anyhow::ensure!(
+                database_files_checksum(&ticket.paths.database)?
+                    == (database_checksum.clone(), wal_checksum.clone()),
+                "the original database files changed during backup; rebuild the recovery copy"
+            );
+        }
+        Backup::new(&candidate, &mut original)?.run_to_completion(
+            64,
+            Duration::from_millis(20),
+            None,
+        )?;
+        let verified = (|| -> Result<bool> {
+            let result: String =
+                original.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+            let violations: i64 =
+                original.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                    row.get(0)
+                })?;
+            Ok(result == "ok" && violations == 0)
+        })();
+        if !matches!(verified, Ok(true)) {
+            let backup = rusqlite::Connection::open_with_flags(
+                &backup_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            Backup::new(&backup, &mut original)?.run_to_completion(
+                64,
+                Duration::from_millis(20),
+                None,
+            )?;
+            let restored: String =
+                original.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+            anyhow::ensure!(
+                restored == "ok",
+                "original backup was restored but did not pass integrity verification; backup remains at {}",
+                backup_path.display()
+            );
+            anyhow::bail!(
+                "activated database failed verification; the original backup was restored"
+            );
+        }
+        Ok(RecoveryActivation {
+            backup_path: Some(backup_path.to_string_lossy().into_owned()),
+        })
     }
 
     pub(crate) fn has_active_recordings(&self) -> bool {
@@ -959,6 +1336,41 @@ fn persist_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 #[cfg(windows)]
+fn atomic_install_new(source: &Path, destination: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let source = source.canonicalize()?;
+    let destination = destination
+        .parent()
+        .context("destination has no parent")?
+        .canonicalize()?
+        .join(destination.file_name().context("destination has no name")?);
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
+    let destination: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: both arguments are NUL-terminated paths; omitting REPLACE_EXISTING
+    // ensures that a database created after review is never overwritten.
+    if unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("could not safely install the recovery database");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn atomic_install_new(source: &Path, destination: &Path) -> Result<()> {
+    fs::hard_link(source, destination).context("could not safely install the recovery database")?;
+    fs::remove_file(source)?;
+    Ok(())
+}
+
+#[cfg(windows)]
 pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -1007,10 +1419,315 @@ mod tests {
         config_directory_outside_data_root,
     };
     use crate::storage::Database;
-    use std::path::PathBuf;
+    use std::{fs, path::PathBuf};
 
     fn test_directory(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("orca-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn recovery_activation_preserves_a_verified_original_and_operational_state() {
+        let config = test_directory("config");
+        let data = test_directory("data");
+        std::fs::create_dir_all(&data).expect("data");
+        let manager = StorageManager::open(&config, &data).expect("manager");
+        let paths = manager.paths().expect("paths");
+        let db = Database::open(&data).expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Recovered',0,0,'','','completed',0)", []).expect("meeting");
+        let job = db.enqueue_job("m", "{}").expect("job");
+        db.set_idle_plugged_scheduling(true).expect("setting");
+        crate::snapshots::publish_pending(&db, &paths).expect("publish");
+        db.connection.execute_batch("UPDATE meetings SET title='Damaged' WHERE id='m'; UPDATE snapshot_outbox SET published_generation=generation WHERE meeting_id='m';").expect("simulate damaged meeting data");
+        drop(db);
+        let report = manager.rebuild_from_records().expect("rebuild");
+        assert!(report.can_activate, "{:?}", report.warnings);
+        let activated = manager.activate_recovery().expect("activate");
+        let original =
+            rusqlite::Connection::open(activated.backup_path.as_ref().expect("backup path"))
+                .expect("backup");
+        assert_eq!(
+            original
+                .query_row("SELECT title FROM meetings WHERE id='m'", [], |r| r
+                    .get::<_, String>(0))
+                .expect("original title"),
+            "Damaged"
+        );
+        let restored = Database::open(&data).expect("restored");
+        assert_eq!(
+            restored
+                .connection
+                .query_row("SELECT title FROM meetings WHERE id='m'", [], |r| r
+                    .get::<_, String>(0))
+                .expect("restored title"),
+            "Recovered"
+        );
+        assert_eq!(
+            restored.claim_queued_job().expect("queue").expect("job").0,
+            job
+        );
+        assert!(restored.idle_plugged_scheduling().expect("setting"));
+        drop(restored);
+        drop(original);
+        std::fs::remove_dir_all(config).expect("cleanup config");
+        std::fs::remove_dir_all(data).expect("cleanup data");
+    }
+
+    #[test]
+    fn recovery_activation_rejects_changes_after_review() {
+        let config = test_directory("config");
+        let data = test_directory("data");
+        std::fs::create_dir_all(&data).expect("data");
+        let manager = StorageManager::open(&config, &data).expect("manager");
+        let paths = manager.paths().expect("paths");
+        let db = Database::open(&data).expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Original',0,0,'','','completed',0)", []).expect("meeting");
+        crate::snapshots::publish_pending(&db, &paths).expect("publish");
+        drop(db);
+        assert!(
+            manager
+                .rebuild_from_records()
+                .expect("rebuild")
+                .can_activate
+        );
+        let db = Database::open(&data).expect("database");
+        db.connection
+            .execute("UPDATE meetings SET title='New edit' WHERE id='m'", [])
+            .expect("edit");
+        drop(db);
+        assert!(manager.activate_recovery().is_err());
+        let db = Database::open(&data).expect("database");
+        assert_eq!(
+            db.connection
+                .query_row("SELECT title FROM meetings WHERE id='m'", [], |r| r
+                    .get::<_, String>(0))
+                .expect("title"),
+            "New edit"
+        );
+        drop(db);
+        std::fs::remove_dir_all(config).expect("cleanup config");
+        std::fs::remove_dir_all(data).expect("cleanup data");
+    }
+
+    #[test]
+    fn recovery_activation_rejects_tampered_candidate_and_active_storage_lease() {
+        let config = test_directory("config");
+        let data = test_directory("data");
+        std::fs::create_dir_all(&data).expect("data");
+        let manager = StorageManager::open(&config, &data).expect("manager");
+        let paths = manager.paths().expect("paths");
+        let db = Database::open(&data).expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Original',0,0,'','','completed',0)", []).expect("meeting");
+        crate::snapshots::publish_pending(&db, &paths).expect("publish");
+        drop(db);
+        let report = manager.rebuild_from_records().expect("rebuild");
+        assert!(report.can_activate);
+        let guard = manager.begin_recording().expect("storage lease");
+        assert!(manager.activate_recovery().is_err());
+        drop(guard);
+        std::fs::write(report.candidate_database.expect("candidate"), b"tampered")
+            .expect("tamper candidate");
+        assert!(manager.activate_recovery().is_err());
+        let db = Database::open(&data).expect("database");
+        assert_eq!(
+            db.connection
+                .query_row("SELECT title FROM meetings WHERE id='m'", [], |r| r
+                    .get::<_, String>(0))
+                .expect("title"),
+            "Original"
+        );
+        drop(db);
+        std::fs::remove_dir_all(config).expect("cleanup config");
+        std::fs::remove_dir_all(data).expect("cleanup data");
+    }
+
+    #[test]
+    fn recovery_activation_rechecks_audio_after_review() {
+        let config = test_directory("config");
+        let data = test_directory("data");
+        std::fs::create_dir_all(data.join("recordings")).expect("recordings");
+        let manager = StorageManager::open(&config, &data).expect("manager");
+        let paths = manager.paths().expect("paths");
+        let audio = paths.recordings.join("audio.wav");
+        std::fs::write(&audio, b"original").expect("audio");
+        let checksum = crate::audio::codec::sha256_file(&audio).expect("checksum");
+        let db = Database::open(&data).expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Original',0,0,'','','completed',0)", []).expect("meeting");
+        db.connection.execute("INSERT INTO recording_sources(meeting_id,source,file_path,checksum) VALUES ('m','system',?1,?2)", rusqlite::params![audio.to_string_lossy(), checksum]).expect("source");
+        crate::snapshots::publish_pending(&db, &paths).expect("publish");
+        drop(db);
+        assert!(
+            manager
+                .rebuild_from_records()
+                .expect("rebuild")
+                .can_activate
+        );
+        std::fs::write(&audio, b"changed").expect("change audio");
+        assert!(manager.activate_recovery().is_err());
+        let db = Database::open(&data).expect("original database");
+        assert_eq!(
+            db.connection
+                .query_row("SELECT title FROM meetings WHERE id='m'", [], |r| r
+                    .get::<_, String>(0))
+                .expect("title"),
+            "Original"
+        );
+        drop(db);
+        std::fs::remove_dir_all(config).expect("cleanup config");
+        std::fs::remove_dir_all(data).expect("cleanup data");
+    }
+
+    #[test]
+    fn missing_database_recovery_installs_verified_copy_without_overwriting_legacy() {
+        let config = test_directory("config");
+        let data = test_directory("data");
+        std::fs::create_dir_all(&data).expect("data");
+        let manager = StorageManager::open(&config, &data).expect("manager");
+        let paths = manager.paths().expect("paths");
+        let db = Database::open(&data).expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Recovered',0,0,'','','completed',0)", []).expect("meeting");
+        crate::snapshots::publish_pending(&db, &paths).expect("publish");
+        drop(db);
+        fs::remove_file(&paths.database).expect("remove test database");
+        fs::write(data.join("orca.sqlite"), b"preserve legacy").expect("legacy file");
+        let report = manager.rebuild_from_records().expect("rebuild");
+        assert!(report.can_activate, "{:?}", report.warnings);
+        assert!(!report.warnings.is_empty());
+        assert!(
+            manager
+                .activate_recovery()
+                .expect("activate")
+                .backup_path
+                .is_none()
+        );
+        let restored = Database::open(&data).expect("restored");
+        assert_eq!(
+            restored
+                .connection
+                .query_row("SELECT title FROM meetings WHERE id='m'", [], |r| r
+                    .get::<_, String>(0))
+                .expect("title"),
+            "Recovered"
+        );
+        assert_eq!(
+            fs::read(data.join("orca.sqlite")).expect("legacy"),
+            b"preserve legacy"
+        );
+        drop(restored);
+        fs::remove_dir_all(config).expect("cleanup config");
+        fs::remove_dir_all(data).expect("cleanup data");
+    }
+
+    #[test]
+    fn missing_database_recovery_refuses_new_database_or_sidecar() {
+        let config = test_directory("config");
+        let data = test_directory("data");
+        fs::create_dir_all(&data).expect("data");
+        let manager = StorageManager::open(&config, &data).expect("manager");
+        let paths = manager.paths().expect("paths");
+        let db = Database::open(&data).expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        crate::snapshots::publish_pending(&db, &paths).expect("publish");
+        drop(db);
+        fs::remove_file(&paths.database).expect("remove test database");
+        assert!(
+            manager
+                .rebuild_from_records()
+                .expect("rebuild")
+                .can_activate
+        );
+        let wal = PathBuf::from(format!("{}-wal", paths.database.display()));
+        fs::write(&wal, b"preserve sidecar").expect("sidecar");
+        assert!(manager.activate_recovery().is_err());
+        assert_eq!(fs::read(&wal).expect("sidecar"), b"preserve sidecar");
+        assert!(!paths.database.exists());
+        fs::remove_file(wal).expect("remove sidecar");
+        assert!(
+            manager
+                .rebuild_from_records()
+                .expect("rebuild again")
+                .can_activate
+        );
+        fs::write(&paths.database, b"new file").expect("new database");
+        assert!(manager.activate_recovery().is_err());
+        assert_eq!(fs::read(&paths.database).expect("database"), b"new file");
+        fs::remove_dir_all(config).expect("cleanup config");
+        fs::remove_dir_all(data).expect("cleanup data");
+    }
+
+    #[test]
+    fn corrupt_original_is_backed_up_before_recovery() {
+        let config = test_directory("config");
+        let data = test_directory("data");
+        fs::create_dir_all(&data).expect("data");
+        let manager = StorageManager::open(&config, &data).expect("manager");
+        let paths = manager.paths().expect("paths");
+        let db = Database::open(&data).expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        crate::snapshots::publish_pending(&db, &paths).expect("publish");
+        drop(db);
+        fs::write(&paths.database, b"corrupt original").expect("damage test database");
+        let wal = PathBuf::from(format!("{}-wal", paths.database.display()));
+        fs::write(&wal, b"unverified journal").expect("sidecar");
+        let with_sidecar = manager.rebuild_from_records().expect("sidecar report");
+        assert!(!with_sidecar.can_activate);
+        assert!(
+            with_sidecar
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("journal or WAL"))
+        );
+        assert_eq!(fs::read(&wal).expect("sidecar"), b"unverified journal");
+        fs::remove_file(wal).expect("remove test sidecar");
+        let shm = PathBuf::from(format!("{}-shm", paths.database.display()));
+        if shm.exists() {
+            fs::remove_file(shm).expect("remove generated test shared-memory file");
+        }
+        assert!(super::database_sidecars_absent(&paths.database).expect("sidecar state"));
+        assert!(
+            super::original_database_unreadable(&paths.database),
+            "corruption was not recognized"
+        );
+        let report = manager.rebuild_from_records().expect("report");
+        assert!(report.candidate_database.is_some());
+        assert!(report.can_activate, "{:?}", report.warnings);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("could not be copied"))
+        );
+        fs::write(&paths.database, b"changed original").expect("change after review");
+        assert!(manager.activate_recovery().is_err());
+        assert_eq!(
+            fs::read(&paths.database).expect("unchanged file"),
+            b"changed original"
+        );
+        fs::write(&paths.database, b"corrupt original").expect("restore fixture");
+        assert!(
+            manager
+                .rebuild_from_records()
+                .expect("review again")
+                .can_activate
+        );
+        let activation = manager.activate_recovery().expect("activate");
+        assert_eq!(
+            fs::read(activation.backup_path.expect("backup path")).expect("backup"),
+            b"corrupt original"
+        );
+        let restored = Database::open(&data).expect("restored database");
+        assert_eq!(
+            restored
+                .connection
+                .query_row("SELECT title FROM meetings WHERE id='m'", [], |row| row
+                    .get::<_, String>(
+                    0
+                ))
+                .expect("meeting"),
+            "Meeting"
+        );
+        drop(restored);
+        fs::remove_dir_all(config).expect("cleanup config");
+        fs::remove_dir_all(data).expect("cleanup data");
     }
 
     #[test]
@@ -1226,6 +1943,49 @@ mod tests {
         std::fs::remove_dir_all(config_dir).expect("remove config");
         std::fs::remove_dir_all(source_root).expect("remove source");
         std::fs::remove_dir_all(destination_root).expect("remove destination");
+    }
+
+    #[test]
+    fn migration_recovers_manifest_if_interrupted_after_settings_switch() {
+        let config = test_directory("config");
+        let source = test_directory("source");
+        let destination = test_directory("destination");
+        fs::create_dir_all(&source).expect("source");
+        fs::create_dir_all(&destination).expect("destination");
+        fs::write(source.join("recording.wav"), b"preserved audio").expect("recording");
+        let manager = StorageManager::open(&config, &source).expect("manager");
+        manager
+            .migrate_data_root(&destination, StorageMigrationMode::Copy, |_| Ok(()))
+            .expect("migration");
+        let mut manifest = manager.read_manifest().expect("manifest");
+        manifest.switched = false;
+        super::persist_json(&manager.migration_path, &manifest)
+            .expect("simulate crash before manifest update");
+        drop(manager);
+        let restarted = StorageManager::open(&config, &source).expect("restart");
+        assert!(
+            restarted
+                .migration_state()
+                .expect("migration state")
+                .expect("manifest")
+                .switched
+        );
+        assert_eq!(
+            restarted.settings().expect("settings").data_root,
+            destination
+        );
+        assert_eq!(
+            fs::read(destination.join("recording.wav")).expect("destination recording"),
+            b"preserved audio"
+        );
+        assert_eq!(
+            fs::read(source.join("recording.wav")).expect("source recording"),
+            b"preserved audio"
+        );
+        drop(restarted);
+        for path in [&config, &source, &destination] {
+            fs::remove_dir_all(path).expect("cleanup");
+        }
     }
 
     #[test]

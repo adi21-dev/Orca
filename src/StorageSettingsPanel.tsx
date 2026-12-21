@@ -3,6 +3,7 @@ import {
   checkStorageLocation,
   checkDatabaseIntegrity,
   rebuildMeetingRecords,
+  activateRecovery,
   getStorageUsage,
   confirmStorageMoveCleanup,
   getStorageMigrationState,
@@ -126,6 +127,24 @@ export default function StorageSettingsPanel({ disabled }: Props) {
     try { setUsage(await getStorageUsage()); }
     catch (cause) { setError(`Unable to measure storage: ${String(cause)}`); }
     finally { setIsBusy(false); }
+  };
+
+  const handleActivateRecovery = async () => {
+    if (isBusy || !rebuildReport?.can_activate) return;
+    const confirmation = rebuildReport.warnings.length > 0
+      ? "Activate the reviewed recovery copy? The original database is missing or unreadable, so its queue, checkpoints, and settings cannot be recovered. An unreadable original will be backed up; existing recordings and legacy files will be kept."
+      : "Activate the reviewed recovery copy? Orca will first create a verified backup of the current database.";
+    if (!window.confirm(confirmation)) return;
+    setIsBusy(true); setError(null); setMessage(null);
+    try {
+      const result = await activateRecovery();
+      const lostOperationalState = rebuildReport.warnings.length > 0;
+      setRebuildReport(null);
+      setMessage(result.backup_path ? `Recovery copy activated. Original database backup: ${result.backup_path}${lostOperationalState ? ". Queue and settings could not be recovered." : ""}` : "Recovery copy activated. The original database was missing, so its queue and settings could not be recovered.");
+    } catch (cause) {
+      setRebuildReport(null);
+      setError(`Unable to activate recovery. Build and review a new recovery copy before retrying: ${String(cause)}`);
+    } finally { setIsBusy(false); }
   };
 
   const handleMigrate = async (mode: StorageMigrationMode) => {
@@ -262,6 +281,7 @@ export default function StorageSettingsPanel({ disabled }: Props) {
               {rebuildReport.candidate_database ? <><p>Recovery copy contains {rebuildReport.meetings} meetings: {rebuildReport.candidate_database}</p>
               <p>The current database remains active. Review the recovery copy before using it.</p></> : <p>No recovery copy was created.</p>}
               {rebuildReport.warnings.length > 0 && <ul>{[...new Set(rebuildReport.warnings)].map((warning) => <li key={warning}>{warning}</li>)}</ul>}
+              {rebuildReport.can_activate && <button type="button" className="orca-btn" disabled={disabled || isBusy} onClick={() => void handleActivateRecovery()}>Activate recovery copy</button>}
             </div>}
           </div>
 

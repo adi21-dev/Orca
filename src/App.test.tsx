@@ -49,6 +49,8 @@ vi.mock("./api/recorder", () => ({
   getAutomaticTranscription: vi.fn().mockResolvedValue(true),
   setAutomaticTranscription: vi.fn().mockResolvedValue(undefined),
   getIdlePluggedScheduling: vi.fn().mockResolvedValue(false),
+  getAutomaticModelBlockedCount: vi.fn().mockResolvedValue(0),
+  getProcessingQueue: vi.fn().mockResolvedValue([]),
   setIdlePluggedScheduling: vi.fn().mockResolvedValue(undefined),
   importModel: vi.fn(),
   getMeetingTranscript: vi.fn(),

@@ -4,7 +4,7 @@ import ProcessingQueue from "./ProcessingQueue";
 import * as recorder from "./api/recorder";
 
 vi.mock("./api/recorder", () => ({
-  getProcessingQueue: vi.fn(), pauseProcessingJob: vi.fn(), resumeProcessingJob: vi.fn(),
+  getProcessingQueue: vi.fn(), getAutomaticModelBlockedCount: vi.fn().mockResolvedValue(0), pauseProcessingJob: vi.fn(), resumeProcessingJob: vi.fn(),
   cancelRetranscription: vi.fn(), retryRetranscription: vi.fn(),
 }));
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
@@ -20,4 +20,11 @@ it("shows jobs from multiple meetings and pauses the selected job", async () => 
   expect(screen.getByText("Review")).toBeInTheDocument();
   fireEvent.click(screen.getAllByRole("button", { name: "Pause" })[1]);
   await waitFor(() => expect(recorder.pauseProcessingJob).toHaveBeenCalledWith("b", 2));
+});
+
+it("explains when automatic transcription is waiting for a model", async () => {
+  vi.mocked(recorder.getProcessingQueue).mockResolvedValue([]);
+  vi.mocked(recorder.getAutomaticModelBlockedCount).mockResolvedValueOnce(2);
+  render(<ProcessingQueue />);
+  expect(await screen.findByText(/2 meetings are waiting for an automatic transcription model/)).toBeInTheDocument();
 });

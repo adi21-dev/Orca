@@ -65,7 +65,9 @@ pub fn run() {
             app.manage(storage);
             app.manage(hotkeys::start(app.handle().clone()));
 
-            if paths.data_root.is_dir() {
+            let startup_storage = app.state::<StorageManager>();
+            let startup_guard = startup_storage.begin_recording();
+            if paths.data_root.is_dir() && startup_guard.is_ok() {
                 match storage::Database::open(&paths.data_root) {
                     Ok(database) => {
                         if let Err(error) = transcription::retranscribe::recover_abandoned(&paths.data_root, &database) {
@@ -77,8 +79,9 @@ pub fn run() {
                     }
                 }
             } else {
-                tracing::warn!(path = %paths.data_root.display(), "configured data directory is unavailable");
+                tracing::warn!(path = %paths.data_root.display(), "configured data directory is unavailable or busy");
             }
+            drop(startup_guard);
             transcription::retranscribe::spawn_scheduler(app.handle().clone(), app.state::<RetranscriptionManager>().inner().clone());
 
             let snapshot_handle = app.handle().clone();
@@ -141,9 +144,11 @@ pub fn run() {
             commands::check_database_integrity,
             commands::get_storage_usage,
             commands::rebuild_meeting_records,
+            commands::activate_recovery,
             list_meetings,
             meeting_jobs,
             commands::processing_queue,
+            commands::automatic_model_blocked_count,
             edit_transcript_segment,
             rename_transcript_speaker,
             merge_transcript_speakers,
@@ -179,7 +184,8 @@ pub fn run() {
         .map(|app| {
             app.run(|app_handle, event| {
                 if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
-                    if let Ok(paths) = app_handle.state::<StorageManager>().paths() {
+                    let storage = app_handle.state::<StorageManager>();
+                    if let Ok(_guard) = storage.begin_recording() && let Ok(paths) = storage.paths() {
                         match storage::Database::open(&paths.data_root) {
                             Ok(database) => {
                                 if let Err(error) = app_handle.state::<RetranscriptionManager>().interrupt_all(&database) {

@@ -57,6 +57,7 @@ pub(crate) struct RebuildReport {
     pub candidate_database: Option<String>,
     pub meetings: usize,
     pub warnings: Vec<String>,
+    pub can_activate: bool,
 }
 
 fn read_record(entry: &std::fs::DirEntry) -> Result<Payload> {
@@ -157,7 +158,56 @@ fn restore_path(
     Ok(path)
 }
 
+pub(crate) fn validate_candidate_audio(
+    connection: &Connection,
+    paths: &crate::storage_settings::StoragePaths,
+) -> Result<()> {
+    for (table, column, checksum_column) in [
+        ("audio_files", "path", "NULL"),
+        ("recording_sources", "file_path", "checksum"),
+    ] {
+        let mut statement =
+            connection.prepare(&format!("SELECT {column},{checksum_column} FROM {table}"))?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (file, checksum) = row?;
+            let file = Path::new(&file);
+            anyhow::ensure!(
+                file.is_file(),
+                "recording became unavailable; rebuild and review recovery"
+            );
+            let resolved = file.canonicalize()?;
+            let inside_root = [&paths.recordings, &paths.data_root].iter().any(|root| {
+                root.canonicalize()
+                    .is_ok_and(|root| resolved.starts_with(root))
+            });
+            anyhow::ensure!(inside_root, "recording resolves outside configured roots");
+            if let Some(checksum) = checksum {
+                anyhow::ensure!(
+                    crate::audio::codec::sha256_file(file)? == checksum,
+                    "recording changed since recovery review"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn rebuild(paths: &crate::storage_settings::StoragePaths) -> Result<RebuildReport> {
+    match rebuild_inner(paths) {
+        Ok(report) => Ok(report),
+        Err(error) => Ok(RebuildReport {
+            candidate_database: None,
+            meetings: 0,
+            warnings: vec![format!("Recovery could not be completed: {error:#}")],
+            can_activate: false,
+        }),
+    }
+}
+
+fn rebuild_inner(paths: &crate::storage_settings::StoragePaths) -> Result<RebuildReport> {
     let directory = paths.transcripts.join("meeting-records");
     let mut records = Vec::new();
     let mut warnings = Vec::new();
@@ -182,6 +232,7 @@ pub(crate) fn rebuild(paths: &crate::storage_settings::StoragePaths) -> Result<R
             candidate_database: None,
             meetings: 0,
             warnings,
+            can_activate: false,
         });
     }
     let candidate_root = paths
@@ -189,6 +240,39 @@ pub(crate) fn rebuild(paths: &crate::storage_settings::StoragePaths) -> Result<R
         .join(format!("rebuild-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&candidate_root)?;
     let mut db = crate::storage::Database::open(&candidate_root)?;
+    let source_usable = if paths.database.is_file() {
+        match Connection::open_with_flags(
+            &paths.database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) {
+            Ok(source) => {
+                let integrity =
+                    source.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0));
+                let version =
+                    source.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                        row.get::<_, i64>(0)
+                    });
+                let candidate_version = db.connection.query_row(
+                    "SELECT MAX(version) FROM schema_migrations",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                matches!(integrity, Ok(ref status) if status == "ok")
+                    && matches!(version, Ok(value) if value == candidate_version)
+            }
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+    if source_usable {
+        db.connection.execute(
+            "ATTACH DATABASE ?1 AS operational",
+            [paths.database.to_string_lossy().as_ref()],
+        )?;
+    } else {
+        warnings.push("Queue, checkpoints, and application settings could not be copied from the original database.".into());
+    }
     let tx = db.connection.transaction()?;
     tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
     let mut globals: BTreeMap<(String, i64), Map<String, Value>> = BTreeMap::new();
@@ -277,6 +361,18 @@ pub(crate) fn rebuild(paths: &crate::storage_settings::StoragePaths) -> Result<R
             }
         }
     }
+    if source_usable {
+        tx.execute_batch(
+            "DELETE FROM settings;
+            INSERT INTO settings SELECT * FROM operational.settings;
+            INSERT INTO model_registry SELECT * FROM operational.model_registry;
+            INSERT INTO processing_jobs SELECT * FROM operational.processing_jobs;
+            INSERT INTO jobs SELECT * FROM operational.jobs;
+            INSERT INTO job_checkpoints SELECT * FROM operational.job_checkpoints;
+            INSERT INTO job_checkpoint_metadata SELECT * FROM operational.job_checkpoint_metadata;",
+        )
+        .context("could not preserve original queue and settings")?;
+    }
     tx.commit()
         .context("rebuilt database has conflicting references")?;
     anyhow::ensure!(
@@ -294,6 +390,7 @@ pub(crate) fn rebuild(paths: &crate::storage_settings::StoragePaths) -> Result<R
         ),
         meetings,
         warnings,
+        can_activate: false,
     })
 }
 
@@ -440,6 +537,75 @@ mod tests {
     use crate::storage_settings::StorageManager;
 
     #[test]
+    fn rebuilds_meeting_data_when_database_copy_is_missing() {
+        let root =
+            std::env::temp_dir().join(format!("orca-missing-db-{}", uuid::Uuid::new_v4().simple()));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data");
+        let manager = StorageManager::open(&root.join("config"), &data).expect("settings");
+        let paths = manager.paths().expect("paths");
+        let db = Database::open(&data).expect("database");
+        db.connection.execute_batch("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms,notes) VALUES ('m','Recovered',0,0,'','','completed',0,'important note'); INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (7,'m',0,'test','original'); UPDATE meetings SET active_version_id=7 WHERE id='m'; INSERT INTO segments(meeting_id,version_id,source,start_ms,end_ms,text,original_text,is_edited) VALUES ('m',7,'system',0,100,'edited','original',1);").expect("fixture");
+        publish_pending(&db, &paths).expect("publication");
+        drop(db);
+        std::fs::remove_file(&paths.database).expect("remove database copy");
+        std::fs::write(data.join("orca.sqlite"), b"old legacy database")
+            .expect("legacy placeholder");
+        assert!(Database::open(&data).is_err());
+        assert!(!paths.database.exists());
+        let report = rebuild(&paths).expect("report");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Queue, checkpoints"))
+        );
+        let candidate = Connection::open(report.candidate_database.expect("candidate"))
+            .expect("candidate database");
+        let (note, text, active): (String, String, i64) = candidate.query_row("SELECT m.notes,s.text,m.active_version_id FROM meetings m JOIN segments s ON s.meeting_id=m.id", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).expect("restored data");
+        assert_eq!(
+            (note, text, active),
+            ("important note".into(), "edited".into(), 7)
+        );
+        assert!(!paths.database.exists());
+        drop(candidate);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn reports_conflicting_shared_metadata_without_activating_a_candidate() {
+        let root =
+            std::env::temp_dir().join(format!("orca-conflict-{}", uuid::Uuid::new_v4().simple()));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data");
+        let manager = StorageManager::open(&root.join("config"), &data).expect("settings");
+        let paths = manager.paths().expect("paths");
+        let db = Database::open(&data).expect("database");
+        db.connection.execute_batch("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('a','A',0,0,'','','completed',0),('b','B',0,0,'','','completed',0); INSERT INTO tags(id,name) VALUES (1,'Old');").expect("fixture");
+        publish_pending(&db, &paths).expect("first publication");
+        let record = paths
+            .transcripts
+            .join("meeting-records")
+            .join(format!("{:x}.json", Sha256::digest(b"a")));
+        let old = std::fs::read(&record).expect("old record");
+        db.connection
+            .execute("UPDATE tags SET name='New' WHERE id=1", [])
+            .expect("edit tag");
+        publish_pending(&db, &paths).expect("second publication");
+        std::fs::write(record, old).expect("simulate interrupted publication");
+        let report = rebuild(&paths).expect("report");
+        assert!(report.candidate_database.is_none());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("conflicting tags"))
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
     fn publishes_and_replays_transactional_meeting_changes() {
         let root =
             std::env::temp_dir().join(format!("orca-snapshot-{}", uuid::Uuid::new_v4().simple()));
@@ -499,6 +665,11 @@ mod tests {
         std::fs::write(&audio, b"audio").expect("audio");
         let digest = crate::audio::codec::sha256_file(&audio).expect("checksum");
         db.connection.execute("INSERT INTO recording_sources(meeting_id,source,file_path,checksum) VALUES ('m','system',?1,?2)", rusqlite::params![audio.to_string_lossy(), digest]).expect("source");
+        let job = db.enqueue_job("m", "{}").expect("queued job");
+        db.claim_queued_job().expect("claim job");
+        db.save_checkpoint_metadata(job, "identity", "{}")
+            .expect("checkpoint metadata");
+        db.set_idle_plugged_scheduling(true).expect("setting");
         assert_eq!(publish_pending(&db, &paths).expect("publish"), 1);
         let report = rebuild(&paths).expect("rebuild");
         assert_eq!(report.meetings, 1);
@@ -510,6 +681,16 @@ mod tests {
             values,
             ("notes".into(), 7, "edited".into(), "original".into())
         );
+        let restored_job: (String, String) = rebuilt.query_row("SELECT j.status,c.identity_json FROM jobs j JOIN job_checkpoint_metadata c ON c.job_id=j.id WHERE j.id=?1", [job], |row| Ok((row.get(0)?, row.get(1)?))).expect("restored queue");
+        assert_eq!(restored_job, ("running".into(), "identity".into()));
+        let setting: String = rebuilt
+            .query_row(
+                "SELECT value FROM settings WHERE key='idle_plugged_scheduling'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("restored setting");
+        assert_eq!(setting, "1");
         drop(rebuilt);
         std::fs::write(&audio, b"changed").expect("damage audio");
         assert!(

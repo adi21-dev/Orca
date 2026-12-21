@@ -76,9 +76,12 @@ pub(crate) fn start(app: AppHandle) -> Hotkeys {
     let (send, receive) = mpsc::channel::<Update>();
     std::thread::spawn(move || {
         let mut current = [0; 4];
-        if let Ok(paths) = app.state::<StorageManager>().paths()
-            && let Ok(db) = Database::open(&paths.data_root)
-            && let Ok(saved) = db.recording_hotkeys()
+        let load = (|| -> anyhow::Result<_> {
+            let storage = app.state::<StorageManager>();
+            let _guard = storage.begin_recording()?;
+            Database::open(&storage.paths()?.data_root)?.recording_hotkeys()
+        })();
+        if let Ok(saved) = load
             && let Err(error) = apply(&mut current, saved)
         {
             tracing::warn!(%error, "unable to restore saved recording shortcuts");
@@ -88,11 +91,12 @@ pub(crate) fn start(app: AppHandle) -> Hotkeys {
                 Ok((requested, reply)) => {
                     let previous = current;
                     let result = apply(&mut current, requested).and_then(|()| {
-                        let saved = app
-                            .state::<StorageManager>()
-                            .paths()
-                            .and_then(|paths| Database::open(&paths.data_root))
-                            .and_then(|db| db.save_recording_hotkeys(requested));
+                        let saved = (|| -> anyhow::Result<()> {
+                            let storage = app.state::<StorageManager>();
+                            let _guard = storage.begin_recording()?;
+                            Database::open(&storage.paths()?.data_root)?
+                                .save_recording_hotkeys(requested)
+                        })();
                         if let Err(error) = saved {
                             tracing::warn!(%error, "unable to persist recording shortcuts");
                             let _ = apply(&mut current, previous);
@@ -133,11 +137,11 @@ pub(crate) fn start(app: AppHandle) -> Hotkeys {
 pub(crate) fn get_recording_hotkeys(
     storage: tauri::State<'_, StorageManager>,
 ) -> Result<Bindings, String> {
-    storage
-        .paths()
-        .and_then(|paths| Database::open(&paths.data_root))
-        .and_then(|db| db.recording_hotkeys())
-        .map_err(|_| "Could not load recording shortcuts.".into())
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.recording_hotkeys()
+    })()
+    .map_err(|_| "Could not load recording shortcuts.".into())
 }
 
 #[tauri::command]

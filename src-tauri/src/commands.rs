@@ -295,8 +295,11 @@ pub(crate) fn start_recording(
 pub(crate) fn get_disk_guard(
     storage: tauri::State<'_, StorageManager>,
 ) -> std::result::Result<(u64, u64), CommandError> {
-    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.disk_guard_mib() })()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_disk_guard", error))
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.disk_guard_mib()
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_disk_guard", error))
 }
 
 #[tauri::command]
@@ -307,6 +310,7 @@ pub(crate) fn set_disk_guard(
     stop_mib: u64,
 ) -> std::result::Result<(), CommandError> {
     (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
         anyhow::ensure!(
             !state.is_running.load(Ordering::SeqCst),
             "cannot change thresholds while recording"
@@ -376,6 +380,7 @@ pub(crate) fn list_meeting_markers(
     meeting_id: String,
 ) -> std::result::Result<Vec<(i64, u64, String)>, CommandError> {
     (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.meeting_markers(&meeting_id)
     })()
     .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meeting_markers", error))
@@ -385,6 +390,9 @@ pub(crate) fn list_meeting_markers(
 pub(crate) fn list_meetings(
     storage: tauri::State<'_, StorageManager>,
 ) -> std::result::Result<Vec<MeetingSummaryDto>, CommandError> {
+    let _guard = storage
+        .begin_recording()
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meetings", error))?;
     let paths = storage
         .paths()
         .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meetings", error))?;
@@ -402,6 +410,7 @@ pub(crate) fn rename_meeting(
     title: String,
 ) -> Result<(), CommandError> {
     let result = (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
         let paths = storage.paths()?;
         Database::open(&paths.data_root)?.rename_meeting(&meeting_id, &title)
     })();
@@ -414,6 +423,7 @@ pub(crate) fn get_meeting_notes(
     meeting_id: String,
 ) -> Result<String, CommandError> {
     (|| -> anyhow::Result<String> {
+        let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.meeting_notes(&meeting_id)
     })()
     .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_meeting_notes", error))
@@ -426,6 +436,7 @@ pub(crate) fn save_meeting_notes(
     notes: String,
 ) -> Result<(), CommandError> {
     (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.save_meeting_notes(&meeting_id, &notes)
     })()
     .map_err(|error| CommandError::from_error(ErrorCode::Storage, "save_meeting_notes", error))
@@ -437,6 +448,7 @@ pub(crate) fn search_meeting_content(
     query: String,
 ) -> Result<Vec<(String, String, String)>, CommandError> {
     (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.search_meeting_content(&query)
     })()
     .map_err(|error| CommandError::from_error(ErrorCode::Storage, "search_meeting_content", error))
@@ -446,8 +458,11 @@ pub(crate) fn search_meeting_content(
 pub(crate) fn list_meeting_tags(
     storage: tauri::State<'_, StorageManager>,
 ) -> Result<Vec<(String, String)>, CommandError> {
-    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.list_meeting_tags() })()
-        .map_err(|e| CommandError::from_error(ErrorCode::Storage, "list_meeting_tags", e))
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.list_meeting_tags()
+    })()
+    .map_err(|e| CommandError::from_error(ErrorCode::Storage, "list_meeting_tags", e))
 }
 #[tauri::command]
 pub(crate) fn add_meeting_tag(
@@ -456,6 +471,7 @@ pub(crate) fn add_meeting_tag(
     name: String,
 ) -> Result<(), CommandError> {
     (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.add_meeting_tag(&meeting_id, &name)
     })()
     .map_err(|e| CommandError::from_error(ErrorCode::Storage, "add_meeting_tag", e))
@@ -467,6 +483,7 @@ pub(crate) fn remove_meeting_tag(
     name: String,
 ) -> Result<(), CommandError> {
     (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.remove_meeting_tag(&meeting_id, &name)
     })()
     .map_err(|e| CommandError::from_error(ErrorCode::Storage, "remove_meeting_tag", e))
@@ -480,6 +497,7 @@ pub(crate) fn recording_playback_path(
     source: String,
 ) -> Result<String, CommandError> {
     (|| -> anyhow::Result<String> {
+        let _guard = storage.begin_recording()?;
         anyhow::ensure!(
             source == "microphone" || source == "system",
             "Invalid source"
@@ -519,6 +537,7 @@ pub(crate) fn edit_transcript_segment(
     text: Option<String>,
 ) -> Result<(), CommandError> {
     (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.edit_transcript_segment(
             &meeting_id,
             version_id,
@@ -538,6 +557,7 @@ pub(crate) fn reassign_segment_speaker(
     speaker: String,
 ) -> Result<(), CommandError> {
     (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.reassign_segment_speaker(
             &meeting_id,
             version_id,
@@ -560,6 +580,7 @@ pub(crate) fn merge_transcript_speakers(
     into: String,
 ) -> Result<(), CommandError> {
     (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.merge_transcript_speakers(
             &meeting_id,
             version_id,
@@ -583,6 +604,7 @@ pub(crate) fn rename_transcript_speaker(
     new_name: String,
 ) -> Result<(), CommandError> {
     (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.rename_transcript_speaker(
             &meeting_id,
             version_id,
@@ -613,8 +635,11 @@ pub(crate) async fn import_model(
 pub(crate) fn get_default_final_model(
     storage: tauri::State<'_, StorageManager>,
 ) -> Result<Option<String>, CommandError> {
-    (|| -> anyhow::Result<_> { Database::open(&storage.paths()?.data_root)?.default_final_model() })()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_default_final_model", error))
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.default_final_model()
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_default_final_model", error))
 }
 
 #[tauri::command]
@@ -624,6 +649,7 @@ pub(crate) fn set_default_final_model(
     model_id: Option<String>,
 ) -> Result<(), CommandError> {
     (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
         if let Some(id) = model_id.as_deref() {
             let model = crate::models_catalog::resolve_model_by_id(&app, id)?;
             anyhow::ensure!(
@@ -641,6 +667,7 @@ pub(crate) fn get_automatic_transcription(
     storage: tauri::State<'_, StorageManager>,
 ) -> Result<bool, CommandError> {
     (|| -> anyhow::Result<bool> {
+        let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.automatic_transcription_enabled()
     })()
     .map_err(|error| {
@@ -654,6 +681,7 @@ pub(crate) fn set_automatic_transcription(
     enabled: bool,
 ) -> Result<(), CommandError> {
     (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.set_automatic_transcription(enabled)
     })()
     .map_err(|error| {
@@ -667,6 +695,7 @@ pub(crate) fn meeting_jobs(
     meeting_id: String,
 ) -> Result<Vec<(i64, String, String, f64, Option<String>, bool, Option<i64>)>, CommandError> {
     (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
         let paths = storage.paths()?;
         let db = Database::open(&paths.data_root)?;
         retranscribe::recover_abandoned(&paths.data_root, &db)?;
@@ -689,6 +718,9 @@ pub(crate) fn get_meeting_transcript(
     meeting_id: String,
     version_id: Option<i64>,
 ) -> std::result::Result<TranscriptDetailDto, CommandError> {
+    let _guard = storage.begin_recording().map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "get_meeting_transcript", error)
+    })?;
     let paths = storage.paths().map_err(|error| {
         CommandError::from_error(ErrorCode::Storage, "get_meeting_transcript", error)
     })?;
@@ -708,6 +740,9 @@ pub(crate) fn set_active_transcript_version(
     meeting_id: String,
     version_id: i64,
 ) -> std::result::Result<(), CommandError> {
+    let _guard = storage.begin_recording().map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "set_active_transcript_version", error)
+    })?;
     let paths = storage.paths().map_err(|error| {
         CommandError::from_error(ErrorCode::Storage, "set_active_transcript_version", error)
     })?;
@@ -740,7 +775,9 @@ pub(crate) fn retry_retranscription(
     job_id: i64,
 ) -> Result<i64, CommandError> {
     (|| -> anyhow::Result<i64> {
-        let paths = app.state::<StorageManager>().paths()?;
+        let storage = app.state::<StorageManager>();
+        let _guard = storage.begin_recording()?;
+        let paths = storage.paths()?;
         let db = Database::open(&paths.data_root)?;
         if db.requeue_job(&meeting_id, job_id)? {
             retranscribe::emit_progress(&app, job_id, &meeting_id, "queued", 0.0, None, None, None);
@@ -782,6 +819,32 @@ pub(crate) fn set_idle_plugged_scheduling(
 }
 
 #[tauri::command]
+pub(crate) fn automatic_model_blocked_count(
+    app: tauri::AppHandle,
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<i64, CommandError> {
+    (|| -> anyhow::Result<i64> {
+        let _guard = storage.begin_recording()?;
+        let db = Database::open(&storage.paths()?.data_root)?;
+        let count = db.pending_automatic_count()?;
+        if count == 0 {
+            return Ok(0);
+        }
+        let preferred = db.default_final_model()?;
+        let has_model = crate::models_catalog::list_models(&app)?
+            .iter()
+            .any(|model| {
+                model.roles.iter().any(|role| role == "asr")
+                    && preferred.as_ref().is_none_or(|id| id == &model.id)
+            });
+        Ok(if has_model { 0 } else { count })
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "automatic_model_blocked_count", error)
+    })
+}
+
+#[tauri::command]
 pub(crate) fn processing_queue(
     storage: tauri::State<'_, StorageManager>,
 ) -> Result<Vec<crate::storage::QueueJob>, CommandError> {
@@ -800,6 +863,7 @@ pub(crate) fn pause_processing_job(
     job_id: i64,
 ) -> Result<bool, CommandError> {
     (|| -> anyhow::Result<bool> {
+        let _guard = storage.begin_recording()?;
         let db = Database::open(&storage.paths()?.data_root)?;
         let changed = db.pause_job(&meeting_id, job_id)?;
         if changed {
@@ -828,6 +892,7 @@ pub(crate) fn resume_processing_job(
     job_id: i64,
 ) -> Result<bool, CommandError> {
     (|| -> anyhow::Result<bool> {
+        let _guard = storage.begin_recording()?;
         let db = Database::open(&storage.paths()?.data_root)?;
         let changed = db.resume_job(&meeting_id, job_id)?;
         if changed {
@@ -856,6 +921,7 @@ pub(crate) fn cancel_retranscription(
     job_id: i64,
 ) -> std::result::Result<bool, CommandError> {
     (|| -> anyhow::Result<bool> {
+        let _guard = storage.begin_recording()?;
         let db = Database::open(&storage.paths()?.data_root)?;
         let Some((meeting_id, status)) = db.request_job_cancel(job_id)? else {
             return Ok(false);
@@ -910,6 +976,22 @@ pub(crate) async fn get_storage_usage(
         .await
         .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_storage_usage", error))?
         .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_storage_usage", error))
+}
+
+#[tauri::command]
+pub(crate) async fn activate_recovery(
+    app: tauri::AppHandle,
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<crate::storage_settings::RecoveryActivation, CommandError> {
+    let storage = storage.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || storage.activate_recovery())
+        .await
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "activate_recovery", error))?
+        .map_err(|error| {
+            CommandError::from_error(ErrorCode::Storage, "activate_recovery", error)
+        })?;
+    let _ = app.emit("recordings-recovered", ());
+    Ok(result)
 }
 
 #[tauri::command]
