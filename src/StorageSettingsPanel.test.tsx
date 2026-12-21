@@ -7,6 +7,7 @@ vi.mock("./api/recorder", () => ({
   checkDatabaseIntegrity: vi.fn().mockResolvedValue(true),
   rebuildMeetingRecords: vi.fn(),
   activateRecovery: vi.fn(),
+  archiveDatabaseFiles: vi.fn(),
   getStorageUsage: vi.fn(),
   checkStorageLocation: vi.fn(),
   confirmStorageMoveCleanup: vi.fn(),

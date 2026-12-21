@@ -979,6 +979,21 @@ pub(crate) async fn get_storage_usage(
 }
 
 #[tauri::command]
+pub(crate) async fn archive_database_files(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<String, CommandError> {
+    let storage = storage.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || storage.archive_database_files())
+        .await
+        .map_err(|error| {
+            CommandError::from_error(ErrorCode::Storage, "archive_database_files", error)
+        })?
+        .map_err(|error| {
+            CommandError::from_error(ErrorCode::Storage, "archive_database_files", error)
+        })
+}
+
+#[tauri::command]
 pub(crate) async fn activate_recovery(
     app: tauri::AppHandle,
     storage: tauri::State<'_, StorageManager>,

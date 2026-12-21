@@ -460,6 +460,14 @@ export async function checkDatabaseIntegrity(): Promise<boolean> {
 
 export interface RebuildReport { candidate_database: string | null; meetings: number; warnings: string[]; can_activate: boolean }
 
+export async function archiveDatabaseFiles(): Promise<string> {
+  try {
+    const path: unknown = await invoke("archive_database_files");
+    if (typeof path !== "string") throw new Error("Invalid database archive response.");
+    return path;
+  } catch (error) { return rethrow(error); }
+}
+
 export async function activateRecovery(): Promise<{ backup_path: string | null }> {
   try {
     const result: unknown = await invoke("activate_recovery");

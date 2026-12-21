@@ -14,6 +14,8 @@ Automated migration coverage also simulates an interruption after the settings s
 
 If published meeting records exist but the database is missing, database opening now fails instead of creating an empty library or silently importing an older legacy database. The recovery builder can create and activate a separate candidate after displaying the missing operational-state warning; existing legacy files are preserved.
 
+Storage Settings can create a verified, non-destructive archive of the database and its SQLite sidecars. Automatic recovery activation with unverified sidecars remains blocked; archiving does not yet provide a crash-resumable switch for that case.
+
 ## 1. Establish the storage contract and upgrade tests
 
 - Inventory which data lives in SQLite versus meeting files. Define versioned meeting and transcript records with stable IDs and paths relative to their configured roots. Cover recording sources and native parts, capture events, transcript versions and edits, speaker assignments, titles, tags, projects, notes, and markers. Preserve existing fields during upgrades.

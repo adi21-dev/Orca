@@ -4,6 +4,7 @@ import {
   checkDatabaseIntegrity,
   rebuildMeetingRecords,
   activateRecovery,
+  archiveDatabaseFiles,
   getStorageUsage,
   confirmStorageMoveCleanup,
   getStorageMigrationState,
@@ -126,6 +127,13 @@ export default function StorageSettingsPanel({ disabled }: Props) {
     setIsBusy(true); setError(null);
     try { setUsage(await getStorageUsage()); }
     catch (cause) { setError(`Unable to measure storage: ${String(cause)}`); }
+    finally { setIsBusy(false); }
+  };
+
+  const handleArchive = async () => {
+    setIsBusy(true); setError(null); setMessage(null);
+    try { setMessage(`Database files archived: ${await archiveDatabaseFiles()}`); }
+    catch (cause) { setError(`Unable to archive database files: ${String(cause)}`); }
     finally { setIsBusy(false); }
   };
 
@@ -276,6 +284,7 @@ export default function StorageSettingsPanel({ disabled }: Props) {
           <div className="orca-settings-group">
             <h3>Database integrity</h3>
             <button type="button" className="orca-btn" onClick={() => void handleIntegrityCheck()} disabled={disabled || isBusy}>Check database</button>
+            <button type="button" className="orca-btn" onClick={() => void handleArchive()} disabled={disabled || isBusy}>Archive database files</button>
             <button type="button" className="orca-btn" onClick={() => void handleRebuild()} disabled={disabled || isBusy}>Build recovery copy</button>
             {rebuildReport && <div role="status">
               {rebuildReport.candidate_database ? <><p>Recovery copy contains {rebuildReport.meetings} meetings: {rebuildReport.candidate_database}</p>

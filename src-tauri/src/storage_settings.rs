@@ -452,6 +452,86 @@ impl StorageManager {
         Ok(report)
     }
 
+    /// Preserve the original database and every SQLite sidecar byte-for-byte.
+    /// This operation does not change the active database or remove any files.
+    pub(crate) fn archive_database_files(&self) -> Result<String> {
+        let _operation = self
+            .operation_lock
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("another storage operation is in progress"))?;
+        let _lease = self.storage_lease(true)?;
+        self.ensure_settings_current()?;
+        anyhow::ensure!(
+            self.active_recordings.load(Ordering::SeqCst) == 0,
+            "storage is in use"
+        );
+        let paths = self.paths()?;
+        anyhow::ensure!(
+            paths.data_root.is_dir(),
+            "configured data root is unavailable"
+        );
+        let names = [
+            "meetings.db",
+            "meetings.db-wal",
+            "meetings.db-shm",
+            "meetings.db-journal",
+        ];
+        let parent = paths
+            .database
+            .parent()
+            .context("database directory unavailable")?;
+        let mut files = Vec::new();
+        for name in names {
+            let path = parent.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    anyhow::ensure!(
+                        metadata.file_type().is_file(),
+                        "database archive contains a non-regular file"
+                    );
+                    files.push((name, checksum_file(&path)?));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        anyhow::ensure!(!files.is_empty(), "no database or sidecar files were found");
+        let archive = paths
+            .backups
+            .join(format!("raw-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&archive)?;
+        for (name, checksum) in &files {
+            let source = parent.join(name);
+            let destination = archive.join(name);
+            let mut input = File::open(&source)?;
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&destination)?;
+            std::io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
+            anyhow::ensure!(
+                checksum_file(&destination)? == *checksum && checksum_file(&source)? == *checksum,
+                "database files changed while creating the archive"
+            );
+        }
+        // A new sidecar appearing during the copy means the archive is incomplete.
+        for name in names {
+            let present = parent.join(name).exists();
+            anyhow::ensure!(
+                present == files.iter().any(|(saved, _)| *saved == name),
+                "database files changed while creating the archive"
+            );
+        }
+        for (name, checksum) in &files {
+            anyhow::ensure!(
+                checksum_file(&parent.join(name))? == *checksum,
+                "database files changed while creating the archive"
+            );
+        }
+        Ok(archive.to_string_lossy().into_owned())
+    }
+
     pub(crate) fn activate_recovery(&self) -> Result<RecoveryActivation> {
         use rusqlite::backup::Backup;
         use std::time::Duration;
@@ -1423,6 +1503,30 @@ mod tests {
 
     fn test_directory(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("orca-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn archive_preserves_database_and_sidecars_without_removing_originals() {
+        let config = test_directory("config");
+        let data = test_directory("data");
+        fs::create_dir_all(data.join("database")).expect("database directory");
+        let manager = StorageManager::open(&config, &data).expect("manager");
+        for (name, contents) in [
+            ("meetings.db", b"database".as_slice()),
+            ("meetings.db-wal", b"wal".as_slice()),
+            ("meetings.db-shm", b"shm".as_slice()),
+        ] {
+            fs::write(data.join("database").join(name), contents).expect("fixture");
+        }
+        let archive = PathBuf::from(manager.archive_database_files().expect("archive"));
+        for name in ["meetings.db", "meetings.db-wal", "meetings.db-shm"] {
+            assert_eq!(
+                fs::read(archive.join(name)).expect("archived"),
+                fs::read(data.join("database").join(name)).expect("original")
+            );
+        }
+        fs::remove_dir_all(config).expect("cleanup");
+        fs::remove_dir_all(data).expect("cleanup");
     }
 
     #[test]

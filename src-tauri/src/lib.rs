@@ -145,6 +145,7 @@ pub fn run() {
             commands::get_storage_usage,
             commands::rebuild_meeting_records,
             commands::activate_recovery,
+            commands::archive_database_files,
             list_meetings,
             meeting_jobs,
             commands::processing_queue,
