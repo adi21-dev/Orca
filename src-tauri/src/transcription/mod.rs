@@ -1,3 +1,6 @@
+mod benchmark;
+mod engine;
+pub(crate) use benchmark::run as run_benchmark;
 mod isolated;
 pub(crate) mod retranscribe;
 mod worker;

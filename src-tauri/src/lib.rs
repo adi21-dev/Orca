@@ -1,6 +1,11 @@
 #[cfg(test)]
 mod acceptance;
 mod audio;
+
+/// Run the local CPU benchmark and return its JSON report.
+pub fn benchmark_final_cpu(manifest: &std::path::Path) -> anyhow::Result<String> {
+    transcription::run_benchmark(manifest)
+}
 mod commands;
 mod errors;
 mod hotkeys;
@@ -129,6 +134,8 @@ pub fn run() {
             hotkeys::set_recording_hotkeys,
             get_default_final_model,
             set_default_final_model,
+            commands::get_default_vad_model,
+            commands::set_default_vad_model,
             get_automatic_transcription,
             set_automatic_transcription,
             commands::get_idle_plugged_scheduling,

@@ -304,6 +304,14 @@ export async function setDefaultFinalModel(modelId: string | null): Promise<void
   try { await invoke("set_default_final_model", { modelId }); } catch (error) { return rethrow(error); }
 }
 
+export async function getDefaultVadModel(): Promise<string | null> {
+  try { const value: unknown = await invoke("get_default_vad_model"); if (value !== null && typeof value !== "string") throw new Error("Invalid model setting"); return value; }
+  catch (error) { return rethrow(error); }
+}
+export async function setDefaultVadModel(modelId: string | null): Promise<void> {
+  try { await invoke("set_default_vad_model", { modelId }); } catch (error) { return rethrow(error); }
+}
+
 export async function getAutomaticTranscription(): Promise<boolean> {
   try {
     const result: unknown = await invoke("get_automatic_transcription");

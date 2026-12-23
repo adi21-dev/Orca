@@ -981,6 +981,27 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn default_vad_model(&self) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key='default_vad_model'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_default_vad_model(&self, id: Option<&str>) -> Result<()> {
+        if let Some(id) = id {
+            self.connection.execute("INSERT INTO settings(key,value) VALUES ('default_vad_model',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [id])?;
+        } else {
+            self.connection
+                .execute("DELETE FROM settings WHERE key='default_vad_model'", [])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn automatic_transcription_enabled(&self) -> Result<bool> {
         Ok(self.connection.query_row(
             "SELECT CAST(value AS INTEGER) >= 0 FROM settings WHERE key='automatic_transcription_since'", [], |row| row.get(0),

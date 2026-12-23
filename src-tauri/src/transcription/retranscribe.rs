@@ -1,3 +1,4 @@
+use super::engine::{CancelToken, Recognize, SpeechModel};
 use crate::audio::codec;
 use crate::models::{NewSegment, RetranscribeRequestDto, RetranscriptionProgressDto};
 use crate::models_catalog;
@@ -9,11 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Emitter, Manager};
-use transcribe_cpp::{CancelToken, DiarizeOptions, Model, Role, RunOptions, SpeakerSegment};
+use transcribe_cpp::{DiarizeOptions, Model, Role, SpeakerSegment};
 
 const SAMPLE_RATE: usize = 16_000;
 const CHUNK_SECONDS: usize = 30;
-const CHUNK_SAMPLES: usize = SAMPLE_RATE * CHUNK_SECONDS;
+pub(super) const CHUNK_SAMPLES: usize = SAMPLE_RATE * CHUNK_SECONDS;
 const SILENCE_RMS_THRESHOLD: f32 = 0.001;
 
 fn lease_file(data_root: &std::path::Path) -> Result<std::fs::File> {
@@ -94,6 +95,75 @@ impl RetranscriptionManager {
     }
 }
 
+/// Missing fields denote a request queued before model revisions were pinned.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct QueuedRequest {
+    #[serde(flatten)]
+    selection: RetranscribeRequestDto,
+    #[serde(default)]
+    model_revision: Option<ModelRevision>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ModelRevision {
+    pub(super) asr: String,
+    pub(super) diarizer: Option<String>,
+    #[serde(default)]
+    pub(super) vad: Option<String>,
+}
+
+impl ModelRevision {
+    fn read(
+        asr: &models_catalog::ResolvedModel,
+        diarizer: Option<&models_catalog::ResolvedModel>,
+        vad: Option<&models_catalog::ResolvedModel>,
+    ) -> Result<Self> {
+        Ok(Self {
+            asr: codec::sha256_file(&asr.path)?,
+            vad: vad
+                .map(|model| codec::sha256_file(&model.path))
+                .transpose()?,
+            diarizer: diarizer
+                .map(|model| codec::sha256_file(&model.path))
+                .transpose()?,
+        })
+    }
+
+    fn verify(
+        &self,
+        asr: &models_catalog::ResolvedModel,
+        diarizer: Option<&models_catalog::ResolvedModel>,
+        vad: Option<&models_catalog::ResolvedModel>,
+    ) -> Result<()> {
+        let actual = Self::read(asr, diarizer, vad)?;
+        anyhow::ensure!(
+            self.asr == actual.asr && self.diarizer == actual.diarizer && self.vad == actual.vad,
+            "The selected model revision changed. Restore the original model or start a new transcription."
+        );
+        Ok(())
+    }
+}
+
+fn pin_request(app: &tauri::AppHandle, selection: RetranscribeRequestDto) -> Result<String> {
+    let asr = models_catalog::resolve_model_by_id(app, &selection.asr_model_id)?;
+    let diarizer = selection
+        .diarization_model_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| models_catalog::resolve_model_by_id(app, id))
+        .transpose()?;
+    let vad = selection
+        .vad_model_id
+        .as_deref()
+        .map(|id| models_catalog::resolve_model_by_id(app, id))
+        .transpose()?;
+    let model_revision = Some(ModelRevision::read(&asr, diarizer.as_ref(), vad.as_ref())?);
+    Ok(serde_json::to_string(&QueuedRequest {
+        selection,
+        model_revision,
+    })?)
+}
+
 pub(crate) fn start(
     app: tauri::AppHandle,
     _manager: RetranscriptionManager,
@@ -108,25 +178,9 @@ pub(crate) fn start(
         sources.values().any(|path| path.is_file()),
         "no recording audio files found for this meeting"
     );
-    models_catalog::resolve_model_by_id(&app, &request.asr_model_id)?;
-    if let Some(id) = request
-        .diarization_model_id
-        .as_deref()
-        .filter(|id| !id.trim().is_empty())
-    {
-        models_catalog::resolve_model_by_id(&app, id)?;
-    }
-    let job_id = db.enqueue_job(&request.meeting_id, &serde_json::to_string(&request)?)?;
-    emit_progress(
-        &app,
-        job_id,
-        &request.meeting_id,
-        "queued",
-        0.0,
-        None,
-        None,
-        None,
-    );
+    let meeting_id = request.meeting_id.clone();
+    let job_id = db.enqueue_job(&meeting_id, &pin_request(&app, request)?)?;
+    emit_progress(&app, job_id, &meeting_id, "queued", 0.0, None, None, None);
     Ok(job_id)
 }
 
@@ -216,23 +270,36 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
     if db.has_active_recording()? {
         return Ok(());
     }
-    let preferred_model = db.default_final_model()?;
-    if let Some(meeting_id) = db.pending_automatic_meeting()?
-        && let Some(model) = models_catalog::list_models(app)?.into_iter().find(|model| {
-            model.roles.iter().any(|role| role == "asr")
-                && preferred_model.as_ref().is_none_or(|id| &model.id == id)
-        })
-    {
-        let request = RetranscribeRequestDto {
-            meeting_id: meeting_id.clone(),
-            asr_model_id: model.id,
-            diarization_model_id: None,
-            num_speakers: None,
-        };
-        if let Some(id) =
-            db.enqueue_automatic_job(&meeting_id, &serde_json::to_string(&request)?)?
+    if let Some(meeting_id) = db.pending_automatic_meeting()? {
+        let preferred_model = db.default_final_model()?;
+        let vad = db.default_vad_model()?;
+        let models = models_catalog::list_models(app)?;
+        let vad_available = vad.as_ref().is_none_or(|id| {
+            models
+                .iter()
+                .any(|model| &model.id == id && model.roles.iter().any(|role| role == "vad"))
+        });
+        if vad_available
+            && let Some(model) = models.into_iter().find(|model| {
+                model.roles.iter().any(|role| role == "asr")
+                    && preferred_model.as_ref().is_none_or(|id| &model.id == id)
+            })
         {
-            emit_progress(app, id, &meeting_id, "queued", 0.0, None, None, None);
+            let request = RetranscribeRequestDto {
+                meeting_id: meeting_id.clone(),
+                asr_model_id: model.id,
+                diarization_model_id: None,
+                vad_model_id: vad,
+                num_speakers: None,
+            };
+            match pin_request(app, request) {
+                Ok(request) => {
+                    if let Some(id) = db.enqueue_automatic_job(&meeting_id, &request)? {
+                        emit_progress(app, id, &meeting_id, "queued", 0.0, None, None, None);
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "automatic transcription model unavailable"),
+            }
         }
     }
     db.recover_queue()?;
@@ -259,7 +326,10 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
         return Ok(());
     }
     let result = (|| -> Result<(Option<i64>, Option<String>)> {
-        let request: RetranscribeRequestDto = serde_json::from_str(&request_json)?;
+        let QueuedRequest {
+            selection: request,
+            model_revision,
+        } = serde_json::from_str(&request_json)?;
         anyhow::ensure!(request.meeting_id == meeting_id, "job meeting mismatch");
         let sources = db.get_recording_source_paths(&meeting_id)?;
         anyhow::ensure!(
@@ -274,6 +344,14 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
             .filter(|id| !id.trim().is_empty())
             .map(|id| models_catalog::resolve_model_by_id(app, id))
             .transpose().context("Speaker model is unavailable. Restore the selected model, then retry; to use another model, start a new transcription.")?;
+        let vad = request
+            .vad_model_id
+            .as_deref()
+            .map(|id| models_catalog::resolve_model_by_id(app, id))
+            .transpose()
+            .context(
+                "Speech detection model unavailable. Restore it or start a new transcription.",
+            )?;
         let work = super::isolated::WorkerRequest {
             data_root: paths.data_root.clone(),
             job_id,
@@ -281,6 +359,8 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
             sources,
             asr,
             diarizer,
+            vad,
+            model_revision,
             num_speakers: request.num_speakers,
         };
         super::isolated::run_worker(app, &db, work, &token, &manager.stopping)
@@ -338,6 +418,8 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DiarizationCheckpoint {
+    #[serde(default)]
+    speech_regions: Option<[Vec<[usize; 2]>; 2]>,
     turns: Vec<(i32, i64, i64)>,
     detected_speakers: Option<u32>,
     warnings: Vec<String>,
@@ -406,7 +488,9 @@ pub(super) fn run_job(
     source_paths: &HashMap<String, std::path::PathBuf>,
     asr_model_resolved: &models_catalog::ResolvedModel,
     diarizer_model_resolved: Option<&models_catalog::ResolvedModel>,
+    vad_model: Option<&models_catalog::ResolvedModel>,
     num_speakers: Option<u32>,
+    model_revision: Option<&ModelRevision>,
     cancel_token: &CancelToken,
 ) -> Result<(i64, Option<String>)> {
     let mut warnings: Vec<String> = Vec::new();
@@ -414,12 +498,27 @@ pub(super) fn run_job(
 
     check_cancelled(cancel_token)?;
     db.update_job_phase(job_id, "checking_inputs", 0.01)?;
-    let identity = recording_identity(
-        source_paths,
-        asr_model_resolved,
-        diarizer_model_resolved,
-        num_speakers,
-    )?;
+    if let Some(revision) = model_revision {
+        revision.verify(asr_model_resolved, diarizer_model_resolved, vad_model)?;
+    }
+
+    let current_identity = || -> Result<String> {
+        let base = recording_identity(
+            source_paths,
+            asr_model_resolved,
+            diarizer_model_resolved,
+            num_speakers,
+        )?;
+        match vad_model {
+            None => Ok(base),
+            Some(model) => Ok(serde_json::json!({
+                "base": base, "vad_sha256": codec::sha256_file(&model.path)?,
+                "speech_plan_version": 1,
+            })
+            .to_string()),
+        }
+    };
+    let identity = current_identity()?;
     let mut saved_metadata = db.checkpoint_metadata(job_id)?;
     if let Some((saved_identity, _)) = &saved_metadata {
         if saved_identity != &identity {
@@ -445,6 +544,7 @@ pub(super) fn run_job(
     let mut speaker_turns: Vec<SpeakerSegment> = Vec::new();
     let mut detected_speakers: Option<u32> = None;
 
+    let speech_regions;
     if let Some((_, serialized)) = saved_metadata {
         let saved: DiarizationCheckpoint = serde_json::from_str(&serialized)?;
         speaker_turns = saved
@@ -459,6 +559,7 @@ pub(super) fn run_job(
             .collect();
         detected_speakers = saved.detected_speakers;
         warnings = saved.warnings;
+        speech_regions = saved.speech_regions;
     } else {
         if let Some(sys_audio) = sys_pcm.as_deref() {
             if num_speakers == Some(1) {
@@ -505,7 +606,19 @@ pub(super) fn run_job(
             }
         }
         check_cancelled(cancel_token)?;
+        speech_regions = if let Some(model) = vad_model {
+            db.update_job_phase(job_id, "detecting_speech", 0.25)?;
+            Some(super::engine::detect_speech(
+                &model.path,
+                [mic_pcm.as_deref(), sys_pcm.as_deref()],
+                cancel_token,
+                CHUNK_SAMPLES,
+            )?)
+        } else {
+            None
+        };
         let saved = DiarizationCheckpoint {
+            speech_regions: speech_regions.clone(),
             turns: speaker_turns
                 .iter()
                 .map(|turn| (turn.speaker_id, turn.t0_ms, turn.t1_ms))
@@ -519,23 +632,25 @@ pub(super) fn run_job(
     check_cancelled(cancel_token)?;
     db.update_job_phase(job_id, "loading_model", 0.30)?;
 
-    let asr_model = Model::load(&asr_model_resolved.path).with_context(|| {
+    let asr_model = SpeechModel::load(&asr_model_resolved.path, false).with_context(|| {
         format!(
             "failed to load ASR model {}",
             asr_model_resolved.info.file_name
         )
     })?;
-    let mut session = asr_model.session()?;
-    session.set_cancel_token(cancel_token);
-    let run_options = RunOptions::default();
+    let mut session = asr_model.session(Some(cancel_token))?;
+    let backend = asr_model.backend();
 
-    let mic_chunks = mic_pcm
-        .as_deref()
-        .map_or(0, |p| p.len().div_ceil(CHUNK_SAMPLES));
-    let sys_chunks = sys_pcm
-        .as_deref()
-        .map_or(0, |p| p.len().div_ceil(CHUNK_SAMPLES));
-    let total_chunks = (mic_chunks + sys_chunks).max(1);
+    let plans = speech_regions.unwrap_or_else(|| {
+        [mic_pcm.as_deref(), sys_pcm.as_deref()].map(|audio| {
+            let len = audio.map_or(0, |audio| audio.len());
+            (0..len)
+                .step_by(CHUNK_SAMPLES)
+                .map(|start| [start, (start + CHUNK_SAMPLES).min(len)])
+                .collect()
+        })
+    });
+    let total_chunks = plans.iter().map(Vec::len).sum::<usize>().max(1);
     let mut completed_chunks = 0usize;
     let mut segments: Vec<NewSegment> = Vec::new();
     let mut saved_chunks: HashMap<(String, usize), JobChunkCheckpoint> = db
@@ -544,15 +659,21 @@ pub(super) fn run_job(
         .map(|chunk| ((chunk.source.clone(), chunk.chunk_index), chunk))
         .collect();
 
-    for (source, audio) in [
+    for ((source, audio), plan) in [
         ("microphone", mic_pcm.as_deref()),
         ("system", sys_pcm.as_deref()),
-    ] {
-        let Some(audio) = audio else { continue };
-        for (idx, chunk) in audio.chunks(CHUNK_SAMPLES).enumerate() {
+    ]
+    .into_iter()
+    .zip(plans)
+    {
+        let audio = audio.unwrap_or_default();
+        for (idx, [start, end]) in plan.into_iter().enumerate() {
             check_cancelled(cancel_token)?;
-            let start_ms = ((idx * CHUNK_SAMPLES) as u64 * 1000) / SAMPLE_RATE as u64;
-            let end_ms = (((idx * CHUNK_SAMPLES) + chunk.len()) as u64 * 1000) / SAMPLE_RATE as u64;
+            let chunk = audio
+                .get(start..end)
+                .context("speech plan is outside source audio")?;
+            let start_ms = start as u64 * 1000 / SAMPLE_RATE as u64;
+            let end_ms = end as u64 * 1000 / SAMPLE_RATE as u64;
             let speaker_label = if source == "microphone" {
                 "You".to_string()
             } else if num_speakers == Some(1) {
@@ -572,7 +693,11 @@ pub(super) fn run_job(
                 end_ms,
                 speaker_label,
                 || {
-                    let text = transcribe_chunk(&mut session, chunk, &run_options)?;
+                    let text = if vad_model.is_some() {
+                        recognize_text(&mut session, chunk)?
+                    } else {
+                        transcribe_chunk(&mut session, chunk)?
+                    };
                     check_cancelled(cancel_token)?;
                     Ok(text)
                 },
@@ -600,16 +725,16 @@ pub(super) fn run_job(
 
     check_cancelled(cancel_token)?;
     anyhow::ensure!(
-        recording_identity(
-            source_paths,
-            asr_model_resolved,
-            diarizer_model_resolved,
-            num_speakers
-        )? == identity,
+        current_identity()? == identity,
         "Recording or model changed during processing; start a new job"
     );
+    if let Some(revision) = model_revision {
+        revision.verify(asr_model_resolved, diarizer_model_resolved, vad_model)?;
+    }
     db.update_job_phase(job_id, "saving", 0.95)?;
     let settings_json = serde_json::json!({
+        "backend": backend,
+        "vad_model_id": vad_model.map(|model| model.info.id.as_str()),
         "asr_model_id": asr_model_resolved.info.id,
         "diarization_model_id": diarizer_model_resolved.map(|m| m.info.id.as_str()),
         "requested_speakers": num_speakers,
@@ -639,10 +764,9 @@ pub(super) fn run_job(
     Ok((version_id, combined_warning))
 }
 
-fn transcribe_chunk(
-    session: &mut transcribe_cpp::Session,
+pub(super) fn transcribe_chunk(
+    session: &mut impl Recognize,
     samples: &[f32],
-    options: &RunOptions,
 ) -> Result<Option<String>> {
     if samples.is_empty() {
         return Ok(None);
@@ -652,8 +776,12 @@ fn transcribe_chunk(
     if rms < SILENCE_RMS_THRESHOLD {
         return Ok(None);
     }
-    let result = session.run(samples, options)?;
-    let text = result.text.replace('\n', " ").trim().to_string();
+    recognize_text(session, samples)
+}
+
+fn recognize_text(session: &mut impl Recognize, samples: &[f32]) -> Result<Option<String>> {
+    let result = session.recognize(samples)?;
+    let text = result.replace('\n', " ").trim().to_string();
     if text.is_empty() || text == "[BLANK_AUDIO]" || text == "(silence)" {
         return Ok(None);
     }
@@ -832,6 +960,35 @@ mod tests {
             super::recording_identity(&sources, &model, None, None).expect("changed")
         );
         std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn queued_requests_open_with_and_without_model_revisions() -> anyhow::Result<()> {
+        let mut request: super::QueuedRequest = serde_json::from_str(
+            r#"{"meeting_id":"m","asr_model_id":"local:asr.gguf","num_speakers":null}"#,
+        )?;
+        assert!(request.model_revision.is_none());
+        assert!(request.selection.vad_model_id.is_none());
+        request.selection.vad_model_id = Some("local:vad.gguf".into());
+        request.model_revision = Some(super::ModelRevision {
+            asr: "asr revision".into(),
+            diarizer: None,
+            vad: Some("vad revision".into()),
+        });
+        let reopened: super::QueuedRequest =
+            serde_json::from_str(&serde_json::to_string(&request)?)?;
+        assert_eq!(
+            reopened.selection.vad_model_id.as_deref(),
+            Some("local:vad.gguf")
+        );
+        assert_eq!(
+            reopened
+                .model_revision
+                .and_then(|revision| revision.vad)
+                .as_deref(),
+            Some("vad revision")
+        );
+        Ok(())
     }
 
     #[test]

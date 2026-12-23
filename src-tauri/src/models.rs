@@ -127,6 +127,8 @@ pub(crate) struct RetranscribeRequestDto {
     pub meeting_id: String,
     pub asr_model_id: String,
     pub diarization_model_id: Option<String>,
+    #[ts(optional)]
+    pub vad_model_id: Option<String>,
     pub num_speakers: Option<u32>,
 }
 

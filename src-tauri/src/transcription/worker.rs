@@ -1,3 +1,4 @@
+use super::engine::{Recognize, SpeechModel};
 use crate::models::{AudioMessage, NewSegment, TranscriptEvent};
 use crate::storage::Database;
 use std::path::PathBuf;
@@ -6,7 +7,6 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 use tauri::Emitter;
-use transcribe_cpp::{Model, RunOptions};
 
 const LIVE_CHUNK_DURATION_MS: u64 = 5_000;
 
@@ -36,7 +36,7 @@ pub(crate) fn spawn(
         };
 
         let model = (0..=crate::errors::MAX_SAFE_RETRIES)
-            .find_map(|attempt| match Model::load(&model_path) {
+            .find_map(|attempt| match SpeechModel::load(&model_path, false) {
                 Ok(model) => Some(model),
                 Err(error) if crate::errors::should_retry(crate::errors::RetryOperation::ModelLoading, attempt) => {
                     tracing::warn!(attempt = attempt + 1, error = ?error, "retrying Whisper model load");
@@ -58,7 +58,7 @@ pub(crate) fn spawn(
         tracing::info!("Whisper model loaded");
 
         let mut session = match (0..=crate::errors::MAX_SAFE_RETRIES).find_map(|attempt| {
-            match model.session() {
+            match model.session(None) {
                     Ok(session) => Some(session),
                     Err(error)
                         if crate::errors::should_retry(
@@ -84,7 +84,6 @@ pub(crate) fn spawn(
             }
         };
 
-        let options = RunOptions::default();
         let db = match Database::open(&data_root) {
             Ok(db) => Some(db),
             Err(error) => {
@@ -133,9 +132,9 @@ pub(crate) fn spawn(
 
                     tracing::debug!("running Whisper inference");
 
-                    match session.run(&samples, &options) {
+                    match session.recognize(&samples) {
                         Ok(result) => {
-                            let text = result.text.replace('\n', " ").trim().to_string();
+                            let text = result.replace('\n', " ").trim().to_string();
 
                             if !text.is_empty() && text != "[BLANK_AUDIO]" && text != "(silence)" {
                                 tracing::debug!(speaker, source, "transcript event produced");

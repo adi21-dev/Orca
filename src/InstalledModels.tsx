@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { importModel, listModels, getDefaultFinalModel, setDefaultFinalModel, type ModelInfoDto } from "./api/recorder";
+import { importModel, listModels, getDefaultFinalModel, setDefaultFinalModel, getDefaultVadModel, setDefaultVadModel, type ModelInfoDto } from "./api/recorder";
 
 export default function InstalledModels() {
   const [defaultModel, setDefaultModel] = useState<string | null>(null);
+  const [defaultVad, setDefaultVad] = useState<string | null>(null);
   const [models, setModels] = useState<ModelInfoDto[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sourcePath, setSourcePath] = useState("");
@@ -12,8 +13,8 @@ export default function InstalledModels() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([listModels(), getDefaultFinalModel()]).then(([result, preferred]) => {
-      if (active) { setModels(result); setDefaultModel(preferred); setError(null); }
+    Promise.all([listModels(), getDefaultFinalModel(), getDefaultVadModel()]).then(([result, preferred, vad]) => {
+      if (active) { setModels(result); setDefaultModel(preferred); setDefaultVad(vad); setError(null); }
     }).catch((cause: unknown) => {
       if (active) { setModels(null); setError(`Unable to load models: ${String(cause)}`); }
     });
@@ -45,6 +46,19 @@ export default function InstalledModels() {
         <option value="">First available speech model</option>
         {defaultModel && models && !models.some((model) => model.id === defaultModel) && <option value={defaultModel}>Unavailable: {defaultModel}</option>}
         {models?.filter((model) => model.roles.includes("asr")).map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
+      </select>
+    </label>
+    <label>Default speech detection model
+      <select value={defaultVad ?? ""} onChange={(event) => {
+        const selected = event.target.value || null;
+        void setDefaultVadModel(selected).then(() => { setDefaultVad(selected); setError(null); })
+          .catch((cause) => setError(`Unable to save speech detection model: ${String(cause)}`));
+      }}>
+        <option value="">Basic silence detection</option>
+        {defaultVad && models && !models.some(model => model.id === defaultVad) &&
+          <option value={defaultVad}>Unavailable: {defaultVad}</option>}
+        {models?.filter(model => model.roles.includes("vad")).map(model =>
+          <option key={model.id} value={model.id}>{model.name}</option>)}
       </select>
     </label>
     <button type="button" className="orca-btn orca-btn-sm" onClick={() => { setError(null); setModels(null); setRevision((value) => value + 1); }}>Refresh models</button>

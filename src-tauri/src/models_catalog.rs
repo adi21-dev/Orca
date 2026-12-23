@@ -150,7 +150,9 @@ pub(crate) fn import_model(app: &tauri::AppHandle, source: &Path) -> Result<()> 
     );
     validate_model_path(source)?;
     let name = source.file_name().context("model filename missing")?;
-    let paths = app.state::<StorageManager>().paths()?;
+    let storage = app.state::<StorageManager>();
+    let _lease = storage.begin_recording()?;
+    let paths = storage.paths()?;
     fs::create_dir_all(&paths.models)?;
     let destination = paths.models.join(name);
     anyhow::ensure!(!destination.exists(), "model already exists");

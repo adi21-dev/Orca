@@ -51,15 +51,15 @@ mod tests {
     fn window_title_reports_recording_lifecycle() {
         assert_eq!(
             recording_window_title(true, false, true),
-            "Orca — Recording"
+            "Orca â€” Recording"
         );
         assert_eq!(
             recording_window_title(true, true, true),
-            "Orca — Recording paused"
+            "Orca â€” Recording paused"
         );
         assert_eq!(
             recording_window_title(false, false, true),
-            "Orca — Finishing recording"
+            "Orca â€” Finishing recording"
         );
         assert_eq!(recording_window_title(false, false, false), "Orca");
     }
@@ -96,11 +96,11 @@ fn recording_state_message(running: bool, action: &str) -> &'static str {
 
 fn recording_window_title(running: bool, paused: bool, finishing: bool) -> &'static str {
     if running && paused {
-        "Orca — Recording paused"
+        "Orca â€” Recording paused"
     } else if running {
-        "Orca — Recording"
+        "Orca â€” Recording"
     } else if finishing {
-        "Orca — Finishing recording"
+        "Orca â€” Finishing recording"
     } else {
         "Orca"
     }
@@ -663,6 +663,37 @@ pub(crate) fn set_default_final_model(
 }
 
 #[tauri::command]
+pub(crate) fn get_default_vad_model(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<Option<String>, CommandError> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.default_vad_model()
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_default_vad_model", error))
+}
+
+#[tauri::command]
+pub(crate) fn set_default_vad_model(
+    app: tauri::AppHandle,
+    storage: tauri::State<'_, StorageManager>,
+    model_id: Option<String>,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        if let Some(id) = model_id.as_deref() {
+            let model = crate::models_catalog::resolve_model_by_id(&app, id)?;
+            anyhow::ensure!(
+                model.info.roles.iter().any(|role| role == "vad"),
+                "Model is not listed as a speech detection model"
+            );
+        }
+        Database::open(&storage.paths()?.data_root)?.set_default_vad_model(model_id.as_deref())
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "set_default_vad_model", error))
+}
+
+#[tauri::command]
 pub(crate) fn get_automatic_transcription(
     storage: tauri::State<'_, StorageManager>,
 ) -> Result<bool, CommandError> {
@@ -757,14 +788,20 @@ pub(crate) fn set_active_transcript_version(
 }
 
 #[tauri::command]
-pub(crate) fn start_retranscription(
+pub(crate) async fn start_retranscription(
     app: tauri::AppHandle,
     manager: tauri::State<'_, RetranscriptionManager>,
     request: RetranscribeRequestDto,
 ) -> std::result::Result<i64, CommandError> {
-    retranscribe::start(app, manager.inner().clone(), request).map_err(|error| {
-        CommandError::from_error(ErrorCode::Recording, "start_retranscription", error)
-    })
+    let manager = manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || retranscribe::start(app, manager, request))
+        .await
+        .map_err(|error| {
+            CommandError::from_error(ErrorCode::Recording, "start_retranscription", error)
+        })?
+        .map_err(|error| {
+            CommandError::from_error(ErrorCode::Recording, "start_retranscription", error)
+        })
 }
 
 #[tauri::command]
@@ -831,13 +868,18 @@ pub(crate) fn automatic_model_blocked_count(
             return Ok(0);
         }
         let preferred = db.default_final_model()?;
-        let has_model = crate::models_catalog::list_models(&app)?
-            .iter()
-            .any(|model| {
-                model.roles.iter().any(|role| role == "asr")
-                    && preferred.as_ref().is_none_or(|id| id == &model.id)
-            });
-        Ok(if has_model { 0 } else { count })
+        let models = crate::models_catalog::list_models(&app)?;
+        let vad = db.default_vad_model()?;
+        let has_vad = vad.is_none_or(|id| {
+            models
+                .iter()
+                .any(|model| model.id == id && model.roles.iter().any(|role| role == "vad"))
+        });
+        let has_model = models.iter().any(|model| {
+            model.roles.iter().any(|role| role == "asr")
+                && preferred.as_ref().is_none_or(|id| id == &model.id)
+        });
+        Ok(if has_model && has_vad { 0 } else { count })
     })()
     .map_err(|error| {
         CommandError::from_error(ErrorCode::Storage, "automatic_model_blocked_count", error)

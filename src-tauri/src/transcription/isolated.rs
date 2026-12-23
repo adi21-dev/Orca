@@ -33,7 +33,9 @@ pub(super) struct WorkerRequest {
     pub sources: HashMap<String, PathBuf>,
     pub asr: ResolvedModel,
     pub diarizer: Option<ResolvedModel>,
+    pub vad: Option<ResolvedModel>,
     pub num_speakers: Option<u32>,
+    pub model_revision: Option<super::retranscribe::ModelRevision>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -260,7 +262,9 @@ fn worker_main() -> Result<()> {
             &request.sources,
             &request.asr,
             request.diarizer.as_ref(),
+            request.vad.as_ref(),
             request.num_speakers,
+            request.model_revision.as_ref(),
             &token,
         )
     }))

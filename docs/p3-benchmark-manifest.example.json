@@ -1,0 +1,14 @@
+{
+  "model": {
+    "path": "weights.gguf",
+    "sha256": "replace with the trusted digest of the local model"
+  },
+  "model_license": "Record the exact model release, source and license.",
+  "audio": {
+    "path": "fixture.wav",
+    "sha256": "replace with the digest of the authorized recording"
+  },
+  "provenance": "Record the clip's origin and permission for benchmarking.",
+  "language": "en",
+  "reference": "Please review the meeting notes before Friday."
+}

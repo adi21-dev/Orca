@@ -44,6 +44,8 @@ vi.mock("./api/recorder", () => ({
   getMeetingJobs: vi.fn().mockResolvedValue([]),
   pauseProcessingJob: vi.fn().mockResolvedValue(true),
   resumeProcessingJob: vi.fn().mockResolvedValue(true),
+  getDefaultVadModel: vi.fn().mockResolvedValue(null),
+  setDefaultVadModel: vi.fn().mockResolvedValue(undefined),
   getDefaultFinalModel: vi.fn().mockResolvedValue(null),
   setDefaultFinalModel: vi.fn().mockResolvedValue(undefined),
   getAutomaticTranscription: vi.fn().mockResolvedValue(true),
@@ -522,6 +524,11 @@ describe("App", () => {
 
     fireEvent.click(await screen.findByText("Standup"));
     expect(await screen.findByText("Saved segment text")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Final" }));
+    expect(screen.getByText("No final transcript yet.")).toBeInTheDocument();
+    expect(screen.queryByText("Saved segment text")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Live Draft" }));
+    expect(screen.getByText("Saved segment text")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Rename speaker" }));
     fireEvent.change(screen.getByLabelText("Speaker name"), { target: { value: "Alice" } });
     fireEvent.click(screen.getByRole("button", { name: "Save name" }));

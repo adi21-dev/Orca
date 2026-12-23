@@ -30,7 +30,7 @@ export default function ProcessingQueue() {
   return <section className="orca-card" aria-label="Processing queue">
     <h2>Processing queue</h2>
     <p>Recent jobs across all meetings. Processing waits while a recording is active or the battery is low.</p>
-    {blockedCount !== null && blockedCount > 0 && <p role="status">{blockedCount} meeting{blockedCount === 1 ? " is" : "s are"} waiting for an automatic transcription model. Install a speech model or select an available default model in settings.</p>}
+    {blockedCount !== null && blockedCount > 0 && <p role="status">{blockedCount} meeting{blockedCount === 1 ? " is" : "s are"} waiting for an automatic transcription model. Check the default speech and speech detection models in settings.</p>}
     {blockedError && <p role="alert">Unable to check whether automatic transcriptions are waiting for a model.</p>}
     {error && <p role="alert">Unable to update the queue: {error}</p>}
     {jobs === null ? <p>Loading queue...</p> : jobs.length === 0 ? <p>No processing jobs yet.</p> : <ul>

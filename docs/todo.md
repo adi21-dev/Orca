@@ -2,7 +2,7 @@
 
 Complete V2 roadmap based on the [Product Requirements Document](./Product%20Requirements%20Document%20(PRD)%20v2.md). This is not an audit of the current implementation: unchecked items describe planned scope, not confirmed missing features.
 
-The prioritized implementation plan tracks P1 capture work in the [P1 capture plan](./p1-capture-plan.md) and P2 storage and background processing in the [P2 implementation plan](./p2-storage-processing-plan.md).
+The prioritized implementation plans cover [P1 capture](./p1-capture-plan.md), [P2 storage and background processing](./p2-storage-processing-plan.md) and [P3 model management and final transcription](./p3-models-final-transcription-plan.md).
 
 ## Implementation order
 

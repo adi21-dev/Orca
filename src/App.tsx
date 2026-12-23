@@ -109,6 +109,7 @@ function App() {
   const [selectedMeetingId, setSelectedMeetingId] = useState<string | null>(null);
   const selectedMeetingIdRef = useRef<string | null>(null);
   selectedMeetingIdRef.current = selectedMeetingId;
+  const [transcriptTab, setTranscriptTab] = useState<"live" | "final" | null>(null);
   const [transcriptDetail, setTranscriptDetail] = useState<TranscriptDetailDto | null>(null);
   const [isRetranscribeOpen, setIsRetranscribeOpen] = useState(false);
   const [retranscribeProgress, setRetranscribeProgress] =
@@ -283,6 +284,7 @@ function App() {
         refreshMeetings();
         if (selectedMeetingIdRef.current === progress.meeting_id) {
           setIsRetranscribeOpen(false);
+          setTranscriptTab("final");
           loadTranscript(progress.meeting_id, progress.version_id);
         }
       } else if (progress.phase === "failed") {
@@ -323,6 +325,9 @@ function App() {
     setEditingSegment(null);
     setSpeakerEdit(null);
     setSelectedMeetingId(meetingId);
+    setTranscriptDetail(null);
+    setTranscripts([]);
+    setTranscriptTab(null);
     setNotice(null);
     loadTranscript(meetingId);
   };
@@ -537,6 +542,22 @@ function App() {
     const minutes = Math.floor(totalSeconds / 60);
     const seconds = totalSeconds % 60;
     return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  };
+
+  const savedVersions = transcriptDetail?.meeting_id === selectedMeetingId ? transcriptDetail.versions : [];
+  const activeVersion = transcriptDetail?.meeting_id === selectedMeetingId ? transcriptDetail.selected_version : null;
+  const displayedTab = transcriptTab ?? (activeVersion?.kind === "live" ? "live" : "final");
+  const displayedVersions = savedVersions.filter(version => (version.kind === "live") === (displayedTab === "live"));
+  const showTranscript = isRecording || (activeVersion
+    ? (activeVersion.kind === "live") === (displayedTab === "live")
+    : transcriptTab === null);
+  const openTranscriptTab = (tab: "live" | "final") => {
+    setTranscriptTab(tab);
+    setEditingSegment(null);
+    setSpeakerEdit(null);
+    if (!selectedMeetingId || (activeVersion && (activeVersion.kind === "live") === (tab === "live"))) return;
+    const version = savedVersions.find(candidate => (candidate.kind === "live") === (tab === "live"));
+    if (version) loadTranscript(selectedMeetingId, version.id);
   };
 
   const activeTitle = isRecording
@@ -779,7 +800,7 @@ function App() {
             )}
             {selectedMeeting && !isRecording && <RecordingPlayer key={selectedMeeting.meeting_id} meeting={selectedMeeting} playerRef={playerRef} />}
             {selectedMeeting && !isRecording && <MeetingMarkers key={selectedMeeting.meeting_id} meetingId={selectedMeeting.meeting_id} onSeek={(timeMs) => playerRef.current?.seek(selectedMeeting.microphone_recording ? "microphone" : "system", timeMs)} />}
-            {selectedMeeting && !isRecording && transcriptDetail?.meeting_id === selectedMeetingId && <SpeakerOverview segments={transcriptDetail.segments} onSeek={(source, timeMs) => playerRef.current?.seek(source, timeMs)} />}
+            {selectedMeeting && !isRecording && transcriptDetail?.meeting_id === selectedMeetingId && showTranscript && <SpeakerOverview segments={transcriptDetail.segments} onSeek={(source, timeMs) => playerRef.current?.seek(source, timeMs)} />}
             <section className="orca-card" aria-label="Transcript workspace">
               <div className="orca-card-header">
                 <div className="orca-card-title-group">
@@ -792,16 +813,22 @@ function App() {
                 </div>
 
                 <div className="orca-card-controls">
-                  {!isRecording && transcriptDetail && transcriptDetail.versions.length > 0 && (
+                  {!isRecording && selectedMeetingId && (
+                    <div role="group" aria-label="Transcript view">
+                      <button type="button" className="orca-btn orca-btn-sm" aria-pressed={displayedTab === "live"} onClick={() => openTranscriptTab("live")}>Live Draft</button>
+                      <button type="button" className="orca-btn orca-btn-sm" aria-pressed={displayedTab === "final"} onClick={() => openTranscriptTab("final")}>Final</button>
+                    </div>
+                  )}
+                  {!isRecording && activeVersion && showTranscript && displayedVersions.length > 0 && (
                     <label htmlFor="transcript-version-select" className="orca-version-control">
                       <span>Version</span>
                       <select
                         id="transcript-version-select"
                         className="orca-select"
-                        value={transcriptDetail.selected_version?.id ?? ""}
+                        value={activeVersion.id}
                         onChange={(e) => handleSelectVersion(Number(e.target.value))}
                       >
-                        {transcriptDetail.versions.map((v) => (
+                        {displayedVersions.map((v) => (
                           <option key={v.id} value={v.id}>
                             [{v.kind}] {v.model_name ?? "unknown"}
                             {v.detected_speakers ? ` · ${v.detected_speakers} spk` : ""}
@@ -823,7 +850,7 @@ function App() {
                     </button>
                   )}
 
-                  {transcripts.length > 0 && !isRecording && (
+                  {showTranscript && transcripts.length > 0 && !isRecording && (
                     <>
                       <button
                         type="button"
@@ -854,12 +881,14 @@ function App() {
               </div>
 
               <div className="orca-transcript-body">
-                {transcripts.length === 0 ? (
+                {!showTranscript || transcripts.length === 0 ? (
                   <div className="orca-empty-state">
                     <div className="orca-empty-icon">
                       <IconWaveform size={24} />
                     </div>
-                    <p className="orca-empty-title">No transcript yet.</p>
+                    <p className="orca-empty-title">{!showTranscript
+                      ? displayedVersions.length > 0 ? "Loading transcript..." : displayedTab === "live" ? "No live draft was saved." : "No final transcript yet."
+                      : "No transcript yet."}</p>
                     <p className="orca-empty-desc">
                       {isRecording
                         ? "Listening for speech on your microphone and system audio..."

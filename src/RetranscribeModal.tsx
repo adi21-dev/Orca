@@ -50,6 +50,7 @@ export default function RetranscribeModal({
   const [jobsError, setJobsError] = useState(false);
   const [models, setModels] = useState<ModelInfoDto[] | null>(null);
   const [selectedAsrId, setSelectedAsrId] = useState("");
+  const [selectedVadId, setSelectedVadId] = useState("");
   const [selectedDiarizeId, setSelectedDiarizeId] = useState("");
   const [speakersValue, setSpeakersValue] = useState("auto");
   const [error, setError] = useState<string | null>(null);
@@ -135,6 +136,7 @@ export default function RetranscribeModal({
         diarization_model_id:
           requestedSpeakers === 1 || !selectedDiarizeId ? null : selectedDiarizeId,
         num_speakers: requestedSpeakers,
+        ...(selectedVadId ? { vad_model_id: selectedVadId } : {}),
       });
       onStarted(jobId);
     } catch (err) {
@@ -251,6 +253,16 @@ export default function RetranscribeModal({
                       </option>
                     ))
                   )}
+                </select>
+              </div>
+
+              <div className="orca-field">
+                <label htmlFor="retranscribe-vad" className="orca-label">Speech detection model</label>
+                <select id="retranscribe-vad" className="orca-select" value={selectedVadId}
+                  disabled={isRunning} onChange={event => setSelectedVadId(event.target.value)}>
+                  <option value="">Basic silence detection</option>
+                  {modelList.filter(model => model.roles.includes("vad")).map(model =>
+                    <option key={model.id} value={model.id}>{model.name}</option>)}
                 </select>
               </div>
 
