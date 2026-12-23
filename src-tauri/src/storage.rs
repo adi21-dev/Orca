@@ -53,6 +53,10 @@ impl Database {
         let legacy_path = data_root.join("orca.sqlite");
 
         if !database_path.exists() {
+            anyhow::ensure!(
+                crate::storage_settings::database_sidecars_absent(&database_path)?,
+                "database is missing but SQLite sidecars remain. Preserve them before recovery"
+            );
             let records = data_root.join("transcripts").join("meeting-records");
             if records.is_dir() {
                 let mut has_records = false;
@@ -818,6 +822,8 @@ impl Database {
             "DELETE FROM job_checkpoint_metadata WHERE job_id=?1",
             [job_id],
         )?;
+        #[cfg(test)]
+        crate::acceptance::interrupt("publishing");
         tx.commit()?;
         Ok(version_id)
     }

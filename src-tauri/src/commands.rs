@@ -979,6 +979,22 @@ pub(crate) async fn get_storage_usage(
 }
 
 #[tauri::command]
+pub(crate) async fn repair_recordings(
+    app: tauri::AppHandle,
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<usize, CommandError> {
+    let storage = storage.inner().clone();
+    let count = tauri::async_runtime::spawn_blocking(move || storage.repair_recordings())
+        .await
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "repair_recordings", error))?
+        .map_err(|error| {
+            CommandError::from_error(ErrorCode::Storage, "repair_recordings", error)
+        })?;
+    let _ = app.emit("recordings-recovered", ());
+    Ok(count)
+}
+
+#[tauri::command]
 pub(crate) async fn archive_database_files(
     storage: tauri::State<'_, StorageManager>,
 ) -> Result<String, CommandError> {

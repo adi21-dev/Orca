@@ -460,6 +460,16 @@ export async function checkDatabaseIntegrity(): Promise<boolean> {
 
 export interface RebuildReport { candidate_database: string | null; meetings: number; warnings: string[]; can_activate: boolean }
 
+export async function repairRecordings(): Promise<number> {
+  try {
+    const count: unknown = await invoke("repair_recordings");
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
+      throw new Error("Invalid recording repair response.");
+    }
+    return count;
+  } catch (error) { return rethrow(error); }
+}
+
 export async function archiveDatabaseFiles(): Promise<string> {
   try {
     const path: unknown = await invoke("archive_database_files");

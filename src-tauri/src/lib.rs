@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod acceptance;
 mod audio;
 mod commands;
 mod errors;
@@ -145,6 +147,7 @@ pub fn run() {
             commands::get_storage_usage,
             commands::rebuild_meeting_records,
             commands::activate_recovery,
+            commands::repair_recordings,
             commands::archive_database_files,
             list_meetings,
             meeting_jobs,

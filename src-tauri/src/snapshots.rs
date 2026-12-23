@@ -43,6 +43,8 @@ struct Payload {
     schema: u32,
     meeting_id: String,
     generation: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_inventory_sha256: Option<String>,
     tables: BTreeMap<String, Vec<Map<String, Value>>>,
 }
 
@@ -58,6 +60,8 @@ pub(crate) struct RebuildReport {
     pub meetings: usize,
     pub warnings: Vec<String>,
     pub can_activate: bool,
+    #[serde(skip)]
+    pub(crate) inventories: BTreeMap<String, String>,
 }
 
 fn read_record(entry: &std::fs::DirEntry) -> Result<Payload> {
@@ -158,6 +162,77 @@ fn restore_path(
     Ok(path)
 }
 
+#[derive(Deserialize)]
+struct NativeInventory {
+    parts: Vec<NativePart>,
+}
+
+#[derive(Deserialize)]
+struct NativePart {
+    file: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+fn inventory_hash(
+    paths: &crate::storage_settings::StoragePaths,
+    id: &str,
+) -> Result<Option<String>> {
+    let dir = crate::storage::meeting_recording_paths_at(&paths.recordings, id)?.directory;
+    let path = dir.join("native_inventory.json");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        path.canonicalize()?
+            .starts_with(paths.recordings.canonicalize()?)
+            && std::fs::symlink_metadata(&path)?.is_file(),
+        "invalid inventory path"
+    );
+    Ok(Some(crate::audio::codec::sha256_file(&path)?))
+}
+
+pub(crate) fn validate_inventory(
+    paths: &crate::storage_settings::StoragePaths,
+    id: &str,
+    expected: &str,
+) -> Result<()> {
+    let dir = crate::storage::meeting_recording_paths_at(&paths.recordings, id)?.directory;
+    let path = dir.join("native_inventory.json");
+    anyhow::ensure!(
+        dir.canonicalize()?
+            .starts_with(paths.recordings.canonicalize()?)
+            && std::fs::symlink_metadata(&path)?.is_file(),
+        "invalid native inventory"
+    );
+    let bytes = std::fs::read(path)?;
+    anyhow::ensure!(
+        format!("{:x}", Sha256::digest(&bytes)) == expected,
+        "native inventory changed"
+    );
+    let inventory: NativeInventory = serde_json::from_slice(&bytes)?;
+    for part in inventory.parts {
+        let name = Path::new(&part.file);
+        anyhow::ensure!(
+            name.file_name() == Some(name.as_os_str())
+                && part.file.ends_with(".wav")
+                && !part.file.contains(':'),
+            "invalid native WAV path"
+        );
+        let file = dir.join(name);
+        let meta = std::fs::symlink_metadata(&file)
+            .with_context(|| format!("missing {}", file.display()))?;
+        anyhow::ensure!(
+            meta.is_file()
+                && meta.len() == part.size_bytes
+                && crate::audio::codec::sha256_file(&file)? == part.sha256,
+            "native WAV checksum mismatch: {}",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_candidate_audio(
     connection: &Connection,
     paths: &crate::storage_settings::StoragePaths,
@@ -203,6 +278,7 @@ pub(crate) fn rebuild(paths: &crate::storage_settings::StoragePaths) -> Result<R
             meetings: 0,
             warnings: vec![format!("Recovery could not be completed: {error:#}")],
             can_activate: false,
+            inventories: BTreeMap::new(),
         }),
     }
 }
@@ -210,6 +286,7 @@ pub(crate) fn rebuild(paths: &crate::storage_settings::StoragePaths) -> Result<R
 fn rebuild_inner(paths: &crate::storage_settings::StoragePaths) -> Result<RebuildReport> {
     let directory = paths.transcripts.join("meeting-records");
     let mut records = Vec::new();
+    let mut inventories = BTreeMap::new();
     let mut warnings = Vec::new();
     for entry in std::fs::read_dir(&directory).context("no published meeting records found")? {
         let entry = entry?;
@@ -233,6 +310,7 @@ fn rebuild_inner(paths: &crate::storage_settings::StoragePaths) -> Result<Rebuil
             meetings: 0,
             warnings,
             can_activate: false,
+            inventories: BTreeMap::new(),
         });
     }
     let candidate_root = paths
@@ -296,6 +374,21 @@ fn rebuild_inner(paths: &crate::storage_settings::StoragePaths) -> Result<Rebuil
             meeting_rows[0].get("id").and_then(Value::as_str) == Some(payload.meeting_id.as_str()),
             "meeting identity mismatch"
         );
+        let id = &payload.meeting_id;
+        let check = (|| -> Result<()> {
+            let expected = match &payload.native_inventory_sha256 {
+                Some(hash) => Some(hash.clone()),
+                None => inventory_hash(paths, id)?,
+            };
+            if let Some(hash) = expected {
+                validate_inventory(paths, id, &hash)?;
+                inventories.insert(id.clone(), hash);
+            }
+            Ok(())
+        })();
+        if let Err(error) = check {
+            warnings.push(format!("Native recordings for {id}: {error:#}"));
+        }
         for table in ["projects", "tags"] {
             for row in payload
                 .tables
@@ -391,6 +484,7 @@ fn rebuild_inner(paths: &crate::storage_settings::StoragePaths) -> Result<Rebuil
         meetings,
         warnings,
         can_activate: false,
+        inventories,
     })
 }
 
@@ -481,10 +575,27 @@ pub(crate) fn publish_pending(
                 for record in records {
                     if let Some(Value::String(value)) = record.get_mut(column) {
                         let path = Path::new(value.as_str());
-                        if let Ok(relative) = path.strip_prefix(&paths.recordings) {
-                            *value = format!("recordings:{}", relative.to_string_lossy());
-                        } else if let Ok(relative) = path.strip_prefix(&paths.data_root) {
-                            *value = format!("data:{}", relative.to_string_lossy());
+                        // Repaired WAV paths may carry the Windows verbatim prefix
+                        // even when the configured root uses a drive letter.
+                        for (label, root) in [
+                            ("recordings", &paths.recordings),
+                            ("data", &paths.data_root),
+                        ] {
+                            let relative = path
+                                .strip_prefix(root)
+                                .ok()
+                                .map(Path::to_path_buf)
+                                .or_else(|| {
+                                    path.canonicalize()
+                                        .ok()?
+                                        .strip_prefix(root.canonicalize().ok()?)
+                                        .ok()
+                                        .map(Path::to_path_buf)
+                                });
+                            if let Some(relative) = relative {
+                                *value = format!("{label}:{}", relative.to_string_lossy());
+                                break;
+                            }
                         }
                     }
                 }
@@ -495,6 +606,7 @@ pub(crate) fn publish_pending(
             schema: 1,
             meeting_id: id.clone(),
             generation,
+            native_inventory_sha256: inventory_hash(paths, &id)?,
             tables,
         };
         let checksum = format!("{:x}", Sha256::digest(serde_json::to_vec(&payload)?));

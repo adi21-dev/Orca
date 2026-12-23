@@ -8,6 +8,7 @@ vi.mock("./api/recorder", () => ({
   rebuildMeetingRecords: vi.fn(),
   activateRecovery: vi.fn(),
   archiveDatabaseFiles: vi.fn(),
+  repairRecordings: vi.fn(),
   getStorageUsage: vi.fn(),
   checkStorageLocation: vi.fn(),
   confirmStorageMoveCleanup: vi.fn(),
@@ -42,6 +43,13 @@ describe("StorageSettingsPanel", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it("reports recovered files and retention of originals", async () => {
+    vi.mocked(recorder.repairRecordings).mockResolvedValue(2);
+    render(<StorageSettingsPanel disabled={false} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Repair recordings" }));
+    expect(await screen.findByText("Recovered 2 WAV files. Original files were kept.")).toBeInTheDocument();
   });
 
   it("reports a successful database integrity check", async () => {

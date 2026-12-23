@@ -5,6 +5,7 @@ import {
   rebuildMeetingRecords,
   activateRecovery,
   archiveDatabaseFiles,
+  repairRecordings,
   getStorageUsage,
   confirmStorageMoveCleanup,
   getStorageMigrationState,
@@ -116,6 +117,24 @@ export default function StorageSettingsPanel({ disabled }: Props) {
     finally { setIsBusy(false); }
   };
 
+  const handleRepair = async () => {
+    if (isBusy || disabled) return;
+    setIsBusy(true);
+    setError(null);
+    setMessage(null);
+    setRebuildReport(null);
+    try {
+      const count = await repairRecordings();
+      setMessage(count === 0
+        ? "No interrupted WAV files were recovered."
+        : `Recovered ${count} WAV file${count === 1 ? "" : "s"}. Original files were kept.`);
+    } catch (cause) {
+      setError(`Unable to repair recordings. ${String(cause)}`);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   const handleRebuild = async () => {
     setIsBusy(true); setError(null); setRebuildReport(null);
     try { setRebuildReport(await rebuildMeetingRecords()); }
@@ -140,7 +159,7 @@ export default function StorageSettingsPanel({ disabled }: Props) {
   const handleActivateRecovery = async () => {
     if (isBusy || !rebuildReport?.can_activate) return;
     const confirmation = rebuildReport.warnings.length > 0
-      ? "Activate the reviewed recovery copy? The original database is missing or unreadable, so its queue, checkpoints, and settings cannot be recovered. An unreadable original will be backed up; existing recordings and legacy files will be kept."
+      ? "Activate the reviewed recovery copy? The original database is missing or unreadable, so its queue, checkpoints, and settings cannot be recovered. Orca will archive the unreadable database and any SQLite sidecars. Unpublished changes may be missing. Recordings and legacy files will be kept."
       : "Activate the reviewed recovery copy? Orca will first create a verified backup of the current database.";
     if (!window.confirm(confirmation)) return;
     setIsBusy(true); setError(null); setMessage(null);
@@ -282,6 +301,9 @@ export default function StorageSettingsPanel({ disabled }: Props) {
           </div>
 
           <div className="orca-settings-group">
+            <h3>Recording repair</h3>
+            <p>Look for interrupted recordings and save recoverable WAV audio in separate files.</p>
+            <button type="button" className="orca-btn" onClick={() => void handleRepair()} disabled={disabled || isBusy}>Repair recordings</button>
             <h3>Database integrity</h3>
             <button type="button" className="orca-btn" onClick={() => void handleIntegrityCheck()} disabled={disabled || isBusy}>Check database</button>
             <button type="button" className="orca-btn" onClick={() => void handleArchive()} disabled={disabled || isBusy}>Archive database files</button>

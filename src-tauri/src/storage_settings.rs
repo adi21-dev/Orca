@@ -184,6 +184,7 @@ struct RecoveryTicket {
     candidate: PathBuf,
     checksum: String,
     original: RecoveryOriginal,
+    inventories: BTreeMap<String, String>,
 }
 
 enum RecoveryOriginal {
@@ -195,11 +196,14 @@ enum RecoveryOriginal {
     },
     Missing,
     Unreadable {
-        checksum: String,
+        files: BTreeMap<String, String>,
     },
 }
 
-fn database_sidecars_absent(path: &Path) -> Result<bool> {
+mod recovery_switch;
+use recovery_switch::{archive_original, database_inventory};
+
+pub(crate) fn database_sidecars_absent(path: &Path) -> Result<bool> {
     for candidate in [
         PathBuf::from(format!("{}-wal", path.display())),
         PathBuf::from(format!("{}-shm", path.display())),
@@ -212,6 +216,57 @@ fn database_sidecars_absent(path: &Path) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+#[derive(Serialize, Deserialize)]
+struct DatabaseArchiveManifest {
+    version: u32,
+    files: BTreeMap<String, String>,
+}
+
+fn verify_database_archive(archive: &Path) -> Result<DatabaseArchiveManifest> {
+    anyhow::ensure!(
+        fs::symlink_metadata(archive)?.is_dir()
+            && fs::symlink_metadata(archive.join("archive-manifest.json"))?.is_file(),
+        "invalid archive or manifest"
+    );
+    let manifest: DatabaseArchiveManifest =
+        serde_json::from_slice(&fs::read(archive.join("archive-manifest.json"))?)?;
+    anyhow::ensure!(
+        manifest.version == 1 && !manifest.files.is_empty(),
+        "unsupported or empty database archive"
+    );
+    for (name, checksum) in &manifest.files {
+        anyhow::ensure!(
+            [
+                "meetings.db",
+                "meetings.db-wal",
+                "meetings.db-shm",
+                "meetings.db-journal"
+            ]
+            .contains(&name.as_str()),
+            "invalid database archive entry"
+        );
+        let file = archive.join(name);
+        anyhow::ensure!(
+            fs::symlink_metadata(&file)?.file_type().is_file(),
+            "database archive entry is not a regular file"
+        );
+        anyhow::ensure!(
+            checksum_file(&file)? == *checksum,
+            "database archive checksum mismatch for {name}"
+        );
+    }
+    for entry in fs::read_dir(archive)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().context("invalid database archive filename")?;
+        anyhow::ensure!(
+            name == "archive-manifest.json" || manifest.files.contains_key(name),
+            "unexpected file in database archive"
+        );
+    }
+    Ok(manifest)
 }
 
 fn database_and_sidecars_absent(path: &Path) -> Result<bool> {
@@ -274,6 +329,10 @@ struct MigrationManifest {
     destination_root: PathBuf,
     mode: StorageMigrationMode,
     copied_files: BTreeMap<String, String>,
+    #[serde(default)]
+    relocated_records: BTreeMap<String, String>,
+    #[serde(default)]
+    temporary_id: String,
     verified: bool,
     switched: bool,
 }
@@ -290,6 +349,11 @@ impl StorageManager {
             serde_json::from_slice(&contents)
                 .with_context(|| format!("failed to parse {}", settings_path.display()))?
         } else {
+            anyhow::ensure!(
+                default_data_root.is_dir()
+                    || !config_dir.join("database-switch.json").try_exists()?,
+                "data root unavailable during recovery"
+            );
             fs::create_dir_all(default_data_root).with_context(|| {
                 format!(
                     "failed to create default data directory {}",
@@ -302,7 +366,7 @@ impl StorageManager {
                 models_root: None,
             }
         };
-        Ok(Self {
+        let manager = Self {
             settings_path,
             migration_path: config_dir.join(MIGRATION_FILE),
             lease_path: config_dir.join("storage-operation.lock"),
@@ -310,7 +374,17 @@ impl StorageManager {
             operation_lock: Arc::new(RwLock::new(())),
             active_recordings: Arc::new(AtomicUsize::new(0)),
             recovery_ticket: Arc::new(Mutex::new(None)),
-        })
+        };
+        if manager.switch_pending()? {
+            let _lease = manager.lock_storage(true)?;
+            manager.ensure_settings_current()?;
+            if manager.switch_pending()? {
+                manager
+                    .reconcile_switch(&manager.paths()?)
+                    .context("could not reconcile interrupted database recovery")?;
+            }
+        }
+        Ok(manager)
     }
 
     pub(crate) fn settings(&self) -> Result<StorageSettings> {
@@ -421,20 +495,19 @@ impl StorageManager {
                     }
                     _ => None,
                 }
-            } else if missing_only && !database_sidecars_absent(&paths.database)? {
-                report.warnings.push("Unverified database journal or WAL files are present. Preserve them with the original database; activation is disabled.".into());
-                None
             } else if missing_only && database_and_sidecars_absent(&paths.database)? {
                 Some(RecoveryOriginal::Missing)
-            } else if missing_only
-                && fs::symlink_metadata(&paths.database)
-                    .is_ok_and(|metadata| metadata.file_type().is_file())
-                && database_sidecars_absent(&paths.database)?
-                && original_database_unreadable(&paths.database)
-            {
-                Some(RecoveryOriginal::Unreadable {
-                    checksum: checksum_file(&paths.database)?,
-                })
+            } else if missing_only && recovery_switch::confirmed_corruption(&paths)? {
+                drop(watcher);
+                let files = database_inventory(&paths)?;
+                anyhow::ensure!(
+                    files.contains_key("meetings.db"),
+                    "original database disappeared"
+                );
+                if files.len() > 1 {
+                    report.warnings.push("SQLite journal or WAL files may contain unpublished changes. Activation preserves all original files in a verified archive but cannot restore those changes.".into());
+                }
+                Some(RecoveryOriginal::Unreadable { files })
             } else {
                 None
             };
@@ -445,11 +518,35 @@ impl StorageManager {
                     checksum: checksum_file(&candidate)?,
                     candidate,
                     original,
+                    inventories: std::mem::take(&mut report.inventories),
                 });
                 report.can_activate = true;
             }
         }
         Ok(report)
+    }
+
+    pub(crate) fn repair_recordings(&self) -> Result<usize> {
+        let _operation = self
+            .operation_lock
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("storage is busy"))?;
+        let _lease = self.storage_lease(true)?;
+        self.ensure_settings_current()?;
+        let paths = self.paths()?;
+        anyhow::ensure!(
+            paths.database.is_file() && paths.recordings.is_dir(),
+            "database or recordings folder unavailable"
+        );
+        anyhow::ensure!(
+            Database::check_file_integrity(&paths.database)?,
+            "database failed integrity check. Build a recovery copy first"
+        );
+        let db = Database::open(&paths.data_root)?;
+        crate::meetings::recover_abandoned(&paths, &db, crate::current_time_ms())?;
+        let count = crate::meetings::recover_recording_audio(&paths, &db)?;
+        crate::snapshots::publish_pending(&db, &paths)?;
+        Ok(count)
     }
 
     /// Preserve the original database and every SQLite sidecar byte-for-byte.
@@ -470,65 +567,7 @@ impl StorageManager {
             paths.data_root.is_dir(),
             "configured data root is unavailable"
         );
-        let names = [
-            "meetings.db",
-            "meetings.db-wal",
-            "meetings.db-shm",
-            "meetings.db-journal",
-        ];
-        let parent = paths
-            .database
-            .parent()
-            .context("database directory unavailable")?;
-        let mut files = Vec::new();
-        for name in names {
-            let path = parent.join(name);
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) => {
-                    anyhow::ensure!(
-                        metadata.file_type().is_file(),
-                        "database archive contains a non-regular file"
-                    );
-                    files.push((name, checksum_file(&path)?));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        anyhow::ensure!(!files.is_empty(), "no database or sidecar files were found");
-        let archive = paths
-            .backups
-            .join(format!("raw-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&archive)?;
-        for (name, checksum) in &files {
-            let source = parent.join(name);
-            let destination = archive.join(name);
-            let mut input = File::open(&source)?;
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&destination)?;
-            std::io::copy(&mut input, &mut output)?;
-            output.sync_all()?;
-            anyhow::ensure!(
-                checksum_file(&destination)? == *checksum && checksum_file(&source)? == *checksum,
-                "database files changed while creating the archive"
-            );
-        }
-        // A new sidecar appearing during the copy means the archive is incomplete.
-        for name in names {
-            let present = parent.join(name).exists();
-            anyhow::ensure!(
-                present == files.iter().any(|(saved, _)| *saved == name),
-                "database files changed while creating the archive"
-            );
-        }
-        for (name, checksum) in &files {
-            anyhow::ensure!(
-                checksum_file(&parent.join(name))? == *checksum,
-                "database files changed while creating the archive"
-            );
-        }
+        let archive = archive_original(&paths, &database_inventory(&paths)?)?;
         Ok(archive.to_string_lossy().into_owned())
     }
 
@@ -574,10 +613,9 @@ impl StorageManager {
                     == (database_checksum.clone(), wal_checksum.clone()),
                 "the original database files changed; rebuild the recovery copy"
             );
-        } else if let RecoveryOriginal::Unreadable { checksum } = &ticket.original {
+        } else if let RecoveryOriginal::Unreadable { files } = &ticket.original {
             anyhow::ensure!(
-                database_sidecars_absent(&ticket.paths.database)?
-                    && checksum_file(&ticket.paths.database)? == *checksum,
+                database_inventory(&ticket.paths)? == *files,
                 "unreadable database changed since recovery review"
             );
         } else {
@@ -608,6 +646,9 @@ impl StorageManager {
             })?;
         anyhow::ensure!(violations == 0, "recovery copy has invalid references");
         crate::snapshots::validate_candidate_audio(&candidate, &ticket.paths)?;
+        for (id, hash) in &ticket.inventories {
+            crate::snapshots::validate_inventory(&ticket.paths, id, hash)?;
+        }
         if matches!(
             &ticket.original,
             RecoveryOriginal::Missing | RecoveryOriginal::Unreadable { .. }
@@ -643,37 +684,14 @@ impl StorageManager {
                         atomic_install_new(&temporary, &ticket.paths.database)?;
                         Ok(None)
                     }
-                    RecoveryOriginal::Unreadable { checksum } => {
-                        anyhow::ensure!(
-                            database_sidecars_absent(&ticket.paths.database)?
-                                && checksum_file(&ticket.paths.database)? == *checksum,
-                            "unreadable database changed since recovery review"
-                        );
-                        fs::create_dir_all(&ticket.paths.backups)?;
-                        let backup_path = ticket
-                            .paths
-                            .backups
-                            .join(format!("u-{}.db", uuid::Uuid::new_v4().simple()));
-                        let mut source = File::open(&ticket.paths.database)?;
-                        let mut backup = OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&backup_path)?;
-                        std::io::copy(&mut source, &mut backup)?;
-                        backup.sync_all()?;
-                        drop(backup);
-                        drop(source);
-                        anyhow::ensure!(
-                            checksum_file(&backup_path)? == *checksum,
-                            "unreadable database backup failed verification"
-                        );
-                        anyhow::ensure!(
-                            database_sidecars_absent(&ticket.paths.database)?
-                                && checksum_file(&ticket.paths.database)? == *checksum,
-                            "unreadable database changed during backup"
-                        );
-                        atomic_replace(&temporary, &ticket.paths.database)?;
-                        Ok(Some(backup_path))
+                    RecoveryOriginal::Unreadable { files } => {
+                        let archive = archive_original(&ticket.paths, files)?;
+                        self.switch_unreadable(&ticket.paths, &archive, files, &temporary)?;
+                        Ok(Some(if files.len() == 1 {
+                            archive.join("meetings.db")
+                        } else {
+                            archive
+                        }))
                     }
                     RecoveryOriginal::Existing { .. } => unreachable!(),
                 }
@@ -784,6 +802,15 @@ impl StorageManager {
     }
 
     fn storage_lease(&self, exclusive: bool) -> Result<File> {
+        let lease = self.lock_storage(exclusive)?;
+        anyhow::ensure!(
+            !self.switch_pending()?,
+            "database recovery was interrupted. Restart Orca to reconcile the switch"
+        );
+        Ok(lease)
+    }
+
+    fn lock_storage(&self, exclusive: bool) -> Result<File> {
         use fs2::FileExt;
         let file = OpenOptions::new()
             .read(true)
@@ -847,6 +874,8 @@ impl StorageManager {
         if !self.migration_path.exists() {
             return Ok(None);
         }
+        let _lease = self.storage_lease(false)?;
+        self.ensure_settings_current()?;
         let mut manifest = self.read_manifest()?;
         if manifest.verified
             && !manifest.switched
@@ -963,7 +992,12 @@ impl StorageManager {
             self.new_manifest(source_root.clone(), destination_root.clone(), mode)?
         };
 
+        self.recovery_ticket
+            .lock()
+            .map_err(|_| anyhow::anyhow!("recovery state unavailable"))?
+            .take();
         let source_database = Database::open(&source_root)?;
+        crate::snapshots::publish_pending(&source_database, &current.resolved_paths())?;
         source_database.checkpoint()?;
         drop(source_database);
         // A previous attempt may have stopped after verification but before the
@@ -979,8 +1013,29 @@ impl StorageManager {
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect::<BTreeSet<_>>();
-        remove_temporary_files(&destination_root)?;
-        for destination_file in collect_files(&destination_root)? {
+        if manifest.temporary_id.is_empty() {
+            manifest.temporary_id = uuid::Uuid::new_v4().simple().to_string();
+            persist_json(&self.migration_path, &manifest)?;
+        }
+        anyhow::ensure!(
+            manifest.temporary_id.len() == 32
+                && manifest.temporary_id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid temporary migration identifier"
+        );
+        let temporary =
+            destination_root.join(format!(".orca-migrate-{}.tmp", manifest.temporary_id));
+        let entries = collect_files(&destination_root)?;
+        if temporary.try_exists()? {
+            anyhow::ensure!(
+                fs::symlink_metadata(&temporary)?.is_file(),
+                "invalid migration temporary file"
+            );
+            fs::remove_file(&temporary)?;
+        }
+        for destination_file in entries {
+            if destination_root.join(&destination_file) == temporary {
+                continue;
+            }
             let relative = destination_file.to_string_lossy().into_owned();
             if !source_files.contains(&relative) {
                 anyhow::bail!("destination contains files not present in the source");
@@ -1001,9 +1056,7 @@ impl StorageManager {
                 required_bytes = required_bytes.saturating_add(fs::metadata(source)?.len());
             }
         }
-        if available_space(&destination_root)? < required_bytes {
-            anyhow::bail!("destination does not have enough free space for this migration");
-        }
+        check_migration_space(available_space(&destination_root)?, required_bytes)?;
 
         if !manifest.verified {
             for (index, relative) in files.iter().enumerate() {
@@ -1017,7 +1070,7 @@ impl StorageManager {
                     && destination.is_file()
                     && checksum_file(&destination).ok().as_ref() == Some(&checksum);
                 if !already_copied {
-                    copy_file_verified(&source, &destination, &checksum)?;
+                    copy_file_verified(&source, &destination, &checksum, &temporary)?;
                     manifest
                         .copied_files
                         .insert(relative.to_string_lossy().into_owned(), checksum);
@@ -1044,7 +1097,35 @@ impl StorageManager {
             persist_json(&self.migration_path, &manifest)?;
         }
         let mut destination_database = Database::open(&destination_root)?;
-        destination_database.relocate_paths_under(&source_root, &destination_root)?;
+        // Windows canonical paths can have a verbatim prefix absent from saved paths.
+        destination_database.relocate_paths_under(&current.data_root, destination)?;
+        if current.data_root != source_root {
+            destination_database.relocate_paths_under(&source_root, destination)?;
+        }
+        let recordings_root =
+            rebase_storage_root(current.recordings_root.as_ref(), &source_root, destination)?;
+        let models_root =
+            rebase_storage_root(current.models_root.as_ref(), &source_root, destination)?;
+        let mut settings = current;
+        settings.data_root = destination.to_path_buf();
+        settings.recordings_root = recordings_root;
+        settings.models_root = models_root;
+        // Relocation fires recording update triggers. Publish before switching
+        // and pin the new checksums separately from the original source hashes.
+        crate::snapshots::publish_pending(&destination_database, &settings.resolved_paths())?;
+        manifest.relocated_records.clear();
+        for (relative, original) in &manifest.copied_files {
+            let path = Path::new(relative);
+            if path.parent() == Some(Path::new("transcripts/meeting-records"))
+                && path.extension().is_some_and(|ext| ext == "json")
+            {
+                let digest = checksum_file(&destination_root.join(path))?;
+                if digest != *original {
+                    manifest.relocated_records.insert(relative.clone(), digest);
+                }
+            }
+        }
+        persist_json(&self.migration_path, &manifest)?;
         destination_database.checkpoint()?;
         anyhow::ensure!(
             destination_database.integrity_check()?,
@@ -1058,14 +1139,6 @@ impl StorageManager {
             current_file: None,
             phase: StorageMigrationPhase::Switching,
         })?;
-        let recordings_root =
-            rebase_storage_root(current.recordings_root.as_ref(), &source_root, destination)?;
-        let models_root =
-            rebase_storage_root(current.models_root.as_ref(), &source_root, destination)?;
-        let mut settings = current;
-        settings.data_root = destination.to_path_buf();
-        settings.recordings_root = recordings_root;
-        settings.models_root = models_root;
         self.activate_data_root(settings)?;
         manifest.switched = true;
         persist_json(&self.migration_path, &manifest)?;
@@ -1091,6 +1164,10 @@ impl StorageManager {
             anyhow::bail!("active storage root no longer matches the verified destination");
         }
         if manifest.source_root.exists() {
+            anyhow::ensure!(
+                Database::check_file_integrity(&current_root.join("database/meetings.db"))?,
+                "destination database failed integrity check. Original files were kept"
+            );
             let config_dir = self
                 .settings_path
                 .parent()
@@ -1120,7 +1197,8 @@ impl StorageManager {
                 let destination = manifest.destination_root.join(relative);
                 if !destination.is_file()
                     || (Path::new(relative) != database_file
-                        && checksum_file(&destination)? != *checksum)
+                        && checksum_file(&destination)?
+                            != *manifest.relocated_records.get(relative).unwrap_or(checksum))
                 {
                     anyhow::bail!("destination verification failed; cleanup was not performed");
                 }
@@ -1155,6 +1233,8 @@ impl StorageManager {
             destination_root,
             mode,
             copied_files: BTreeMap::new(),
+            relocated_records: BTreeMap::new(),
+            temporary_id: uuid::Uuid::new_v4().simple().to_string(),
             verified: false,
             switched: false,
         };
@@ -1317,18 +1397,6 @@ fn collect_files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn remove_temporary_files(root: &Path) -> Result<()> {
-    for relative in collect_files(root)? {
-        if relative
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().ends_with(".orca-migrate-tmp"))
-        {
-            fs::remove_file(root.join(relative))?;
-        }
-    }
-    Ok(())
-}
-
 fn checksum_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -1343,36 +1411,15 @@ fn checksum_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn copy_file_verified(source: &Path, destination: &Path, checksum: &str) -> Result<()> {
-    let parent = destination
-        .parent()
-        .context("destination file has no parent directory")?;
-    fs::create_dir_all(parent)?;
-    let temporary = destination.with_file_name(format!(
-        "{}.orca-migrate-tmp",
-        destination
-            .file_name()
-            .context("destination file has no name")?
-            .to_string_lossy()
-    ));
-    let mut input = File::open(source)?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temporary)?;
-    std::io::copy(&mut input, &mut output)?;
-    output.sync_all()?;
-    drop(output);
-    if checksum_file(&temporary)? != checksum {
-        fs::remove_file(&temporary)?;
-        anyhow::bail!("copied file checksum did not match the source");
-    }
-    if destination.exists() {
-        fs::remove_file(destination)?;
-    }
-    fs::rename(&temporary, destination)?;
-    Ok(())
+fn copy_file_verified(
+    source: &Path,
+    destination: &Path,
+    checksum: &str,
+    temporary: &Path,
+) -> Result<()> {
+    fs::create_dir_all(destination.parent().context("destination has no parent")?)?;
+    recovery_switch::copy_verified(source, temporary, checksum)?;
+    atomic_replace(temporary, destination)
 }
 
 fn verify_manifest_files(
@@ -1387,6 +1434,14 @@ fn verify_manifest_files(
             anyhow::bail!("storage migration checksum verification failed");
         }
     }
+    Ok(())
+}
+
+fn check_migration_space(available: u64, required: u64) -> Result<()> {
+    anyhow::ensure!(
+        available >= required,
+        "destination does not have enough free space for this migration"
+    );
     Ok(())
 }
 
@@ -1506,6 +1561,12 @@ mod tests {
     }
 
     #[test]
+    fn insufficient_migration_space_is_rejected_before_copying() {
+        assert!(super::check_migration_space(99, 100).is_err());
+        assert!(super::check_migration_space(100, 100).is_ok());
+    }
+
+    #[test]
     fn archive_preserves_database_and_sidecars_without_removing_originals() {
         let config = test_directory("config");
         let data = test_directory("data");
@@ -1519,12 +1580,26 @@ mod tests {
             fs::write(data.join("database").join(name), contents).expect("fixture");
         }
         let archive = PathBuf::from(manager.archive_database_files().expect("archive"));
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(archive.join("archive-manifest.json")).expect("manifest"),
+        )
+        .expect("manifest JSON");
+        assert_eq!(manifest["version"], 1);
         for name in ["meetings.db", "meetings.db-wal", "meetings.db-shm"] {
             assert_eq!(
                 fs::read(archive.join(name)).expect("archived"),
                 fs::read(data.join("database").join(name)).expect("original")
             );
+            assert_eq!(
+                manifest["files"][name],
+                super::checksum_file(&archive.join(name)).expect("checksum")
+            );
         }
+        fs::write(archive.join("unexpected"), b"extra").expect("unexpected file");
+        assert!(super::verify_database_archive(&archive).is_err());
+        fs::remove_file(archive.join("unexpected")).expect("remove unexpected file");
+        fs::write(archive.join("meetings.db-wal"), b"tampered").expect("damage archive");
+        assert!(super::verify_database_archive(&archive).is_err());
         fs::remove_dir_all(config).expect("cleanup");
         fs::remove_dir_all(data).expect("cleanup");
     }
@@ -1773,7 +1848,7 @@ mod tests {
         let wal = PathBuf::from(format!("{}-wal", paths.database.display()));
         fs::write(&wal, b"unverified journal").expect("sidecar");
         let with_sidecar = manager.rebuild_from_records().expect("sidecar report");
-        assert!(!with_sidecar.can_activate);
+        assert!(with_sidecar.can_activate, "{:?}", with_sidecar.warnings);
         assert!(
             with_sidecar
                 .warnings
@@ -1781,6 +1856,8 @@ mod tests {
                 .any(|warning| warning.contains("journal or WAL"))
         );
         assert_eq!(fs::read(&wal).expect("sidecar"), b"unverified journal");
+        fs::write(&wal, b"changed after review").expect("change");
+        assert!(manager.activate_recovery().is_err());
         fs::remove_file(wal).expect("remove test sidecar");
         let shm = PathBuf::from(format!("{}-shm", paths.database.display()));
         if shm.exists() {
