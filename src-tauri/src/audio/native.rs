@@ -259,6 +259,58 @@ mod tests {
     use super::{NativeFormat, NativeWavWriter};
 
     #[test]
+    fn native_preparation_keeps_samples_across_rotations_and_rate_changes() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("orca-native-prep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        let first = root.join("first.wav");
+        let combined = root.join("combined.wav");
+        let format = NativeFormat {
+            channels: 1,
+            sample_rate: 48_000,
+            container_bits: 32,
+            valid_bits: 24,
+            block_align: 4,
+            channel_mask: 4,
+            is_float: false,
+        };
+        let bytes: Vec<u8> = (0..3000)
+            .flat_map(|i| (if i == 1536 { i32::MAX & !255 } else { 0 }).to_le_bytes())
+            .collect();
+        let mut whole = NativeWavWriter::create(&combined, format)?;
+        whole.write_frames(&bytes)?;
+        whole.finish()?;
+        let mut split = NativeWavWriter::create_with_limit(&first, format, 1536 * 4)?;
+        split.write_frames(&bytes)?;
+        let new_format = NativeFormat {
+            sample_rate: 16_000,
+            ..format
+        };
+        split.change_format(new_format)?;
+        split.write_frames(&(-(1_i32 << 30)).to_le_bytes())?;
+        split.finish()?;
+        let expected = super::super::codec::load_native_parts_16k(&[combined], || Ok(()))?;
+        let actual = super::super::codec::load_native_parts_16k(
+            &[
+                first,
+                root.join("first-part-0001.wav"),
+                root.join("first-part-0002.wav"),
+            ],
+            || Ok(()),
+        )?;
+        assert_eq!(actual.len(), 1001);
+        assert_eq!(&actual[..1000], expected);
+        assert_eq!(actual[1000], -0.5);
+        let peak = expected
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i);
+        assert_eq!(peak, Some(512), "the impulse should keep its timestamp");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn rotates_native_wav_at_frame_boundaries_without_losing_samples() {
         let root = std::env::temp_dir().join(format!("orca-native-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).expect("directory");

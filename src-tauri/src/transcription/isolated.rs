@@ -28,6 +28,7 @@ const CANCELLATION_GRACE: Duration = Duration::from_secs(5);
 #[derive(Serialize, Deserialize)]
 pub(super) struct WorkerRequest {
     pub data_root: PathBuf,
+    pub recordings_root: PathBuf,
     pub job_id: i64,
     pub meeting_id: String,
     pub sources: HashMap<String, PathBuf>,
@@ -257,6 +258,7 @@ fn worker_main() -> Result<()> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_job(
             &request.data_root,
+            &request.recordings_root,
             request.job_id,
             &request.meeting_id,
             &request.sources,

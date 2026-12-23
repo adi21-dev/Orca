@@ -175,7 +175,8 @@ pub(crate) fn start(
     let db = Database::open(&paths.data_root)?;
     let sources = db.get_recording_source_paths(&request.meeting_id)?;
     anyhow::ensure!(
-        sources.values().any(|path| path.is_file()),
+        sources.values().any(|path| path.is_file())
+            || super::audio_inputs::inventory_exists(&paths.recordings, &request.meeting_id)?,
         "no recording audio files found for this meeting"
     );
     let meeting_id = request.meeting_id.clone();
@@ -332,10 +333,6 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
         } = serde_json::from_str(&request_json)?;
         anyhow::ensure!(request.meeting_id == meeting_id, "job meeting mismatch");
         let sources = db.get_recording_source_paths(&meeting_id)?;
-        anyhow::ensure!(
-            sources.values().any(|path| path.is_file()),
-            "Recording audio is unavailable. Reconnect its storage drive or restore the audio, then retry."
-        );
         let asr = models_catalog::resolve_model_by_id(app, &request.asr_model_id)
             .context("Transcription model is unavailable. Restore or install the selected model, then retry; to use another model, start a new transcription.")?;
         let diarizer = request
@@ -354,6 +351,7 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
             )?;
         let work = super::isolated::WorkerRequest {
             data_root: paths.data_root.clone(),
+            recordings_root: paths.recordings.clone(),
             job_id,
             meeting_id: meeting_id.clone(),
             sources,
@@ -483,6 +481,7 @@ fn checkpointed_chunk(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_job(
     data_root: &std::path::Path,
+    recordings_root: &std::path::Path,
     job_id: i64,
     meeting_id: &str,
     source_paths: &HashMap<String, std::path::PathBuf>,
@@ -502,13 +501,22 @@ pub(super) fn run_job(
         revision.verify(asr_model_resolved, diarizer_model_resolved, vad_model)?;
     }
 
-    let current_identity = || -> Result<String> {
-        let base = recording_identity(
-            source_paths,
+    let check = || check_cancelled(cancel_token);
+    let discover =
+        || super::audio_inputs::AudioInputs::discover(recordings_root, meeting_id, source_paths);
+    let audio = discover()?;
+    let current_identity = |audio: &super::audio_inputs::AudioInputs| -> Result<String> {
+        let mut base = recording_identity(
+            &audio.playback_inputs(),
             asr_model_resolved,
             diarizer_model_resolved,
             num_speakers,
         )?;
+        let native = audio.verified_native_identity(check)?;
+        if !native.is_empty() {
+            base =
+                serde_json::json!({"base":base,"native_preparation":1,"parts":native}).to_string();
+        }
         match vad_model {
             None => Ok(base),
             Some(model) => Ok(serde_json::json!({
@@ -518,7 +526,7 @@ pub(super) fn run_job(
             .to_string()),
         }
     };
-    let identity = current_identity()?;
+    let identity = current_identity(&audio)?;
     let mut saved_metadata = db.checkpoint_metadata(job_id)?;
     if let Some((saved_identity, _)) = &saved_metadata {
         if saved_identity != &identity {
@@ -529,14 +537,12 @@ pub(super) fn run_job(
     check_cancelled(cancel_token)?;
     db.update_job_phase(job_id, "decoding_audio", 0.05)?;
 
-    let mic_pcm = match source_paths.get("microphone").filter(|p| p.is_file()) {
-        Some(path) => Some(codec::load_audio_pcm_16k(path)?),
-        None => None,
-    };
-    let sys_pcm = match source_paths.get("system").filter(|p| p.is_file()) {
-        Some(path) => Some(codec::load_audio_pcm_16k(path)?),
-        None => None,
-    };
+    let mic_pcm = audio.load("microphone", check)?;
+    let sys_pcm = audio.load("system", check)?;
+    anyhow::ensure!(
+        mic_pcm.is_some() || sys_pcm.is_some(),
+        "Recording audio is unavailable. Reconnect its storage drive or restore the audio, then retry."
+    );
 
     check_cancelled(cancel_token)?;
 
@@ -725,7 +731,7 @@ pub(super) fn run_job(
 
     check_cancelled(cancel_token)?;
     anyhow::ensure!(
-        current_identity()? == identity,
+        current_identity(&discover()?)? == identity,
         "Recording or model changed during processing; start a new job"
     );
     if let Some(revision) = model_revision {
@@ -734,6 +740,9 @@ pub(super) fn run_job(
     db.update_job_phase(job_id, "saving", 0.95)?;
     let settings_json = serde_json::json!({
         "backend": backend,
+        "engine": "transcribe-cpp 0.5.1",
+        "audio_sample_rate_hz": SAMPLE_RATE,
+        "audio_inputs": audio.provenance(),
         "vad_model_id": vad_model.map(|model| model.info.id.as_str()),
         "asr_model_id": asr_model_resolved.info.id,
         "diarization_model_id": diarizer_model_resolved.map(|m| m.info.id.as_str()),

@@ -1,3 +1,4 @@
+mod audio_inputs;
 mod benchmark;
 mod engine;
 pub(crate) use benchmark::run as run_benchmark;

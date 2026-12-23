@@ -12,7 +12,7 @@ use rubato::{
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
 
@@ -30,6 +30,14 @@ pub(crate) struct CompressedAudioInfo {
 
 /// Detect unfinished or truncated files written by the recording pipeline.
 pub(crate) fn wav_needs_recovery(path: &Path) -> Result<bool> {
+    if !riff_length_matches(path)? {
+        return Ok(true);
+    }
+    let reader = WavReader::open(path)?;
+    Ok(reader.duration() == 0)
+}
+
+fn riff_length_matches(path: &Path) -> Result<bool> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     let mut header = [0u8; 12];
@@ -39,11 +47,7 @@ pub(crate) fn wav_needs_recovery(path: &Path) -> Result<bool> {
         "invalid WAV header"
     );
     let declared = u32::from_le_bytes(header[4..8].try_into()?) as u64 + 8;
-    if len != declared {
-        return Ok(true);
-    }
-    let reader = WavReader::open(path)?;
-    Ok(reader.duration() == 0)
+    Ok(len == declared)
 }
 
 /// Recover a copy of an unfinished PCM or IEEE float WAV with a stale data chunk length.
@@ -130,11 +134,19 @@ pub(crate) fn recover_interrupted_wav(source: &Path, destination: &Path) -> Resu
 
 /// Computes the hex-encoded SHA-256 checksum of a file on disk.
 pub(crate) fn sha256_file(path: &Path) -> Result<String> {
+    sha256_file_with_check(path, || Ok(()))
+}
+
+pub(crate) fn sha256_file_with_check(
+    path: &Path,
+    check: impl Fn() -> Result<()>,
+) -> Result<String> {
     let mut file = File::open(path)
         .with_context(|| format!("failed to open {} for hashing", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
+        check()?;
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
@@ -373,6 +385,158 @@ fn resample_to_16k(input: &[f32], source_rate: u32) -> Result<Vec<f32>> {
         }
         let processed = resampler.process(&[buf], None)?;
         output.extend_from_slice(&processed[0]);
+    }
+    Ok(output)
+}
+
+struct NativePcm(f32);
+
+impl hound::Sample for NativePcm {
+    fn read<R: Read>(
+        reader: &mut R,
+        format: SampleFormat,
+        bytes: u16,
+        _valid_bits: u16,
+    ) -> hound::Result<Self> {
+        // WAVEFORMATEXTENSIBLE puts valid integer bits at the high end of the container.
+        let bits = bytes * 8;
+        let raw = <i32 as hound::Sample>::read(reader, format, bytes, bits)?;
+        Ok(Self(raw as f32 / 2_f32.powi(i32::from(bits) - 1)))
+    }
+
+    fn write<W: Write>(self, _: &mut W, _: u16) -> hound::Result<()> {
+        Err(hound::Error::Unsupported)
+    }
+
+    fn write_padded<W: Write>(self, _: &mut W, _: u16, _: u16) -> hound::Result<()> {
+        Err(hound::Error::Unsupported)
+    }
+
+    fn as_i16(self) -> i16 {
+        (self.0 * 32_768.0) as i16
+    }
+}
+
+/// Decode native parts in order, sharing resampler state through file rotation.
+pub(crate) fn load_native_parts_16k(
+    paths: &[PathBuf],
+    check_cancelled: impl Fn() -> Result<()>,
+) -> Result<Vec<f32>> {
+    use rubato::FftFixedIn;
+    const BLOCK: usize = 1024;
+    let mut output = Vec::new();
+    let mut input = Vec::with_capacity(BLOCK);
+    let mut resampler: Option<FftFixedIn<f32>> = None;
+    let mut rate = 0;
+    let mut frames = 0_u64;
+    let mut group_start = 0;
+    let mut duration_samples = 0.0_f64;
+
+    fn flush(
+        state: &mut FftFixedIn<f32>,
+        input: &mut Vec<f32>,
+        output: &mut Vec<f32>,
+        group_start: usize,
+        target_len: usize,
+    ) -> Result<()> {
+        let delay = state.output_delay();
+        let required = group_start + delay + target_len;
+        while output.len() < required {
+            input.resize(BLOCK, 0.0);
+            output.extend_from_slice(&state.process(&[input.as_slice()], None)?[0]);
+            input.clear();
+        }
+        output.drain(group_start..group_start + delay);
+        output.truncate(group_start + target_len);
+        Ok(())
+    }
+
+    for path in paths {
+        check_cancelled()?;
+        anyhow::ensure!(
+            riff_length_matches(path)?,
+            "native WAV has an incomplete RIFF length: {}",
+            path.display()
+        );
+        let mut reader = WavReader::open(path)
+            .with_context(|| format!("opening native WAV {}", path.display()))?;
+        let spec = reader.spec();
+        anyhow::ensure!(
+            spec.channels > 0 && (4_000..=768_000).contains(&spec.sample_rate),
+            "invalid native WAV format"
+        );
+        if spec.sample_rate != rate {
+            if let Some(state) = &mut resampler {
+                duration_samples += frames as f64 * 16_000.0 / f64::from(rate);
+                flush(
+                    state,
+                    &mut input,
+                    &mut output,
+                    group_start,
+                    duration_samples.round() as usize - group_start,
+                )?;
+            } else {
+                duration_samples += frames as f64;
+            }
+            rate = spec.sample_rate;
+            frames = 0;
+            group_start = output.len();
+            resampler = if rate == TARGET_SAMPLE_RATE_HZ {
+                None
+            } else {
+                Some(FftFixedIn::new(
+                    rate as usize,
+                    TARGET_SAMPLE_RATE_HZ as usize,
+                    BLOCK,
+                    2,
+                    1,
+                )?)
+            };
+        }
+
+        let mut reader_samples: Box<dyn Iterator<Item = hound::Result<f32>> + '_> =
+            match spec.sample_format {
+                SampleFormat::Float => Box::new(reader.samples::<f32>()),
+                SampleFormat::Int => Box::new(
+                    reader
+                        .samples::<NativePcm>()
+                        .map(|sample| sample.map(|v| v.0)),
+                ),
+            };
+        while let Some(first) = reader_samples.next() {
+            if frames.is_multiple_of(BLOCK as u64) {
+                check_cancelled()?;
+            }
+            let mut sum = first?;
+            for _ in 1..spec.channels {
+                sum += reader_samples
+                    .next()
+                    .context("incomplete native audio frame")??;
+            }
+            let value = sum / f32::from(spec.channels);
+            anyhow::ensure!(value.is_finite(), "non-finite native WAV sample");
+            let value = value.clamp(-1.0, 1.0);
+            frames += 1;
+            if let Some(state) = &mut resampler {
+                input.push(value);
+                if input.len() == BLOCK {
+                    output.extend_from_slice(&state.process(&[input.as_slice()], None)?[0]);
+                    input.clear();
+                }
+            } else {
+                output.push(value);
+            }
+        }
+    }
+    if let Some(state) = &mut resampler {
+        duration_samples += frames as f64 * 16_000.0 / f64::from(rate);
+        flush(
+            state,
+            &mut input,
+            &mut output,
+            group_start,
+            duration_samples.round() as usize - group_start,
+        )?;
     }
     Ok(output)
 }

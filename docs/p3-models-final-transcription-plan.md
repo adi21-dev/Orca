@@ -1,6 +1,6 @@
 # P3 implementation plan for model management and final transcription
 
-**Status — in progress.** The CPU benchmark and first smoke result, batch recognition adapter, queued model digests, optional VAD with resumable speech regions, and separate transcript views are implemented. Verified distribution, native multipart preparation, richer timing and provenance, benchmarked presets and end-to-end acceptance remain open. [CPU benchmark protocol and result](./p3-benchmark.md)
+**Status — in progress.** The CPU benchmark and first smoke result, batch recognition adapter, queued model digests, optional VAD with resumable speech regions, and separate transcript views are implemented. Final jobs now prefer verified native WAV inventories and decode numbered parts in order. They share resampler state across rotations and record which sources used native originals or saved playback. Native input decoding is bounded, while ASR and VAD still hold prepared PCM in memory. Verified distribution, bounded end-to-end processing for long recordings, richer transcript timing, benchmarked presets and end-to-end acceptance remain open. [CPU benchmark protocol and result](./p3-benchmark.md)
 
 Baseline commit `9bf51ae`. This phase completes the final transcription portion of [roadmap M3](./todo.md#phase-3--build-final-transcription-and-background-jobs-m3) using the [P2 storage and queue contract](./p2-storage-processing-plan.md). It covers [PRD](./Product%20Requirements%20Document%20(PRD)%20v2.md) FR-T6a through FR-T17, V2-02 and the transcription portion of V2-15.
 
