@@ -1,7 +1,9 @@
+import { useJobEta } from "./jobEta";
 import { useCallback, useEffect, useState } from "react";
 import { cancelRetranscription, getAutomaticModelBlockedCount, getProcessingQueue, pauseProcessingJob, resumeProcessingJob, retryRetranscription, type QueueJob } from "./api/recorder";
 
 export default function ProcessingQueue() {
+  const { observe, eta } = useJobEta();
   const [jobs, setJobs] = useState<QueueJob[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<number | null>(null);
@@ -9,11 +11,11 @@ export default function ProcessingQueue() {
   const [blockedError, setBlockedError] = useState(false);
   const refresh = useCallback(async () => {
     const [queue, blockers] = await Promise.allSettled([getProcessingQueue(), getAutomaticModelBlockedCount()]);
-    if (queue.status === "fulfilled") { setJobs(queue.value); setError(null); }
+    if (queue.status === "fulfilled") { observe(queue.value); setJobs(queue.value); setError(null); }
     else setError(String(queue.reason));
     if (blockers.status === "fulfilled") { setBlockedCount(blockers.value); setBlockedError(false); }
     else setBlockedError(true);
-  }, []);
+  }, [observe]);
   useEffect(() => {
     void refresh();
     const timer = window.setInterval(() => void refresh(), 3000);
@@ -33,7 +35,8 @@ export default function ProcessingQueue() {
     {error && <p role="alert">Unable to update the queue: {error}</p>}
     {jobs === null ? <p>Loading queue...</p> : jobs.length === 0 ? <p>No processing jobs yet.</p> : <ul>
       {jobs.map((job) => <li key={job.id}>
-        <strong>{job.meeting_title}</strong> — {job.status} {job.phase !== job.status && `(${job.phase === "waiting_for_power" ? "waiting for power" : job.phase === "waiting_for_idle" ? "waiting for idle" : job.phase})`} · {Math.round(job.progress * 100)}%
+        <strong>{job.meeting_title}</strong> — {job.status} {job.phase !== job.status && `(${job.phase === "waiting_for_power" ? "connect to power to continue" : job.phase === "waiting_for_idle" ? "waiting for five minutes without keyboard or mouse activity" : job.phase})`} · {Math.round(job.progress * 100)}%
+        {job.status === "running" && eta(job.id)}
         {job.position !== null && ` · queue position ${job.position}`}
         {job.error && <span> — {job.error}</span>}
         {["queued", "running", "interrupted"].includes(job.status) && <button type="button" disabled={pending !== null} onClick={() => void act(job, () => pauseProcessingJob(job.meeting_id, job.id))}>Pause</button>}

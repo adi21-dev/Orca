@@ -1,3 +1,4 @@
+import { useJobEta } from "./jobEta";
 import { useEffect, useRef, useState } from "react";
 import {
   cancelRetranscription,
@@ -44,6 +45,7 @@ export default function RetranscribeModal({
   onStarted,
 }: RetranscribeModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const { observe, eta } = useJobEta();
   const [jobs, setJobs] = useState<MeetingJob[] | null>(null);
   const [jobsError, setJobsError] = useState(false);
   const [models, setModels] = useState<ModelInfoDto[] | null>(null);
@@ -95,12 +97,16 @@ export default function RetranscribeModal({
     if (!isOpen) return;
     let active = true;
     const refresh = () => getMeetingJobs(meetingId).then((result) => {
-      if (active) { setJobs(result); setJobsError(false); }
+      if (active) {
+        observe(result.map(([id, , status, progress]) => ({ id, status, progress })));
+        setJobs(result);
+        setJobsError(false);
+      }
     }).catch(() => { if (active) setJobsError(true); });
     void refresh();
     const timer = window.setInterval(() => void refresh(), 2000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [isOpen, meetingId, progress]);
+  }, [isOpen, meetingId, progress, observe]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -194,6 +200,7 @@ export default function RetranscribeModal({
               {jobsError ? <p>Unable to load processing history.</p> : jobs === null ? <p>Loading history...</p> : jobs.length === 0 ? <p>No processing jobs yet.</p> : <ul>
                 {jobs.map(([id, kind, status, fraction, jobError, canRetry, position]) => <li key={id}>
                   {kind} - {status} ({Math.round(fraction * 100)}%){position !== null && ` · queue position ${position}`}
+                  {status === "running" && eta(id)}
                   {status === "queued" && <span> (waits during recording or when battery is at 20% or less)</span>}
                   {jobError && <span> — {jobError}</span>}
                   {["queued", "running", "interrupted"].includes(status) && <button type="button" onClick={() => void pauseProcessingJob(meetingId, id).then(() => getMeetingJobs(meetingId)).then(setJobs).catch((cause) => setError(String(cause)))}>Pause</button>}
