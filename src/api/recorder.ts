@@ -304,6 +304,32 @@ export async function setDefaultFinalModel(modelId: string | null): Promise<void
   try { await invoke("set_default_final_model", { modelId }); } catch (error) { return rethrow(error); }
 }
 
+export type DownloadableModel = {
+  id: string;
+  name: string;
+  role: "asr" | "vad";
+  license: string;
+  size: number;
+  url: string;
+  file_name: string;
+};
+
+export function listDownloadableModels(): Promise<DownloadableModel[]> {
+  return invoke("downloadable_models");
+}
+
+export function downloadModel(id: string): Promise<boolean> {
+  return invoke("download_model", { id });
+}
+
+export function pauseModelDownload(id: string): Promise<boolean> {
+  return invoke("pause_model_download", { id });
+}
+
+export function subscribeToModelDownloads(onProgress: (progress: { id: string; downloaded: number }) => void) {
+  return listen<{ id: string; downloaded: number }>("model-download-progress", (event) => onProgress(event.payload));
+}
+
 export async function getDefaultVadModel(): Promise<string | null> {
   try { const value: unknown = await invoke("get_default_vad_model"); if (value !== null && typeof value !== "string") throw new Error("Invalid model setting"); return value; }
   catch (error) { return rethrow(error); }

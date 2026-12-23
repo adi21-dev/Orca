@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { importModel, listModels, getDefaultFinalModel, setDefaultFinalModel, getDefaultVadModel, setDefaultVadModel, type ModelInfoDto } from "./api/recorder";
+import { downloadModel, listDownloadableModels, pauseModelDownload, subscribeToModelDownloads, type DownloadableModel } from "./api/recorder";
 
 export default function InstalledModels() {
   const [defaultModel, setDefaultModel] = useState<string | null>(null);
@@ -10,6 +11,27 @@ export default function InstalledModels() {
   const [importing, setImporting] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
+  const [catalog, setCatalog] = useState<DownloadableModel[]>([]);
+  const [download, setDownload] = useState<{ id: string; downloaded: number } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+    void listDownloadableModels().then((result) => {
+      if (active) setCatalog(result);
+    }).catch(() => {
+      if (active) setError("Unable to load the model download catalog.");
+    });
+    void subscribeToModelDownloads((progress) => {
+      if (active) setDownload(current => current?.id === progress.id ? progress : current);
+    }).then((cleanup) => {
+      if (active) unsubscribe = cleanup;
+      else cleanup();
+    }).catch(() => {
+      if (active) setError("Unable to display model download progress.");
+    });
+    return () => { active = false; unsubscribe?.(); };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -33,6 +55,24 @@ export default function InstalledModels() {
       setRevision((value) => value + 1);
     } catch (cause) { setError(`Unable to import model: ${String(cause)}`); }
     finally { setImporting(false); }
+  }
+
+  async function handleDownload(model: DownloadableModel) {
+    if (download) return;
+    setDownload({ id: model.id, downloaded: 0 });
+    setError(null);
+    setMessage(null);
+    try {
+      const installed = await downloadModel(model.id);
+      setMessage(installed
+        ? `${model.name} is verified and ready to use offline.`
+        : `${model.name} download paused. Use Download or resume to continue.`);
+      if (installed) setRevision(value => value + 1);
+    } catch (cause) {
+      setError(`Unable to download ${model.name}. ${String(cause)}`);
+    } finally {
+      setDownload(null);
+    }
   }
 
   return <section className="orca-card orca-installed-models" aria-label="Installed models">
@@ -62,6 +102,21 @@ export default function InstalledModels() {
       </select>
     </label>
     <button type="button" className="orca-btn orca-btn-sm" onClick={() => { setError(null); setModels(null); setRevision((value) => value + 1); }}>Refresh models</button>
+    {catalog.length > 0 && <div>
+      <h3>Available downloads</h3>
+      <ul>
+        {catalog.map(model => <li key={model.id}>
+          <strong>{model.name}</strong> · {model.role === "vad" ? "Speech detection" : "Transcription"} · {(model.size / (1024 * 1024)).toFixed(1)} MB · {model.license}
+          {models?.some(installed => installed.file_name === model.file_name) ? <span> · Installed</span>
+            : download?.id === model.id ? <>
+              <progress aria-label={`Downloading ${model.name}`} value={download.downloaded} max={model.size} />
+              <button type="button" className="orca-btn orca-btn-sm"
+                onClick={() => void pauseModelDownload(model.id).catch(cause => setError(String(cause)))}>Pause download</button>
+            </> : <button type="button" className="orca-btn orca-btn-sm" disabled={download !== null}
+              onClick={() => void handleDownload(model)}>Download or resume</button>}
+        </li>)}
+      </ul>
+    </div>}
     <form onSubmit={(event) => { event.preventDefault(); void handleImport(); }}>
       <label htmlFor="model-import-path">Path to a local GGUF model</label>
       <input id="model-import-path" className="orca-input" value={sourcePath} onChange={(event) => setSourcePath(event.target.value)} disabled={importing} />

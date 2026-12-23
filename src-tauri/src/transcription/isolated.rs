@@ -54,7 +54,7 @@ struct Outcome {
 
 /// Windows closes this handle if the parent dies, terminating the child before
 /// another application instance can reclaim its job.
-struct KillOnDrop(HANDLE);
+pub(crate) struct KillOnDrop(HANDLE);
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         // SAFETY: this object owns the non-null handle returned by CreateJobObjectW.
@@ -64,7 +64,7 @@ impl Drop for KillOnDrop {
     }
 }
 
-fn attach_job(child: &Child) -> Result<KillOnDrop> {
+pub(crate) fn attach_job(child: &Child) -> Result<KillOnDrop> {
     // SAFETY: null attributes and name request an unnamed job with default security.
     let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     anyhow::ensure!(

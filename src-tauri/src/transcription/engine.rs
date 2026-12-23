@@ -57,7 +57,7 @@ impl Recognize for SpeechSession {
 
 pub(super) fn detect_speech(
     path: &Path,
-    sources: [Option<&[f32]>; 2],
+    sources: [Option<&mut super::audio_inputs::PreparedAudio>; 2],
     cancel: &CancelToken,
     max_samples: usize,
 ) -> anyhow::Result<[Vec<[usize; 2]>; 2]> {
@@ -74,21 +74,29 @@ pub(super) fn detect_speech(
     );
     let mut plans = [Vec::new(), Vec::new()];
     for (source, plan) in sources.into_iter().zip(&mut plans) {
-        let Some(samples) = source.filter(|samples| !samples.is_empty()) else {
-            continue;
-        };
+        let Some(source) = source else { continue };
+        const VAD_WINDOW: usize = 120 * 16_000;
         let mut session = model.vad_session()?;
         session.set_cancel_token(cancel);
-        let result = session.run(samples, &transcribe_cpp::VadOptions::default())?;
-        let mut end_of_previous = 0;
-        for region in result.segments {
-            let start = usize::try_from(region.start_sample)?.max(end_of_previous);
-            let end = usize::try_from(region.end_sample)?.min(samples.len());
-            if end <= start {
-                continue;
+        for offset in (0..source.len()).step_by(VAD_WINDOW) {
+            let samples = source.read(offset, (offset + VAD_WINDOW).min(source.len()))?;
+            let result = session.run(&samples, &transcribe_cpp::VadOptions::default())?;
+            let mut regions = Vec::new();
+            let mut end_of_previous = 0;
+            for region in result.segments {
+                let start = usize::try_from(region.start_sample)?.max(end_of_previous);
+                let end = usize::try_from(region.end_sample)?.min(samples.len());
+                if end <= start {
+                    continue;
+                }
+                split_region(&samples, start, end, max_samples, &mut regions);
+                end_of_previous = end;
             }
-            split_region(samples, start, end, max_samples, plan);
-            end_of_previous = end;
+            plan.extend(
+                regions
+                    .into_iter()
+                    .map(|[start, end]| [offset + start, offset + end]),
+            );
         }
     }
     Ok(plans)

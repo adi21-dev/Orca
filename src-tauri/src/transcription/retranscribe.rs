@@ -118,14 +118,15 @@ impl ModelRevision {
         diarizer: Option<&models_catalog::ResolvedModel>,
         vad: Option<&models_catalog::ResolvedModel>,
     ) -> Result<Self> {
+        let digest = |model: &models_catalog::ResolvedModel| -> Result<String> {
+            let hash = codec::sha256_file(&model.path)?;
+            crate::model_download::check_managed_digest(&model.path, &hash)?;
+            Ok(hash)
+        };
         Ok(Self {
-            asr: codec::sha256_file(&asr.path)?,
-            vad: vad
-                .map(|model| codec::sha256_file(&model.path))
-                .transpose()?,
-            diarizer: diarizer
-                .map(|model| codec::sha256_file(&model.path))
-                .transpose()?,
+            asr: digest(asr)?,
+            vad: vad.map(digest).transpose()?,
+            diarizer: diarizer.map(digest).transpose()?,
         })
     }
 
@@ -517,6 +518,7 @@ pub(super) fn run_job(
             base =
                 serde_json::json!({"base":base,"native_preparation":1,"parts":native}).to_string();
         }
+        let base = serde_json::json!({"base":base,"stream_preparation":1}).to_string();
         match vad_model {
             None => Ok(base),
             Some(model) => Ok(serde_json::json!({
@@ -537,8 +539,9 @@ pub(super) fn run_job(
     check_cancelled(cancel_token)?;
     db.update_job_phase(job_id, "decoding_audio", 0.05)?;
 
-    let mic_pcm = audio.load("microphone", check)?;
-    let sys_pcm = audio.load("system", check)?;
+    let scratch = data_root.join("database");
+    let mut mic_pcm = audio.prepare("microphone", &scratch, check)?;
+    let mut sys_pcm = audio.prepare("system", &scratch, check)?;
     anyhow::ensure!(
         mic_pcm.is_some() || sys_pcm.is_some(),
         "Recording audio is unavailable. Reconnect its storage drive or restore the audio, then retry."
@@ -567,10 +570,15 @@ pub(super) fn run_job(
         warnings = saved.warnings;
         speech_regions = saved.speech_regions;
     } else {
-        if let Some(sys_audio) = sys_pcm.as_deref() {
+        if let Some(sys_audio) = sys_pcm.as_mut() {
             if num_speakers == Some(1) {
                 detected_speakers = Some(1);
             } else if let Some(diarizer_resolved) = diarizer_model_resolved {
+                const MAX_DIARIZATION_SAMPLES: usize = SAMPLE_RATE * 60 * 10;
+                anyhow::ensure!(
+                    sys_audio.len() <= MAX_DIARIZATION_SAMPLES,
+                    "Orca's batch diarization is limited to 10 minutes. Start a new transcription without a speaker model to process this recording."
+                );
                 db.update_job_phase(job_id, "diarizing", 0.15)?;
 
                 let d_model = Model::load(&diarizer_resolved.path).with_context(|| {
@@ -597,7 +605,10 @@ pub(super) fn run_job(
 
                     let mut d_session = d_model.diarize_session()?;
                     d_session.set_cancel_token(cancel_token);
-                    let raw_turns = d_session.run(sys_audio, &DiarizeOptions::default())?;
+                    let raw_turns = d_session.run(
+                        &sys_audio.read(0, sys_audio.len())?,
+                        &DiarizeOptions::default(),
+                    )?;
                     check_cancelled(cancel_token)?;
 
                     let (normalized, count) = reconcile_speaker_count(raw_turns, num_speakers);
@@ -616,7 +627,7 @@ pub(super) fn run_job(
             db.update_job_phase(job_id, "detecting_speech", 0.25)?;
             Some(super::engine::detect_speech(
                 &model.path,
-                [mic_pcm.as_deref(), sys_pcm.as_deref()],
+                [mic_pcm.as_mut(), sys_pcm.as_mut()],
                 cancel_token,
                 CHUNK_SAMPLES,
             )?)
@@ -648,7 +659,7 @@ pub(super) fn run_job(
     let backend = asr_model.backend();
 
     let plans = speech_regions.unwrap_or_else(|| {
-        [mic_pcm.as_deref(), sys_pcm.as_deref()].map(|audio| {
+        [mic_pcm.as_mut(), sys_pcm.as_mut()].map(|audio| {
             let len = audio.map_or(0, |audio| audio.len());
             (0..len)
                 .step_by(CHUNK_SAMPLES)
@@ -666,18 +677,22 @@ pub(super) fn run_job(
         .collect();
 
     for ((source, audio), plan) in [
-        ("microphone", mic_pcm.as_deref()),
-        ("system", sys_pcm.as_deref()),
+        ("microphone", mic_pcm.as_mut()),
+        ("system", sys_pcm.as_mut()),
     ]
     .into_iter()
     .zip(plans)
     {
-        let audio = audio.unwrap_or_default();
+        let Some(audio) = audio else {
+            anyhow::ensure!(plan.is_empty(), "speech plan requires missing source audio");
+            continue;
+        };
         for (idx, [start, end]) in plan.into_iter().enumerate() {
             check_cancelled(cancel_token)?;
-            let chunk = audio
-                .get(start..end)
-                .context("speech plan is outside source audio")?;
+            anyhow::ensure!(
+                end >= start && end - start <= CHUNK_SAMPLES,
+                "speech region exceeds the supported length"
+            );
             let start_ms = start as u64 * 1000 / SAMPLE_RATE as u64;
             let end_ms = end as u64 * 1000 / SAMPLE_RATE as u64;
             let speaker_label = if source == "microphone" {
@@ -699,10 +714,11 @@ pub(super) fn run_job(
                 end_ms,
                 speaker_label,
                 || {
+                    let chunk = audio.read(start, end)?;
                     let text = if vad_model.is_some() {
-                        recognize_text(&mut session, chunk)?
+                        recognize_text(&mut session, &chunk)?
                     } else {
-                        transcribe_chunk(&mut session, chunk)?
+                        transcribe_chunk(&mut session, &chunk)?
                     };
                     check_cancelled(cancel_token)?;
                     Ok(text)

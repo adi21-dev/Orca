@@ -45,6 +45,8 @@ vi.mock("./api/recorder", () => ({
   pauseProcessingJob: vi.fn().mockResolvedValue(true),
   resumeProcessingJob: vi.fn().mockResolvedValue(true),
   getDefaultVadModel: vi.fn().mockResolvedValue(null),
+  listDownloadableModels: vi.fn().mockResolvedValue([]),
+  subscribeToModelDownloads: vi.fn().mockResolvedValue(() => undefined),
   setDefaultVadModel: vi.fn().mockResolvedValue(undefined),
   getDefaultFinalModel: vi.fn().mockResolvedValue(null),
   setDefaultFinalModel: vi.fn().mockResolvedValue(undefined),

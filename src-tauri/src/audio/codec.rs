@@ -417,42 +417,147 @@ impl hound::Sample for NativePcm {
     }
 }
 
-/// Decode native parts in order, sharing resampler state through file rotation.
+#[cfg(test)]
 pub(crate) fn load_native_parts_16k(
     paths: &[PathBuf],
-    check_cancelled: impl Fn() -> Result<()>,
+    check: impl Fn() -> Result<()>,
 ) -> Result<Vec<f32>> {
-    use rubato::FftFixedIn;
-    const BLOCK: usize = 1024;
-    let mut output = Vec::new();
-    let mut input = Vec::with_capacity(BLOCK);
-    let mut resampler: Option<FftFixedIn<f32>> = None;
-    let mut rate = 0;
-    let mut frames = 0_u64;
-    let mut group_start = 0;
-    let mut duration_samples = 0.0_f64;
+    let mut pcm = Vec::new();
+    stream_audio_16k(paths, check, |block| {
+        pcm.extend_from_slice(block);
+        Ok(())
+    })?;
+    Ok(pcm)
+}
 
-    fn flush(
-        state: &mut FftFixedIn<f32>,
-        input: &mut Vec<f32>,
-        output: &mut Vec<f32>,
-        group_start: usize,
-        target_len: usize,
-    ) -> Result<()> {
-        let delay = state.output_delay();
-        let required = group_start + delay + target_len;
-        while output.len() < required {
-            input.resize(BLOCK, 0.0);
-            output.extend_from_slice(&state.process(&[input.as_slice()], None)?[0]);
-            input.clear();
+const STREAM_BLOCK: usize = 1024;
+
+struct PcmStream<F> {
+    sink: F,
+    input: Vec<f32>,
+    state: Option<rubato::FftFixedIn<f32>>,
+    delay: usize,
+    rate: u32,
+    frames: usize,
+    written: usize,
+    previous_samples: f64,
+}
+
+impl<F: FnMut(&[f32]) -> Result<()>> PcmStream<F> {
+    fn change_rate(&mut self, rate: u32) -> Result<()> {
+        anyhow::ensure!(
+            (4_000..=768_000).contains(&rate),
+            "unsupported audio sample rate"
+        );
+        if self.rate == rate {
+            return Ok(());
         }
-        output.drain(group_start..group_start + delay);
-        output.truncate(group_start + target_len);
+        self.flush()?;
+        self.rate = rate;
+        self.frames = 0;
+        self.state = if rate == TARGET_SAMPLE_RATE_HZ {
+            None
+        } else {
+            Some(rubato::FftFixedIn::new(
+                rate as usize,
+                TARGET_SAMPLE_RATE_HZ as usize,
+                STREAM_BLOCK,
+                2,
+                1,
+            )?)
+        };
+        self.delay = self.state.as_ref().map_or(0, Resampler::output_delay);
         Ok(())
     }
 
+    fn target(&self) -> f64 {
+        self.previous_samples
+            + self.frames as f64 * f64::from(TARGET_SAMPLE_RATE_HZ) / f64::from(self.rate.max(1))
+    }
+
+    fn block(&mut self) -> Result<()> {
+        if let Some(state) = &mut self.state {
+            self.input.resize(STREAM_BLOCK, 0.0);
+            let channels = state.process(&[self.input.as_slice()], None)?;
+            let samples = &channels[0];
+            let drop_count = self.delay.min(samples.len());
+            self.delay -= drop_count;
+            let count = (self.target().round() as usize)
+                .saturating_sub(self.written)
+                .min(samples.len() - drop_count);
+            (self.sink)(&samples[drop_count..drop_count + count])?;
+            self.written += count;
+        } else {
+            (self.sink)(&self.input)?;
+            self.written += self.input.len();
+        }
+        self.input.clear();
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        let target = self.target();
+        while self.written < target.round() as usize {
+            self.block()?;
+        }
+        self.input.clear();
+        self.previous_samples = target;
+        Ok(())
+    }
+
+    fn push(&mut self, sample: f32) -> Result<()> {
+        self.frames += 1;
+        self.input.push(sample);
+        if self.input.len() == STREAM_BLOCK {
+            self.block()?;
+        }
+        Ok(())
+    }
+}
+
+/// Decode and resample incrementally. File rotations at the same rate share filter state.
+pub(crate) fn stream_audio_16k(
+    paths: &[PathBuf],
+    check: impl Fn() -> Result<()>,
+    sink: impl FnMut(&[f32]) -> Result<()>,
+) -> Result<()> {
+    let mut stream = PcmStream {
+        sink,
+        input: Vec::with_capacity(STREAM_BLOCK),
+        state: None,
+        delay: 0,
+        rate: 0,
+        frames: 0,
+        written: 0,
+        previous_samples: 0.0,
+    };
     for path in paths {
-        check_cancelled()?;
+        check()?;
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
+        {
+            let mut reader = FlacReader::open(path)?;
+            let info = reader.streaminfo();
+            anyhow::ensure!(
+                info.channels > 0 && (1..=32).contains(&info.bits_per_sample),
+                "invalid FLAC format"
+            );
+            stream.change_rate(info.sample_rate)?;
+            let scale = 2_f64.powi(info.bits_per_sample as i32 - 1);
+            let mut samples = reader.samples();
+            while let Some(first) = samples.next() {
+                if stream.frames.is_multiple_of(STREAM_BLOCK) {
+                    check()?;
+                }
+                let mut total = f64::from(first?);
+                for _ in 1..info.channels {
+                    total += f64::from(samples.next().context("incomplete FLAC frame")??);
+                }
+                stream.push((total / scale / f64::from(info.channels)).clamp(-1.0, 1.0) as f32)?;
+            }
+            continue;
+        }
         anyhow::ensure!(
             riff_length_matches(path)?,
             "native WAV has an incomplete RIFF length: {}",
@@ -465,35 +570,7 @@ pub(crate) fn load_native_parts_16k(
             spec.channels > 0 && (4_000..=768_000).contains(&spec.sample_rate),
             "invalid native WAV format"
         );
-        if spec.sample_rate != rate {
-            if let Some(state) = &mut resampler {
-                duration_samples += frames as f64 * 16_000.0 / f64::from(rate);
-                flush(
-                    state,
-                    &mut input,
-                    &mut output,
-                    group_start,
-                    duration_samples.round() as usize - group_start,
-                )?;
-            } else {
-                duration_samples += frames as f64;
-            }
-            rate = spec.sample_rate;
-            frames = 0;
-            group_start = output.len();
-            resampler = if rate == TARGET_SAMPLE_RATE_HZ {
-                None
-            } else {
-                Some(FftFixedIn::new(
-                    rate as usize,
-                    TARGET_SAMPLE_RATE_HZ as usize,
-                    BLOCK,
-                    2,
-                    1,
-                )?)
-            };
-        }
-
+        stream.change_rate(spec.sample_rate)?;
         let mut reader_samples: Box<dyn Iterator<Item = hound::Result<f32>> + '_> =
             match spec.sample_format {
                 SampleFormat::Float => Box::new(reader.samples::<f32>()),
@@ -504,8 +581,8 @@ pub(crate) fn load_native_parts_16k(
                 ),
             };
         while let Some(first) = reader_samples.next() {
-            if frames.is_multiple_of(BLOCK as u64) {
-                check_cancelled()?;
+            if stream.frames.is_multiple_of(STREAM_BLOCK) {
+                check()?;
             }
             let mut sum = first?;
             for _ in 1..spec.channels {
@@ -516,29 +593,10 @@ pub(crate) fn load_native_parts_16k(
             let value = sum / f32::from(spec.channels);
             anyhow::ensure!(value.is_finite(), "non-finite native WAV sample");
             let value = value.clamp(-1.0, 1.0);
-            frames += 1;
-            if let Some(state) = &mut resampler {
-                input.push(value);
-                if input.len() == BLOCK {
-                    output.extend_from_slice(&state.process(&[input.as_slice()], None)?[0]);
-                    input.clear();
-                }
-            } else {
-                output.push(value);
-            }
+            stream.push(value)?;
         }
     }
-    if let Some(state) = &mut resampler {
-        duration_samples += frames as f64 * 16_000.0 / f64::from(rate);
-        flush(
-            state,
-            &mut input,
-            &mut output,
-            group_start,
-            duration_samples.round() as usize - group_start,
-        )?;
-    }
-    Ok(output)
+    stream.flush()
 }
 
 #[cfg(test)]

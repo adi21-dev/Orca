@@ -10,6 +10,7 @@ mod commands;
 mod errors;
 mod hotkeys;
 mod meetings;
+mod model_download;
 mod models;
 mod models_catalog;
 mod pipeline;
@@ -57,6 +58,7 @@ pub fn run() {
     let _ = tracing_subscriber::fmt().with_target(true).try_init();
 
     let result = tauri::Builder::default()
+        .manage(model_download::Downloads::default())
         .manage(RecorderState::new())
         .manage(RetranscriptionManager::new())
         .setup(|app| {
@@ -174,6 +176,9 @@ pub fn run() {
             rename_meeting,
             list_models,
             import_model,
+            model_download::downloadable_models,
+            model_download::download_model,
+            model_download::pause_model_download,
             get_meeting_transcript,
             set_active_transcript_version,
             start_retranscription,

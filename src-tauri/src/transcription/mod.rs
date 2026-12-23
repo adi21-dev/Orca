@@ -6,4 +6,5 @@ mod isolated;
 pub(crate) mod retranscribe;
 mod worker;
 
+pub(crate) use isolated::attach_job;
 pub(crate) use worker::spawn;

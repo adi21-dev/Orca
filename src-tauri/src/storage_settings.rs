@@ -1471,7 +1471,7 @@ fn persist_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn atomic_install_new(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn atomic_install_new(source: &Path, destination: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
     let source = source.canonicalize()?;
@@ -1499,7 +1499,7 @@ fn atomic_install_new(source: &Path, destination: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn atomic_install_new(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn atomic_install_new(source: &Path, destination: &Path) -> Result<()> {
     fs::hard_link(source, destination).context("could not safely install the recovery database")?;
     fs::remove_file(source)?;
     Ok(())
