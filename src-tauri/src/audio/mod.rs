@@ -182,8 +182,6 @@ pub(crate) fn run_pipeline(
         storage_paths.data_root.clone(),
         live_version_id,
         rx,
-        paused.clone(),
-        running.clone(),
         transcription_failed.clone(),
         transcription_finished.clone(),
     );
@@ -311,7 +309,7 @@ pub(crate) fn run_pipeline(
         thread::sleep(Duration::from_millis(10));
     }
 
-    // The worker checks cancellation between inference jobs; bounded waiting avoids blocking forever.
+    // Live workers get three seconds to drain before their supervisors terminate them.
     let worker_result = if transcription_finished.load(Ordering::SeqCst) {
         transcribe_thread.join().map_err(|_| {
             tracing::error!("transcription thread panicked; partial WAV files preserved");

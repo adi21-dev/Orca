@@ -3,8 +3,12 @@ use super::options::TranscriptionSettings;
 use super::segmenter::{Event, SAMPLE_RATE, Segmenter};
 use crate::models::{AudioMessage, NewSegment, TranscriptEvent, TranscriptPartialEvent};
 use crate::storage::Database;
+use anyhow::{Context, Result};
 use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -16,7 +20,7 @@ use transcribe_cpp::{Stream, StreamText};
 /// start a new timeline, so sample counts never drift from wall-clock time.
 const MAX_TIMELINE_GAP_MS: u64 = 100;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum LaneEvent {
     Start { start_ms: u64 },
     Audio(Vec<f32>),
@@ -24,7 +28,6 @@ enum LaneEvent {
 }
 
 struct LaneChunk {
-    speaker: &'static str,
     time_ms: u64,
     samples: Vec<f32>,
 }
@@ -92,7 +95,6 @@ struct Feed {
     timeline: Option<Timeline>,
     pending: VecDeque<LaneEvent>,
     closed: bool,
-    speaker: &'static str,
 }
 
 impl Feed {
@@ -102,7 +104,6 @@ impl Feed {
             timeline: None,
             pending: VecDeque::new(),
             closed: false,
-            speaker: "",
         }
     }
 
@@ -116,7 +117,6 @@ impl Feed {
             }
             match self.rx.recv() {
                 Ok(chunk) => {
-                    self.speaker = chunk.speaker;
                     let timeline = self
                         .timeline
                         .get_or_insert_with(|| Timeline::new(chunk.time_ms));
@@ -157,7 +157,7 @@ fn finish_stream(stream: Option<Stream<'_>>) -> Option<String> {
 fn transcribe_utterance(
     session: &mut SpeechSession,
     streaming: bool,
-    feed: &mut Feed,
+    next: &mut impl FnMut() -> Result<Option<LaneEvent>>,
     on_partial: &mut dyn FnMut(&StreamText),
 ) -> anyhow::Result<Option<(u64, String)>> {
     let mut pcm = Vec::new();
@@ -174,8 +174,12 @@ fn transcribe_utterance(
             None
         };
         loop {
-            match feed.next_event() {
+            match next()? {
                 Some(LaneEvent::Audio(samples)) => {
+                    anyhow::ensure!(
+                        pcm.len() + samples.len() <= 16 * SAMPLE_RATE as usize,
+                        "live utterance exceeds limit"
+                    );
                     pcm.extend_from_slice(&samples);
                     let mut feed_error = None;
                     if let Some(active) = stream.as_mut() {
@@ -210,19 +214,15 @@ struct LaneContext {
     data_root: PathBuf,
     live_version_id: Option<i64>,
     failed: Arc<AtomicBool>,
+    draining: AtomicBool,
 }
 
-fn load_speech(app: &tauri::AppHandle, data_root: &Path) -> Option<(SpeechModel, SpeechSession)> {
-    let model_path = match crate::storage::resolve_live_model_path(app) {
-        Ok(path) => path,
-        Err(error) => {
-            tracing::error!(error = %error, "failed to resolve live transcription model");
-            return None;
-        }
-    };
-
+fn load_speech(
+    model_path: &Path,
+    settings: &TranscriptionSettings,
+) -> Option<(SpeechModel, SpeechSession)> {
     let model = (0..=crate::errors::MAX_SAFE_RETRIES).find_map(|attempt| {
-        match SpeechModel::load(&model_path, false) {
+        match SpeechModel::load(model_path, false) {
             Ok(model) => Some(model),
             Err(error)
                 if crate::errors::should_retry(crate::errors::RetryOperation::ModelLoading, attempt) =>
@@ -237,13 +237,7 @@ fn load_speech(app: &tauri::AppHandle, data_root: &Path) -> Option<(SpeechModel,
             }
         }
     })?;
-    tracing::info!("Whisper model loaded");
-
-    let settings = Database::open(data_root)
-        .ok()
-        .and_then(|database| database.transcription_settings().ok())
-        .unwrap_or_default();
-    let session = create_session(&model, &settings)?;
+    let session = create_session(&model, settings)?;
     Some((model, session))
 }
 
@@ -262,18 +256,6 @@ fn create_session(model: &SpeechModel, settings: &TranscriptionSettings) -> Opti
             None
         }
     })
-}
-
-fn emit_partial(app: &tauri::AppHandle, source: &str, start_ms: u64, text: &StreamText) {
-    let event = TranscriptPartialEvent {
-        start_ms,
-        source: source.to_string(),
-        committed: text.committed.clone(),
-        tentative: text.tentative.clone(),
-    };
-    if let Err(error) = app.emit("transcript-partial", event) {
-        tracing::warn!(error = ?error, "failed to emit partial transcript");
-    }
 }
 
 fn publish_utterance(
@@ -315,44 +297,182 @@ fn publish_utterance(
     }
 }
 
-/// Transcribes one audio source. Each lane owns its model so sources never block each other.
-fn run_lane(ctx: &LaneContext, source: &'static str, rx: mpsc::Receiver<LaneChunk>) {
-    let Some((model, mut session)) = load_speech(&ctx.app, &ctx.data_root) else {
-        ctx.failed.store(true, Ordering::SeqCst);
-        return;
-    };
-    let streaming = model.supports_streaming();
-    let database = Database::open(&ctx.data_root)
-        .inspect_err(|error| {
-            tracing::warn!(error = %error, "failed to open database for live transcript persistence");
-        })
-        .ok();
-    let mut feed = Feed::new(rx);
+pub(super) const LIVE_ARGUMENT: &str = "--orca-live-inference";
 
-    while let Some(LaneEvent::Start { start_ms }) = next_start(&mut feed) {
-        let speaker = feed.speaker;
-        let mut on_partial = |text: &StreamText| emit_partial(&ctx.app, source, start_ms, text);
-        match transcribe_utterance(&mut session, streaming, &mut feed, &mut on_partial) {
-            Ok(Some((end_ms, raw_text))) => publish_utterance(
-                ctx,
-                database.as_ref(),
-                source,
-                speaker,
-                (start_ms, end_ms),
-                &raw_text,
-            ),
-            Ok(None) => break,
-            Err(error) => {
-                tracing::error!(error = ?error, "live transcription failed; recording continues");
-                ctx.failed.store(true, Ordering::SeqCst);
-            }
-        }
-    }
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Reply {
+    Partial {
+        start_ms: u64,
+        committed: String,
+        tentative: String,
+    },
+    Final {
+        start_ms: u64,
+        end_ms: u64,
+        text: String,
+    },
+    Failed,
 }
 
-/// Skips stray events so each utterance starts at a `Start`.
-fn next_start(feed: &mut Feed) -> Option<LaneEvent> {
-    std::iter::from_fn(|| feed.next_event()).find(|event| matches!(event, LaneEvent::Start { .. }))
+fn send(out: &mut impl Write, message: &impl serde::Serialize) -> Result<()> {
+    let mut bytes = serde_json::to_vec(message)?;
+    bytes.push(b'\n');
+    out.write_all(&bytes)?;
+    Ok(())
+}
+
+// Bound each message before parsing. EOF closes the feed and releases the model.
+fn receive<T: serde::de::DeserializeOwned>(input: &mut impl BufRead) -> Result<Option<T>> {
+    use std::io::Read;
+    let mut line = Vec::new();
+    if input.take(1024 * 1024).read_until(b'\n', &mut line)? == 0 {
+        return Ok(None);
+    }
+    anyhow::ensure!(line.last() == Some(&b'\n'), "invalid live worker frame");
+    Ok(Some(serde_json::from_slice(&line)?))
+}
+
+pub(super) fn live_main() -> Result<()> {
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    let (path, settings): (PathBuf, TranscriptionSettings) =
+        receive(&mut input)?.context("no live settings")?;
+    let (model, mut session) = load_speech(&path, &settings).context("cannot load live model")?;
+    while let Some(event) = receive::<LaneEvent>(&mut input)? {
+        let LaneEvent::Start { start_ms } = event else {
+            continue;
+        };
+        let mut previous = String::new();
+        let mut partial = |text: &StreamText| {
+            let display = text.display();
+            if display != previous {
+                previous = display;
+                let _ = send(
+                    &mut output,
+                    &Reply::Partial {
+                        start_ms,
+                        committed: text.committed.clone(),
+                        tentative: text.tentative.clone(),
+                    },
+                );
+            }
+        };
+        let result = transcribe_utterance(
+            &mut session,
+            model.supports_streaming(),
+            &mut || receive(&mut input),
+            &mut partial,
+        );
+        match result {
+            Ok(Some((end_ms, text))) => send(
+                &mut output,
+                &Reply::Final {
+                    start_ms,
+                    end_ms,
+                    text,
+                },
+            )?,
+            Ok(None) => anyhow::bail!("unfinished live utterance"),
+            Err(_) => send(&mut output, &Reply::Failed)?,
+        }
+    }
+    Ok(())
+}
+
+fn run_lane(
+    ctx: &LaneContext,
+    source: &'static str,
+    speaker: &'static str,
+    rx: mpsc::Receiver<LaneChunk>,
+) -> Result<()> {
+    let path = crate::storage::resolve_live_model_path(&ctx.app)?;
+    let db = Database::open(&ctx.data_root).ok();
+    let settings = db
+        .as_ref()
+        .and_then(|db| db.transcription_settings().ok())
+        .unwrap_or_default();
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg(LIVE_ARGUMENT)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000)
+        .spawn()?;
+    let _job = super::isolated::attach_job(&child).inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+    })?;
+    let mut input = child.stdin.take().context("missing worker stdin")?;
+    let mut output = BufReader::new(child.stdout.take().context("missing worker stdout")?);
+    send(&mut input, &(path, settings))?;
+    // Neither pipe may block the supervisor. Closing stdin requests a clean
+    // flush. Both sources share a deadline shorter than capture's five seconds.
+    thread::scope(|scope| -> Result<()> {
+        let writer = scope.spawn(move || -> Result<()> {
+            let mut feed = Feed::new(rx);
+            while let Some(event) = feed.next_event() {
+                send(&mut input, &event)?;
+            }
+            Ok(())
+        });
+        let reader = scope.spawn(move || -> Result<()> {
+            while let Some(reply) = receive::<Reply>(&mut output)? {
+                match reply {
+                    Reply::Partial {
+                        start_ms,
+                        committed,
+                        tentative,
+                    } => {
+                        ctx.app.emit(
+                            "transcript-partial",
+                            TranscriptPartialEvent {
+                                start_ms,
+                                source: source.into(),
+                                committed,
+                                tentative,
+                            },
+                        )?;
+                    }
+                    Reply::Final {
+                        start_ms,
+                        end_ms,
+                        text,
+                    } => publish_utterance(
+                        ctx,
+                        db.as_ref(),
+                        source,
+                        speaker,
+                        (start_ms, end_ms),
+                        &text,
+                    ),
+                    Reply::Failed => ctx.failed.store(true, Ordering::Release),
+                }
+            }
+            Ok(())
+        });
+        let result = super::isolated::supervise(&mut child, Duration::from_secs(3), || {
+            Ok((
+                ctx.draining.load(Ordering::Acquire),
+                reader.is_finished() && !writer.is_finished(),
+            ))
+        });
+        if !result.as_ref().is_ok_and(|s| s.success()) {
+            ctx.failed.store(true, Ordering::Release);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        anyhow::ensure!(
+            result?.success(),
+            "live inference exited unexpectedly or timed out"
+        );
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("live input panicked"))??;
+        reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("live output panicked"))??;
+        Ok(())
+    })
 }
 
 // Eight 250 ms blocks per source. A slow model must never stall the other source
@@ -379,9 +499,14 @@ impl Lane {
     }
 }
 
-fn spawn_lane(ctx: Arc<LaneContext>, source: &'static str) -> Lane {
+fn spawn_lane(ctx: Arc<LaneContext>, source: &'static str, speaker: &'static str) -> Lane {
     let (sender, rx) = mpsc::sync_channel(LANE_CAPACITY);
-    let handle = thread::spawn(move || run_lane(&ctx, source, rx));
+    let handle = thread::spawn(move || {
+        if let Err(error) = run_lane(&ctx, source, speaker, rx) {
+            ctx.failed.store(true, Ordering::Release);
+            tracing::warn!(%error,source,"live inference unavailable");
+        }
+    });
     Lane {
         sender,
         handle,
@@ -396,8 +521,6 @@ pub(crate) fn spawn(
     data_root: PathBuf,
     live_version_id: Option<i64>,
     rx: mpsc::Receiver<AudioMessage>,
-    paused: Arc<AtomicBool>,
-    running: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
@@ -408,21 +531,13 @@ pub(crate) fn spawn(
             data_root,
             live_version_id,
             failed,
+            draining: AtomicBool::new(false),
         });
         let mut lanes: HashMap<&'static str, Lane> = HashMap::new();
 
-        loop {
-            while paused.load(Ordering::SeqCst) && running.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(50));
-            }
-
-            let message = match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(message) => message,
-                Err(mpsc::RecvTimeoutError::Timeout) if !running.load(Ordering::SeqCst) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            };
-
+        // Capture owns the sender. Drain through the final flush even after the
+        // recording flag changes. No PCM arrives while capture is paused.
+        while let Ok(message) = rx.recv() {
             match message {
                 AudioMessage::Chunk {
                     source,
@@ -435,15 +550,8 @@ pub(crate) fn spawn(
                     }
                     let lane = lanes
                         .entry(source)
-                        .or_insert_with(|| spawn_lane(ctx.clone(), source));
-                    if lane.offer(
-                        LaneChunk {
-                            speaker,
-                            time_ms,
-                            samples,
-                        },
-                        &ctx.failed,
-                    ) {
+                        .or_insert_with(|| spawn_lane(ctx.clone(), source, speaker));
+                    if lane.offer(LaneChunk { time_ms, samples }, &ctx.failed) {
                         let _ = ctx.app.emit("recording-device-notice", format!(
                             "Live preview lagging on {source}. Skipping preview audio to keep recording."
                         ));
@@ -456,6 +564,7 @@ pub(crate) fn spawn(
             }
         }
 
+        ctx.draining.store(true, Ordering::Release);
         let handles: Vec<_> = lanes.into_values().map(|lane| lane.handle).collect();
         for handle in handles {
             if handle.join().is_err() {
@@ -475,7 +584,6 @@ mod tests {
 
     fn chunk(time_ms: u64, samples: usize, value: f32) -> LaneChunk {
         LaneChunk {
-            speaker: "You",
             time_ms,
             samples: vec![value; samples],
         }
@@ -509,6 +617,24 @@ mod tests {
 
     fn drain(feed: &mut Feed) -> Vec<LaneEvent> {
         std::iter::from_fn(|| feed.next_event()).collect()
+    }
+
+    #[test]
+    fn live_protocol_rejects_truncated_and_oversized_frames() {
+        let event = LaneEvent::Audio(vec![0.5, -0.125]);
+        let mut bytes = Vec::new();
+        super::send(&mut bytes, &event).unwrap();
+        let mut input = bytes.as_slice();
+        assert_eq!(
+            super::receive::<LaneEvent>(&mut input).unwrap(),
+            Some(event)
+        );
+        assert!(super::receive::<LaneEvent>(&mut input).unwrap().is_none());
+        bytes.pop();
+        assert!(super::receive::<LaneEvent>(&mut bytes.as_slice()).is_err());
+        bytes.resize(1024 * 1024, b' ');
+        bytes.push(b'\n');
+        assert!(super::receive::<LaneEvent>(&mut bytes.as_slice()).is_err());
     }
 
     #[test]
@@ -561,6 +687,5 @@ mod tests {
         let events = drain(&mut feed);
         assert!(matches!(events.first(), Some(LaneEvent::Start { .. })));
         assert!(matches!(events.last(), Some(LaneEvent::End { .. })));
-        assert_eq!(feed.speaker, "You");
     }
 }

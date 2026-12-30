@@ -7,7 +7,7 @@ const MAX_LANGUAGE_CHARS: usize = 16;
 
 /// User-facing transcription options. `language` is the already-resolved hint
 /// (meeting language, else the global setting); `None` means automatic.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TranscriptionSettings {
     pub punctuation: bool,
     pub language: Option<String>,

@@ -99,7 +99,7 @@ pub(crate) fn attach_job(child: &Child) -> Result<KillOnDrop> {
     Ok(job)
 }
 
-fn supervise(
+pub(super) fn supervise(
     child: &mut Child,
     grace: Duration,
     mut poll: impl FnMut() -> Result<(bool, bool)>,
@@ -219,6 +219,15 @@ pub(super) fn run_worker(
 }
 
 pub(super) fn worker_entry_if_requested() -> bool {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(super::worker::LIVE_ARGUMENT))
+    {
+        if let Err(error) = super::worker::live_main() {
+            eprintln!("live inference failed: {error:#}");
+            std::process::exit(1);
+        }
+        return true;
+    }
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(WORKER_ARGUMENT)) {
         return false;
     }
