@@ -326,6 +326,17 @@ pub(super) fn open_endpoint(
     })
 }
 
+// A pinned device is retried by ID. Only a source following Windows defaults
+// may replace a working endpoint. Failed default queries keep the current one.
+fn probe_due(selection: &str, connected: bool, last: Option<Instant>, now: Instant) -> bool {
+    (!connected || selection == FOLLOW_DEFAULT)
+        && last.is_none_or(|then| now.duration_since(then) >= RETRY_INTERVAL)
+}
+
+fn needs_replacement(current: Option<&str>, default: Option<&str>) -> bool {
+    current.is_none() || default.is_some_and(|id| Some(id) != current)
+}
+
 /// Timing shared by every source during one capture-loop iteration.
 #[derive(Clone, Copy)]
 pub(super) struct Clock {
@@ -547,24 +558,26 @@ impl CaptureSource {
         tx: &mpsc::SyncSender<AudioMessage>,
         failed: &AtomicBool,
     ) -> Result<()> {
-        let follows_default = self.selection == FOLLOW_DEFAULT;
-        let retry_due = self
-            .probe
-            .is_none_or(|last| clock.now.duration_since(last) >= RETRY_INTERVAL);
-        if !(self.endpoint.is_none() || follows_default) || !retry_due {
+        if !probe_due(
+            &self.selection,
+            self.endpoint.is_some(),
+            self.probe,
+            clock.now,
+        ) {
             return Ok(());
         }
         self.probe = Some(clock.now);
-        let default_changed = follows_default
-            && self.endpoint.as_ref().is_some_and(|current| {
-                enumerator
-                    .get_default_device(self.direction)
-                    .and_then(|device| device.get_id())
-                    .is_ok_and(|id| id != current.id)
-            });
-        if self.endpoint.is_some() && !default_changed {
+        let current = self.endpoint.as_ref().map(|device| device.id.as_str());
+        let default = current.and_then(|_| {
+            enumerator
+                .get_default_device(self.direction)
+                .and_then(|device| device.get_id())
+                .ok()
+        });
+        if !needs_replacement(current, default.as_deref()) {
             return Ok(());
         }
+        let default_changed = current.is_some();
         let Ok(replacement) = open_endpoint(enumerator, &self.selection, self.direction) else {
             return Ok(());
         };
@@ -644,6 +657,28 @@ mod tests {
         Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
     };
     use wasapi::SampleType;
+
+    #[test]
+    fn device_loss_and_default_changes_obey_per_source_retry_policy() {
+        use super::{FOLLOW_DEFAULT, RETRY_INTERVAL, needs_replacement, probe_due};
+        use std::time::{Duration, Instant};
+        let last = Instant::now();
+        let due = last + RETRY_INTERVAL;
+        assert!(!probe_due("headset", true, None, due));
+        assert!(!probe_due(
+            "headset",
+            false,
+            Some(last),
+            due - Duration::from_millis(1)
+        ));
+        assert!(probe_due("headset", false, Some(last), due));
+        assert!(probe_due(FOLLOW_DEFAULT, true, Some(last), due));
+        assert!(probe_due("headset", false, None, last));
+        assert!(needs_replacement(None, None));
+        assert!(!needs_replacement(Some("speaker"), None));
+        assert!(!needs_replacement(Some("speaker"), Some("speaker")));
+        assert!(needs_replacement(Some("speaker"), Some("bluetooth")));
+    }
 
     #[test]
     fn source_timeline_fills_gaps_across_rate_changes() {
