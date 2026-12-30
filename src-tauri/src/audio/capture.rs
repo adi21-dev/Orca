@@ -39,6 +39,33 @@ impl DiskGuard {
     }
 }
 
+// Advance only between active polls. A sleep inside a pause must be excluded once.
+struct CaptureClock {
+    last: Instant,
+    paused: bool,
+    active: Duration,
+}
+
+impl CaptureClock {
+    fn new(start: Instant) -> Self {
+        Self {
+            last: start,
+            paused: false,
+            active: Duration::ZERO,
+        }
+    }
+
+    fn tick(&mut self, now: Instant, paused: bool) -> bool {
+        let gap = sleep_gap_detected(self.last, now);
+        if !gap && !self.paused {
+            self.active += now.duration_since(self.last);
+        }
+        self.last = now;
+        self.paused = paused;
+        gap
+    }
+}
+
 /// Shared handles and limits for the capture loop.
 pub(super) struct CaptureContext<'a> {
     pub(super) app: &'a AppHandle,
@@ -70,11 +97,8 @@ pub(super) fn run_capture(
     sys: &mut CaptureSource,
     progress: &mut CaptureProgress,
 ) -> Result<()> {
-    let started = progress.started;
-    let mut excluded = Duration::ZERO;
-    let mut pause_started: Option<Instant> = None;
+    let mut timeline = CaptureClock::new(progress.started);
     let mut disk = DiskGuard::default();
-    let mut last_tick = Instant::now();
     let mut last_heartbeat = Instant::now();
     let mut last_level_update = Instant::now();
     let mut last_position = Instant::now();
@@ -122,10 +146,17 @@ pub(super) fn run_capture(
             last_heartbeat = now;
         }
 
-        if sleep_gap_detected(last_tick, now) {
-            if pause_started.is_none() {
-                excluded += now.duration_since(last_tick);
-            }
+        let paused = ctx.paused.load(Ordering::SeqCst);
+        let gap = timeline.tick(now, paused);
+        progress.active_elapsed = timeline.active;
+        if gap {
+            // Re-probe immediately and do not count the suspension as quiet audio.
+            last_level_update = now;
+            signal_warnings.pause();
+            mic.reset_level();
+            sys.reset_level();
+            mic.reset_probe();
+            sys.reset_probe();
             events.log(
                 progress.active_elapsed,
                 "sleep_or_stall",
@@ -139,7 +170,6 @@ pub(super) fn run_capture(
             mic.stop_device();
             sys.stop_device();
         }
-        last_tick = now;
 
         if now.duration_since(last_position) >= Duration::from_millis(250) {
             last_position = now;
@@ -148,11 +178,10 @@ pub(super) fn run_capture(
                 ctx.captured_ms.load(Ordering::Relaxed),
             );
         }
-        if ctx.paused.load(Ordering::SeqCst) {
+        if paused {
             if !streams_paused {
                 mic.stop_device();
                 sys.stop_device();
-                pause_started = Some(now);
                 events.log(progress.active_elapsed, "paused", "", "");
                 mic.reset_level();
                 sys.reset_level();
@@ -165,16 +194,12 @@ pub(super) fn run_capture(
         }
 
         if streams_paused {
-            if let Some(pause_start) = pause_started.take() {
-                excluded += now.duration_since(pause_start);
-            }
             mic.reset_probe();
             sys.reset_probe();
             events.log(progress.active_elapsed, "resumed", "", "");
             streams_paused = false;
             last_level_update = now;
         }
-        progress.active_elapsed = now.duration_since(started).saturating_sub(excluded);
         let clock = Clock {
             now,
             active_elapsed: progress.active_elapsed,
@@ -226,6 +251,22 @@ pub(super) fn run_capture(
 #[cfg(test)]
 mod tests {
     use super::{DiskAction::*, DiskGuard};
+
+    #[test]
+    fn wake_hibernation_and_pause_do_not_insert_hours_of_silence() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut clock = super::CaptureClock::new(start);
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!clock.tick(at(500), false));
+        assert!(clock.tick(at(3_600_500), false));
+        assert_eq!(clock.active, Duration::from_millis(500));
+        assert!(!clock.tick(at(3_601_000), true));
+        assert!(clock.tick(at(32_401_000), true));
+        assert!(!clock.tick(at(32_401_050), false));
+        assert!(!clock.tick(at(32_401_300), false));
+        assert_eq!(clock.active, Duration::from_millis(1250));
+    }
 
     #[test]
     fn warns_once_per_low_space_episode_and_stops_even_without_warning() {
