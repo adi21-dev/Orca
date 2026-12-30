@@ -1,11 +1,71 @@
+use super::options::{ModelSupport, TranscriptionSettings, run_options};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
-use transcribe_cpp::{Backend, Model, ModelOptions, Role, RunOptions, Session};
+use transcribe_cpp::{Backend, Model, ModelOptions, Role, RunOptions, Session, TimestampKind};
 
 pub(super) use transcribe_cpp::CancelToken;
 
 pub(super) struct SpeechModel(Model);
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct RecognizedWord {
+    pub t0_ms: i64,
+    pub t1_ms: i64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Recognition {
+    pub text: String,
+    /// Detected language; `None` when a language hint was given.
+    pub language: Option<String>,
+    pub words: Vec<RecognizedWord>,
+}
+
+impl Recognition {
+    /// Serialized words shifted by `offset_ms`, or `None` when the model gave no word timings.
+    pub(super) fn words_json(&self, offset_ms: u64) -> Option<String> {
+        if self.words.is_empty() {
+            return None;
+        }
+        let offset = i64::try_from(offset_ms).unwrap_or(i64::MAX);
+        let shifted: Vec<RecognizedWord> = self
+            .words
+            .iter()
+            .map(|word| RecognizedWord {
+                t0_ms: word.t0_ms.saturating_add(offset),
+                t1_ms: word.t1_ms.saturating_add(offset),
+                text: word.text.clone(),
+            })
+            .collect();
+        serde_json::to_string(&shifted).ok()
+    }
+}
+
+impl ModelSupport {
+    fn from_model(model: &Model) -> anyhow::Result<Self> {
+        let capabilities = model.capabilities()?;
+        Ok(Self {
+            pnc: model.supports(transcribe_cpp::Feature::Pnc),
+            itn: model.supports(transcribe_cpp::Feature::Itn),
+            vocabulary: model.supports(transcribe_cpp::Feature::Vocabulary),
+            word_timestamps: matches!(
+                capabilities.max_timestamp_kind,
+                TimestampKind::Word | TimestampKind::Token
+            ),
+            languages: capabilities.languages,
+        })
+    }
+}
+
 impl SpeechModel {
+    pub(super) fn supports_streaming(&self) -> bool {
+        self.0
+            .capabilities()
+            .map(|capabilities| capabilities.supports_streaming)
+            .unwrap_or(false)
+    }
+
     pub(super) fn load(path: &Path, cpu_only: bool) -> anyhow::Result<Self> {
         let options = ModelOptions {
             backend: if cpu_only {
@@ -34,24 +94,55 @@ impl SpeechModel {
         self.0.backend()
     }
 
-    pub(super) fn session(&self, cancel: Option<&CancelToken>) -> anyhow::Result<SpeechSession> {
+    pub(super) fn session(
+        &self,
+        cancel: Option<&CancelToken>,
+        settings: &TranscriptionSettings,
+    ) -> anyhow::Result<SpeechSession> {
         let mut session = self.0.session()?;
         if let Some(cancel) = cancel {
             session.set_cancel_token(cancel);
         }
-        Ok(SpeechSession(session))
+        let options = run_options(settings, &ModelSupport::from_model(&self.0)?);
+        Ok(SpeechSession { session, options })
     }
 }
 
 pub(super) trait Recognize {
-    fn recognize(&mut self, pcm: &[f32]) -> anyhow::Result<String>;
+    fn recognize(&mut self, pcm: &[f32]) -> anyhow::Result<Recognition>;
 }
 
-pub(super) struct SpeechSession(Session);
+pub(super) struct SpeechSession {
+    session: Session,
+    options: RunOptions,
+}
+
+impl SpeechSession {
+    /// Begins an incremental stream. Only one stream can be active per model at a time.
+    pub(super) fn begin_stream(&mut self) -> anyhow::Result<transcribe_cpp::Stream<'_>> {
+        Ok(self
+            .session
+            .stream(&self.options, &transcribe_cpp::StreamOptions::default())?)
+    }
+}
 
 impl Recognize for SpeechSession {
-    fn recognize(&mut self, pcm: &[f32]) -> anyhow::Result<String> {
-        Ok(self.0.run(pcm, &RunOptions::default())?.text)
+    fn recognize(&mut self, pcm: &[f32]) -> anyhow::Result<Recognition> {
+        let transcript = self.session.run(pcm, &self.options)?;
+        let words = transcript
+            .words
+            .into_iter()
+            .map(|word| RecognizedWord {
+                t0_ms: word.t0_ms,
+                t1_ms: word.t1_ms,
+                text: word.text,
+            })
+            .collect();
+        Ok(Recognition {
+            text: transcript.text,
+            language: transcript.language,
+            words,
+        })
     }
 }
 

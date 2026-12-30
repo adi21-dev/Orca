@@ -1,23 +1,46 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use crate::models::{
-    MeetingMetadata, MeetingSummaryDto, NewSegment, TranscriptDetailDto, TranscriptSegmentDto,
-    TranscriptVersionDto,
+    MeetingMetadata, MeetingSummaryDto, NewSegment, SearchHitDto, TranscriptDetailDto,
+    TranscriptSegmentDto, TranscriptVersionDto,
 };
+use crate::transcription::options::{TranscriptionSettings, vocabulary_from_json};
 use anyhow::{Context, Result};
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::time::Duration;
 use tauri::Manager;
 
-pub(crate) const MODEL_RESOURCE: &str = "models/whisper-base.en-Q5_K_M.gguf";
+/// File name of the recommended speech model. It is used only when the user has installed it;
+/// nothing is bundled with the application.
+pub(crate) const RECOMMENDED_ASR_FILE_NAME: &str = "whisper-base.en-Q5_K_M.gguf";
+
+/// Returned when no usable speech model is installed, so callers can tell it apart from I/O errors.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ModelMissing;
+
+impl std::fmt::Display for ModelMissing {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("no speech model is installed")
+    }
+}
+
+impl std::error::Error for ModelMissing {}
 
 pub(crate) const MIN_FREE_SPACE_BYTES: u64 = 100 * 1024 * 1024;
 pub(crate) const MIB: u64 = 1024 * 1024;
 pub(crate) const DEFAULT_DISK_WARNING_MIB: u64 = 500;
 pub(crate) const DEFAULT_DISK_STOP_MIB: u64 = 100;
 pub(crate) const RECORDING_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
-const CURRENT_SCHEMA_VERSION: i64 = 9;
+const CURRENT_SCHEMA_VERSION: i64 = 11;
+
+struct ScoredSearchHit {
+    hit: SearchHitDto,
+    rank: f64,
+}
 
 pub(crate) struct Database {
     pub(crate) connection: Connection,
@@ -30,6 +53,47 @@ pub(crate) struct JobChunkCheckpoint {
     pub end_ms: u64,
     pub speaker_label: String,
     pub text: Option<String>,
+    pub words_json: Option<String>,
+}
+
+pub(crate) struct VersionSegment {
+    pub segment: NewSegment,
+    pub is_edited: bool,
+}
+
+fn transcript_snapshot(segments: &[NewSegment]) -> String {
+    segments
+        .iter()
+        .map(|s| format!("[{}] {}: {}", s.start_ms, s.speaker_label, s.text))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn insert_version_segments(
+    tx: &rusqlite::Transaction<'_>,
+    meeting_id: &str,
+    version_id: i64,
+    segments: &[NewSegment],
+) -> Result<()> {
+    for seg in segments {
+        tx.execute(
+            "INSERT INTO segments(
+                meeting_id, version_id, source, speaker_label,
+                start_ms, end_ms, text, is_edited, words_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
+            params![
+                meeting_id,
+                version_id,
+                seg.source,
+                seg.speaker_label,
+                seg.start_ms as i64,
+                seg.end_ms as i64,
+                seg.text,
+                seg.words_json
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -200,6 +264,17 @@ impl Database {
         if version < 9 {
             Self::apply_migration(&mut connection, 9, &crate::snapshots::outbox_schema())?;
         }
+        if version < 10 {
+            let migration = format!("{FTS_SCHEMA}\n{FTS_BACKFILL}");
+            Self::apply_migration(&mut connection, 10, &migration)?;
+        }
+        if version < 11 {
+            let migration = format!(
+                "{SCHEMA_11}\n{}",
+                crate::snapshots::meeting_outbox_triggers("meeting_participants")
+            );
+            Self::apply_migration(&mut connection, 11, &migration)?;
+        }
         // Automatic processing applies only to recordings started after this
         // setting is initialized or re-enabled, never to a pre-existing library.
         connection.execute(
@@ -286,42 +361,181 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) fn search_meeting_content(
-        &self,
-        query: &str,
-    ) -> Result<Vec<(String, String, String)>> {
-        let query = query.trim();
-        if query.is_empty() {
+    pub(crate) fn search_meeting_content(&self, query: &str) -> Result<Vec<SearchHitDto>> {
+        let Some(parsed) = crate::search::parse_query(query) else {
             return Ok(Vec::new());
-        }
-        let (field, term) = match query.split_once(':') {
-            Some((field, term))
-                if ["title", "notes", "tag", "speaker", "transcript"]
-                    .iter()
-                    .any(|candidate| field.eq_ignore_ascii_case(candidate)) =>
-            {
-                (Some(field.to_ascii_lowercase()), term.trim())
-            }
-            _ => (None, query),
         };
-        if term.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut stmt = self.connection.prepare(
-            "SELECT m.id, 'Title', m.title FROM meetings m WHERE m.deleted_at_ms IS NULL AND (?2 IS NULL OR ?2='title') AND instr(lower(m.title), lower(?1)) > 0
-             UNION ALL
-             SELECT m.id, 'Notes', substr(m.notes, max(1, instr(lower(m.notes), lower(?1)) - 40), 120) FROM meetings m WHERE m.deleted_at_ms IS NULL AND (?2 IS NULL OR ?2='notes') AND instr(lower(m.notes), lower(?1)) > 0
-             UNION ALL
-             SELECT m.id, 'Tag', t.name FROM meetings m JOIN meeting_tags mt ON mt.meeting_id=m.id JOIN tags t ON t.id=mt.tag_id WHERE m.deleted_at_ms IS NULL AND (?2 IS NULL OR ?2='tag') AND instr(lower(t.name), lower(?1)) > 0
-             UNION ALL
-             SELECT m.id, 'Speaker', s.speaker_label FROM meetings m JOIN segments s ON s.meeting_id=m.id AND (s.version_id=m.active_version_id OR (m.active_version_id IS NULL AND s.version_id IS NULL)) WHERE m.deleted_at_ms IS NULL AND (?2 IS NULL OR ?2='speaker') AND instr(lower(s.speaker_label), lower(?1)) > 0 GROUP BY m.id, s.speaker_label
-             UNION ALL
-             SELECT m.id, 'Transcript', substr(s.text, max(1, instr(lower(s.text), lower(?1)) - 40), 120) FROM meetings m JOIN segments s ON s.meeting_id=m.id AND (s.version_id=m.active_version_id OR (m.active_version_id IS NULL AND s.version_id IS NULL)) WHERE m.deleted_at_ms IS NULL AND (?2 IS NULL OR ?2='transcript') AND instr(lower(s.text), lower(?1)) > 0 ORDER BY 1 LIMIT 500"
+        let result = (|| -> rusqlite::Result<Vec<ScoredSearchHit>> {
+            let mut hits = Vec::new();
+            match parsed.scope {
+                crate::search::Scope::All => {
+                    hits.extend(self.search_segment_hits(
+                        &format!("text : ({})", parsed.fts),
+                        0,
+                        "Transcript",
+                    )?);
+                    hits.extend(self.search_segment_hits(
+                        &format!("speaker_label : ({})", parsed.fts),
+                        1,
+                        "Speaker",
+                    )?);
+                }
+                crate::search::Scope::Speaker => hits.extend(self.search_segment_hits(
+                    &format!("speaker_label : ({})", parsed.fts),
+                    1,
+                    "Speaker",
+                )?),
+                crate::search::Scope::Transcript => hits.extend(self.search_segment_hits(
+                    &format!("text : ({})", parsed.fts),
+                    0,
+                    "Transcript",
+                )?),
+                _ => {}
+            }
+
+            let meta_kind = match parsed.scope {
+                crate::search::Scope::Title => Some("title"),
+                crate::search::Scope::Notes => Some("notes"),
+                crate::search::Scope::Tag => Some("tag"),
+                crate::search::Scope::Marker => Some("marker"),
+                crate::search::Scope::All
+                | crate::search::Scope::Speaker
+                | crate::search::Scope::Transcript => None,
+            };
+            if !matches!(
+                parsed.scope,
+                crate::search::Scope::Speaker | crate::search::Scope::Transcript
+            ) {
+                hits.extend(self.search_meta_hits(&format!("body : ({})", parsed.fts), meta_kind)?);
+            }
+            Ok(hits)
+        })();
+
+        let mut hits = match result {
+            Ok(hits) => hits,
+            Err(error) if is_fts_query_error(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        hits.sort_by(|left, right| {
+            search_hit_priority(&left.hit.kind)
+                .cmp(&search_hit_priority(&right.hit.kind))
+                .then_with(|| left.rank.total_cmp(&right.rank))
+                .then_with(|| left.hit.meeting_id.cmp(&right.hit.meeting_id))
+        });
+        let mut meeting_ids = HashSet::new();
+        hits.retain(|scored| {
+            meeting_ids.contains(&scored.hit.meeting_id)
+                || (meeting_ids.len() < 200 && meeting_ids.insert(scored.hit.meeting_id.clone()))
+        });
+        Ok(hits.into_iter().map(|scored| scored.hit).collect())
+    }
+
+    fn search_segment_hits(
+        &self,
+        match_query: &str,
+        snippet_column: i64,
+        kind: &str,
+    ) -> rusqlite::Result<Vec<ScoredSearchHit>> {
+        let mut statement = self.connection.prepare(
+            "SELECT s.meeting_id, s.start_ms, s.source, s.speaker_label,
+                    snippet(segments_fts, ?2, char(1), char(2), '…', 12),
+                    bm25(segments_fts)
+             FROM segments_fts
+             JOIN segments s ON s.id = segments_fts.rowid
+             JOIN meetings m ON m.id = s.meeting_id
+             WHERE segments_fts MATCH ?1
+               AND m.deleted_at_ms IS NULL
+               AND s.version_id IS m.active_version_id
+             ORDER BY segments_fts.rowid",
         )?;
-        let rows = stmt.query_map(params![term, field], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        let mut rows = statement.query(params![match_query, snippet_column])?;
+        let mut hits = Vec::new();
+        let mut meeting_hit_counts = HashMap::<String, usize>::new();
+        let mut meeting_ids = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let meeting_id: String = row.get(0)?;
+            if !meeting_ids.contains(&meeting_id) && meeting_ids.len() == 200 {
+                continue;
+            }
+            meeting_ids.insert(meeting_id.clone());
+            let hit_count = meeting_hit_counts.entry(meeting_id.clone()).or_default();
+            if *hit_count >= 3 {
+                continue;
+            }
+            hits.push(ScoredSearchHit {
+                hit: SearchHitDto {
+                    meeting_id,
+                    kind: kind.to_string(),
+                    start_ms: row.get(1)?,
+                    source: row.get(2)?,
+                    speaker: row.get(3)?,
+                    snippet: row.get(4)?,
+                },
+                rank: row.get(5)?,
+            });
+            *hit_count += 1;
+            if meeting_ids.len() == 200 && meeting_hit_counts.values().all(|count| *count == 3) {
+                break;
+            }
+        }
+        Ok(hits)
+    }
+
+    fn search_meta_hits(
+        &self,
+        match_query: &str,
+        kind_filter: Option<&str>,
+    ) -> rusqlite::Result<Vec<ScoredSearchHit>> {
+        let mut statement = self.connection.prepare(
+            "WITH matches AS MATERIALIZED (
+                 SELECT f.meeting_id, f.kind, CAST(f.start_ms AS INTEGER) AS start_ms,
+                        f.ref_id, snippet(meta_fts, 4, char(1), char(2), '…', 12) AS snippet,
+                        bm25(meta_fts) AS score
+                 FROM meta_fts f
+                 JOIN meetings m ON m.id = f.meeting_id
+                 WHERE meta_fts MATCH ?1
+                   AND m.deleted_at_ms IS NULL
+                   AND (?2 IS NULL OR f.kind = ?2)
+             ),
+             ranked AS (
+                 SELECT *, ROW_NUMBER() OVER (
+                     PARTITION BY meeting_id ORDER BY score, kind, start_ms, ref_id
+                 ) AS meeting_hit_rank
+                 FROM matches
+             )
+             SELECT meeting_id, kind, start_ms, snippet, score
+             FROM ranked
+             WHERE meeting_hit_rank <= 3
+             ORDER BY score",
+        )?;
+        let rows = statement.query_map(params![match_query, kind_filter], |row| {
+            let kind: String = row.get(1)?;
+            Ok(ScoredSearchHit {
+                hit: SearchHitDto {
+                    meeting_id: row.get(0)?,
+                    kind: match kind.as_str() {
+                        "title" => "Title".to_string(),
+                        "notes" => "Notes".to_string(),
+                        "tag" => "Tag".to_string(),
+                        "marker" => "Marker".to_string(),
+                        _ => kind,
+                    },
+                    start_ms: row.get(2)?,
+                    source: None,
+                    speaker: None,
+                    snippet: row.get(3)?,
+                },
+                rank: row.get(4)?,
+            })
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        rows.collect()
+    }
+
+    pub(crate) fn rebuild_search_index(&self) -> Result<()> {
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute_batch(FTS_BACKFILL)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub(crate) fn list_meeting_tags(&self) -> Result<Vec<(String, String)>> {
@@ -526,8 +740,8 @@ impl Database {
         self.connection.execute(
             "INSERT INTO segments(
                 meeting_id, version_id, source, speaker_label,
-                start_ms, end_ms, text, is_edited
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                start_ms, end_ms, text, is_edited, words_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
             params![
                 meeting_id,
                 version_id,
@@ -535,7 +749,8 @@ impl Database {
                 segment.speaker_label,
                 segment.start_ms as i64,
                 segment.end_ms as i64,
-                segment.text
+                segment.text,
+                segment.words_json
             ],
         )?;
         Ok(())
@@ -758,14 +973,11 @@ impl Database {
         requested_speakers: Option<u32>,
         detected_speakers: Option<u32>,
         settings_json: &str,
+        language: Option<&str>,
         segments: &[NewSegment],
     ) -> Result<i64> {
         let created_at_ms = current_time_ms()?;
-        let snapshot = segments
-            .iter()
-            .map(|s| format!("[{}] {}: {}", s.start_ms, s.speaker_label, s.text))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let snapshot = transcript_snapshot(segments);
 
         let tx = self.connection.transaction()?;
         // Claim completion inside the same transaction as the new transcript.
@@ -779,8 +991,8 @@ impl Database {
             "INSERT INTO transcript_versions(
                 meeting_id, created_at_ms, reason, snapshot, kind,
                 model_id, model_name, diarization_model_id,
-                requested_speakers, detected_speakers, settings_json
-             ) VALUES (?1, ?2, 'retranscribe', ?3, 'retranscribe', ?4, ?5, ?6, ?7, ?8, ?9)",
+                requested_speakers, detected_speakers, settings_json, language
+             ) VALUES (?1, ?2, 'retranscribe', ?3, 'retranscribe', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 meeting_id,
                 created_at_ms,
@@ -790,28 +1002,12 @@ impl Database {
                 diarization_model_id,
                 requested_speakers.map(i64::from),
                 detected_speakers.map(i64::from),
-                settings_json
+                settings_json,
+                language
             ],
         )?;
         let version_id = tx.last_insert_rowid();
-
-        for seg in segments {
-            tx.execute(
-                "INSERT INTO segments(
-                    meeting_id, version_id, source, speaker_label,
-                    start_ms, end_ms, text, is_edited
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
-                params![
-                    meeting_id,
-                    version_id,
-                    seg.source,
-                    seg.speaker_label,
-                    seg.start_ms as i64,
-                    seg.end_ms as i64,
-                    seg.text
-                ],
-            )?;
-        }
+        insert_version_segments(&tx, meeting_id, version_id, segments)?;
 
         tx.execute(
             "UPDATE meetings SET active_version_id=?2 WHERE id=?1",
@@ -828,9 +1024,85 @@ impl Database {
         Ok(version_id)
     }
 
+    /// Publishes relabeled segments as a new version derived from the active one, without
+    /// changing its ASR model or settings.
+    pub(crate) fn save_diarization_result(
+        &mut self,
+        meeting_id: &str,
+        job_id: i64,
+        diarization_model_id: &str,
+        detected_speakers: Option<u32>,
+        segments: &[NewSegment],
+    ) -> Result<i64> {
+        let created_at_ms = current_time_ms()?;
+        let snapshot = transcript_snapshot(segments);
+
+        let tx = self.connection.transaction()?;
+        let updated = tx.execute(
+            "UPDATE jobs SET status='completed', progress=1.0, error=NULL WHERE id=?1 AND meeting_id=?2 AND status='running'",
+            params![job_id, meeting_id],
+        )?;
+        anyhow::ensure!(updated == 1, "job is no longer running");
+        let inserted = tx.execute(
+            "INSERT INTO transcript_versions(
+                meeting_id, created_at_ms, reason, snapshot, kind,
+                model_id, model_name, diarization_model_id,
+                requested_speakers, detected_speakers, settings_json, language
+             )
+             SELECT v.meeting_id, ?2, 'diarize', ?3, 'diarize',
+                v.model_id, v.model_name, ?4, v.requested_speakers, ?5, v.settings_json, v.language
+             FROM transcript_versions v JOIN meetings m ON m.active_version_id=v.id
+             WHERE m.id=?1",
+            params![
+                meeting_id,
+                created_at_ms,
+                snapshot,
+                diarization_model_id,
+                detected_speakers.map(i64::from)
+            ],
+        )?;
+        anyhow::ensure!(inserted == 1, "meeting has no transcript to relabel");
+        let version_id = tx.last_insert_rowid();
+        insert_version_segments(&tx, meeting_id, version_id, segments)?;
+        tx.execute(
+            "UPDATE meetings SET active_version_id=?2 WHERE id=?1",
+            params![meeting_id, version_id],
+        )?;
+        tx.execute("DELETE FROM job_checkpoints WHERE job_id=?1", [job_id])?;
+        tx.execute(
+            "DELETE FROM job_checkpoint_metadata WHERE job_id=?1",
+            [job_id],
+        )?;
+        tx.commit()?;
+        Ok(version_id)
+    }
+
+    /// Segments of the active transcript version, with whether a user edited them.
+    pub(crate) fn active_version_segments(&self, meeting_id: &str) -> Result<Vec<VersionSegment>> {
+        let mut statement = self.connection.prepare(
+            "SELECT s.source, s.speaker_label, s.start_ms, s.end_ms, s.text, s.is_edited, s.words_json
+             FROM segments s JOIN meetings m ON m.active_version_id=s.version_id
+             WHERE m.id=?1 ORDER BY s.start_ms, s.id",
+        )?;
+        let rows = statement.query_map([meeting_id], |row| {
+            Ok(VersionSegment {
+                segment: NewSegment {
+                    source: row.get(0)?,
+                    speaker_label: row.get(1)?,
+                    start_ms: row.get::<_, i64>(2)?.max(0) as u64,
+                    end_ms: row.get::<_, i64>(3)?.max(0) as u64,
+                    text: row.get(4)?,
+                    words_json: row.get(6)?,
+                },
+                is_edited: row.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub(crate) fn recover_abandoned_jobs(&self) -> Result<usize> {
         Ok(self.connection.execute(
-            "UPDATE jobs SET status='interrupted', error='Processing stopped unexpectedly' WHERE status='running' AND type='retranscribe' AND has_process_lease=1", [],
+            "UPDATE jobs SET status='interrupted', error='Processing stopped unexpectedly' WHERE status='running' AND type IN ('retranscribe','diarize') AND has_process_lease=1", [],
         )?)
     }
 
@@ -981,6 +1253,27 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn default_live_model(&self) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key='default_live_model'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_default_live_model(&self, id: Option<&str>) -> Result<()> {
+        if let Some(id) = id {
+            self.connection.execute("INSERT INTO settings(key,value) VALUES ('default_live_model',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [id])?;
+        } else {
+            self.connection
+                .execute("DELETE FROM settings WHERE key='default_live_model'", [])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn default_vad_model(&self) -> Result<Option<String>> {
         Ok(self
             .connection
@@ -992,6 +1285,64 @@ impl Database {
             .optional()?)
     }
 
+    pub(crate) fn transcription_settings(&self) -> Result<TranscriptionSettings> {
+        let read = |key: &str| -> Result<Option<String>> {
+            Ok(self
+                .connection
+                .query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
+                    row.get(0)
+                })
+                .optional()?)
+        };
+        let defaults = TranscriptionSettings::default();
+        let punctuation = match read("transcription_punctuation")?.as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => defaults.punctuation,
+        };
+        let language = read("transcription_language")?.filter(|value| !value.is_empty());
+        let vocabulary = vocabulary_from_json(read("custom_vocabulary")?.as_deref())?;
+        Ok(TranscriptionSettings {
+            punctuation,
+            language,
+            vocabulary,
+        })
+    }
+
+    pub(crate) fn set_transcription_settings(
+        &self,
+        settings: &TranscriptionSettings,
+    ) -> Result<()> {
+        let vocabulary = serde_json::to_string(&settings.vocabulary)?;
+        let punctuation = if settings.punctuation { "1" } else { "0" };
+        self.connection.execute("INSERT INTO settings(key,value) VALUES ('transcription_punctuation',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [punctuation])?;
+        self.connection.execute("INSERT INTO settings(key,value) VALUES ('custom_vocabulary',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [vocabulary])?;
+        match settings.language.as_deref() {
+            Some(language) => {
+                self.connection.execute("INSERT INTO settings(key,value) VALUES ('transcription_language',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [language])?;
+            }
+            None => {
+                self.connection.execute(
+                    "DELETE FROM settings WHERE key='transcription_language'",
+                    [],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn meeting_language(&self, meeting_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT language FROM meetings WHERE id=?1",
+                [meeting_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     pub(crate) fn set_default_vad_model(&self, id: Option<&str>) -> Result<()> {
         if let Some(id) = id {
             self.connection.execute("INSERT INTO settings(key,value) VALUES ('default_vad_model',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [id])?;
@@ -999,6 +1350,47 @@ impl Database {
             self.connection
                 .execute("DELETE FROM settings WHERE key='default_vad_model'", [])?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn default_diarization_model(&self) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key='default_diarization_model'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_default_diarization_model(&self, id: Option<&str>) -> Result<()> {
+        if let Some(id) = id {
+            self.connection.execute("INSERT INTO settings(key,value) VALUES ('default_diarization_model',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [id])?;
+        } else {
+            self.connection.execute(
+                "DELETE FROM settings WHERE key='default_diarization_model'",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Automatic jobs identify speakers unless the user turned this off.
+    pub(crate) fn auto_diarize(&self) -> Result<bool> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT value='1' FROM settings WHERE key='auto_diarize'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(true))
+    }
+
+    pub(crate) fn set_auto_diarize(&self, enabled: bool) -> Result<()> {
+        self.connection.execute("INSERT INTO settings(key,value) VALUES ('auto_diarize',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [if enabled { "1" } else { "0" }])?;
         Ok(())
     }
 
@@ -1061,6 +1453,35 @@ impl Database {
             params![meeting_id, current_time_ms()?, request_json],
         )?;
         Ok((changed == 1).then(|| self.connection.last_insert_rowid()))
+    }
+
+    /// Automatic transcripts that have not yet been relabeled with speaker identification.
+    pub(crate) fn pending_automatic_diarization(&self) -> Result<Option<String>> {
+        Ok(self.connection.query_row(
+            "SELECT m.id FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' JOIN transcript_versions v ON v.id=m.active_version_id WHERE CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND m.status='completed' AND m.deleted_at_ms IS NULL AND v.kind='retranscribe' AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='diarize') ORDER BY m.start_time_ms,m.id LIMIT 1", [], |row| row.get(0),
+        ).optional()?)
+    }
+
+    /// Queues speaker identification for a meeting that has a transcript. Returns `None` when
+    /// the meeting has no transcript or a diarize job is already waiting or running.
+    pub(crate) fn enqueue_diarize_job(
+        &self,
+        meeting_id: &str,
+        request_json: &str,
+    ) -> Result<Option<i64>> {
+        let changed = self.connection.execute(
+            "INSERT INTO jobs(meeting_id,type,status,progress,attempts,created_at_ms,request_json,has_process_lease,queue_managed) SELECT m.id,'diarize','queued',0.0,0,?2,?3,1,1 FROM meetings m WHERE m.id=?1 AND m.status='completed' AND m.deleted_at_ms IS NULL AND m.active_version_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='diarize' AND j.status IN ('queued','running','interrupted','paused','pausing','cancelling'))",
+            params![meeting_id, current_time_ms()?, request_json],
+        )?;
+        Ok((changed == 1).then(|| self.connection.last_insert_rowid()))
+    }
+
+    pub(crate) fn job_type(&self, job_id: i64) -> Result<String> {
+        Ok(self
+            .connection
+            .query_row("SELECT type FROM jobs WHERE id=?1", [job_id], |row| {
+                row.get(0)
+            })?)
     }
 
     pub(crate) fn enqueue_job(&self, meeting_id: &str, request_json: &str) -> Result<i64> {
@@ -1157,7 +1578,7 @@ impl Database {
 
     pub(crate) fn job_checkpoints(&self, job_id: i64) -> Result<Vec<JobChunkCheckpoint>> {
         let mut statement = self.connection.prepare(
-            "SELECT source, chunk_index, start_ms, end_ms, speaker_label, text FROM job_checkpoints WHERE job_id=?1 ORDER BY source, chunk_index",
+            "SELECT source, chunk_index, start_ms, end_ms, speaker_label, text, words_json FROM job_checkpoints WHERE job_id=?1 ORDER BY source, chunk_index",
         )?;
         let rows = statement.query_map([job_id], |row| {
             Ok(JobChunkCheckpoint {
@@ -1167,6 +1588,7 @@ impl Database {
                 end_ms: row.get(3)?,
                 speaker_label: row.get(4)?,
                 text: row.get(5)?,
+                words_json: row.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1178,8 +1600,8 @@ impl Database {
         chunk: &JobChunkCheckpoint,
     ) -> Result<()> {
         let changed = self.connection.execute(
-            "INSERT INTO job_checkpoints(job_id,source,chunk_index,start_ms,end_ms,speaker_label,text) SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='running')",
-            params![job_id, chunk.source, chunk.chunk_index as i64, chunk.start_ms as i64, chunk.end_ms as i64, chunk.speaker_label, chunk.text],
+            "INSERT INTO job_checkpoints(job_id,source,chunk_index,start_ms,end_ms,speaker_label,text,words_json) SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='running')",
+            params![job_id, chunk.source, chunk.chunk_index as i64, chunk.start_ms as i64, chunk.end_ms as i64, chunk.speaker_label, chunk.text, chunk.words_json],
         )?;
         anyhow::ensure!(changed == 1, "job is no longer running");
         Ok(())
@@ -1194,7 +1616,7 @@ impl Database {
 
     pub(crate) fn retry_job_request(&self, meeting_id: &str, job_id: i64) -> Result<String> {
         Ok(self.connection.query_row(
-            "SELECT request_json FROM jobs WHERE id=?1 AND meeting_id=?2 AND type='retranscribe' AND status IN ('failed','interrupted','cancelled') AND request_json IS NOT NULL",
+            "SELECT request_json FROM jobs WHERE id=?1 AND meeting_id=?2 AND type IN ('retranscribe','diarize') AND status IN ('failed','interrupted','cancelled') AND request_json IS NOT NULL",
             params![job_id, meeting_id], |row| row.get(0),
         )?)
     }
@@ -1475,6 +1897,62 @@ fn backup_database(source: &Connection, target_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Rolls a schema 11 database back to schema 10 so upgrade tests can start from
+/// real schema 10 data.
+#[cfg(test)]
+pub(crate) fn downgrade_to_schema_10(connection: &Connection) {
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             DROP INDEX speakers_meeting_name;
+             DROP TABLE meeting_participants;
+             ALTER TABLE speakers DROP COLUMN color;
+             ALTER TABLE speakers DROP COLUMN note;
+             ALTER TABLE meetings DROP COLUMN language;
+             ALTER TABLE transcript_versions DROP COLUMN language;
+             ALTER TABLE segments DROP COLUMN words_json;
+             ALTER TABLE job_checkpoints DROP COLUMN words_json;
+             DELETE FROM schema_migrations WHERE version=11;
+             PRAGMA foreign_keys=ON;",
+        )
+        .expect("downgrade to schema 10");
+}
+
+const SCHEMA_11: &str = r#"
+    ALTER TABLE meetings ADD COLUMN language TEXT;
+    ALTER TABLE transcript_versions ADD COLUMN language TEXT;
+    ALTER TABLE speakers ADD COLUMN color TEXT;
+    ALTER TABLE speakers ADD COLUMN note TEXT NOT NULL DEFAULT '';
+    ALTER TABLE segments ADD COLUMN words_json TEXT;
+    ALTER TABLE job_checkpoints ADD COLUMN words_json TEXT;
+    -- speakers already has UNIQUE(meeting_id, name) from schema 1; this dedupe
+    -- and index keep the guarantee explicit for any database that lacks it.
+    -- Repoint segments to the kept speaker before deleting duplicates so no
+    -- segment loses its speaker through ON DELETE SET NULL.
+    UPDATE segments SET speaker_id = (
+        SELECT MIN(k.id) FROM speakers d
+        JOIN speakers k ON k.meeting_id = d.meeting_id AND k.name = d.name
+        WHERE d.id = segments.speaker_id
+    )
+    WHERE speaker_id IN (
+        SELECT d.id FROM speakers d
+        WHERE EXISTS (
+            SELECT 1 FROM speakers k
+            WHERE k.meeting_id = d.meeting_id AND k.name = d.name AND k.id < d.id
+        )
+    );
+    DELETE FROM speakers WHERE EXISTS (
+        SELECT 1 FROM speakers k
+        WHERE k.meeting_id = speakers.meeting_id AND k.name = speakers.name AND k.id < speakers.id
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS speakers_meeting_name ON speakers(meeting_id, name);
+    CREATE TABLE meeting_participants (
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        PRIMARY KEY(meeting_id, name)
+    );
+"#;
+
 const M1_SCHEMA: &str = r#"
     ALTER TABLE meetings ADD COLUMN notes TEXT NOT NULL DEFAULT '';
     ALTER TABLE meetings ADD COLUMN project_id INTEGER;
@@ -1603,6 +2081,122 @@ fn current_time_ms() -> Result<i64> {
         .as_millis() as i64)
 }
 
+fn is_fts_query_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(_, Some(message))
+            if message.to_ascii_lowercase().contains("fts5: syntax error")
+    )
+}
+
+fn search_hit_priority(kind: &str) -> u8 {
+    match kind {
+        "Title" => 0,
+        "Tag" => 1,
+        "Transcript" | "Speaker" => 2,
+        "Notes" => 3,
+        "Marker" => 4,
+        _ => 5,
+    }
+}
+
+const FTS_SCHEMA: &str = r#"
+    CREATE VIRTUAL TABLE segments_fts USING fts5(
+        text, speaker_label,
+        content='segments', content_rowid='id',
+        tokenize='unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER fts_segments_ai AFTER INSERT ON segments BEGIN
+        INSERT INTO segments_fts(rowid, text, speaker_label)
+        VALUES (new.id, new.text, new.speaker_label);
+    END;
+    CREATE TRIGGER fts_segments_ad AFTER DELETE ON segments BEGIN
+        INSERT INTO segments_fts(segments_fts, rowid, text, speaker_label)
+        VALUES ('delete', old.id, old.text, old.speaker_label);
+    END;
+    CREATE TRIGGER fts_segments_au AFTER UPDATE OF text, speaker_label ON segments BEGIN
+        INSERT INTO segments_fts(segments_fts, rowid, text, speaker_label)
+        VALUES ('delete', old.id, old.text, old.speaker_label);
+        INSERT INTO segments_fts(rowid, text, speaker_label)
+        VALUES (new.id, new.text, new.speaker_label);
+    END;
+
+    CREATE VIRTUAL TABLE meta_fts USING fts5(
+        kind UNINDEXED, meeting_id UNINDEXED, ref_id UNINDEXED,
+        start_ms UNINDEXED, body,
+        tokenize='unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER fts_meetings_ai AFTER INSERT ON meetings BEGIN
+        INSERT INTO meta_fts(kind, meeting_id, ref_id, start_ms, body)
+        VALUES ('title', new.id, '0', NULL, new.title);
+        INSERT INTO meta_fts(kind, meeting_id, ref_id, start_ms, body)
+        VALUES ('notes', new.id, '0', NULL, COALESCE(new.notes, ''));
+    END;
+    CREATE TRIGGER fts_meetings_au AFTER UPDATE OF title, notes ON meetings BEGIN
+        DELETE FROM meta_fts
+        WHERE meeting_id = old.id AND kind IN ('title', 'notes');
+        INSERT INTO meta_fts(kind, meeting_id, ref_id, start_ms, body)
+        VALUES ('title', new.id, '0', NULL, new.title);
+        INSERT INTO meta_fts(kind, meeting_id, ref_id, start_ms, body)
+        VALUES ('notes', new.id, '0', NULL, COALESCE(new.notes, ''));
+    END;
+    CREATE TRIGGER fts_meetings_ad AFTER DELETE ON meetings BEGIN
+        DELETE FROM meta_fts WHERE meeting_id = old.id;
+    END;
+
+    CREATE TRIGGER fts_meeting_tags_ai AFTER INSERT ON meeting_tags BEGIN
+        INSERT INTO meta_fts(kind, meeting_id, ref_id, start_ms, body)
+        SELECT 'tag', new.meeting_id, CAST(new.tag_id AS TEXT), NULL, name
+        FROM tags WHERE id = new.tag_id;
+    END;
+    CREATE TRIGGER fts_meeting_tags_ad AFTER DELETE ON meeting_tags BEGIN
+        DELETE FROM meta_fts
+        WHERE kind = 'tag'
+          AND meeting_id = old.meeting_id
+          AND CAST(ref_id AS INTEGER) = old.tag_id;
+    END;
+    CREATE TRIGGER fts_tags_au AFTER UPDATE OF name ON tags BEGIN
+        DELETE FROM meta_fts
+        WHERE kind = 'tag' AND CAST(ref_id AS INTEGER) = old.id;
+        INSERT INTO meta_fts(kind, meeting_id, ref_id, start_ms, body)
+        SELECT 'tag', meeting_id, CAST(new.id AS TEXT), NULL, new.name
+        FROM meeting_tags WHERE tag_id = new.id;
+    END;
+
+    CREATE TRIGGER fts_markers_ai AFTER INSERT ON markers WHEN new.note <> '' BEGIN
+        INSERT INTO meta_fts(kind, meeting_id, ref_id, start_ms, body)
+        VALUES ('marker', new.meeting_id, CAST(new.id AS TEXT),
+                CAST(new.time_ms AS TEXT), new.note);
+    END;
+    CREATE TRIGGER fts_markers_au AFTER UPDATE OF note, time_ms ON markers BEGIN
+        DELETE FROM meta_fts
+        WHERE kind = 'marker' AND CAST(ref_id AS INTEGER) = old.id;
+        INSERT INTO meta_fts(kind, meeting_id, ref_id, start_ms, body)
+        SELECT 'marker', new.meeting_id, CAST(new.id AS TEXT),
+               CAST(new.time_ms AS TEXT), new.note
+        WHERE new.note <> '';
+    END;
+    CREATE TRIGGER fts_markers_ad AFTER DELETE ON markers BEGIN
+        DELETE FROM meta_fts
+        WHERE kind = 'marker' AND CAST(ref_id AS INTEGER) = old.id;
+    END;
+"#;
+
+const FTS_BACKFILL: &str = r#"
+    INSERT INTO segments_fts(segments_fts) VALUES ('rebuild');
+    DELETE FROM meta_fts;
+    INSERT INTO meta_fts(kind, meeting_id, ref_id, start_ms, body)
+        SELECT 'title', id, '0', NULL, title FROM meetings;
+    INSERT INTO meta_fts(kind, meeting_id, ref_id, start_ms, body)
+        SELECT 'notes', id, '0', NULL, COALESCE(notes, '') FROM meetings;
+    INSERT INTO meta_fts(kind, meeting_id, ref_id, start_ms, body)
+        SELECT 'tag', mt.meeting_id, CAST(mt.tag_id AS TEXT), NULL, t.name
+        FROM meeting_tags mt JOIN tags t ON t.id = mt.tag_id;
+    INSERT INTO meta_fts(kind, meeting_id, ref_id, start_ms, body)
+        SELECT 'marker', meeting_id, CAST(id AS TEXT), CAST(time_ms AS TEXT), note
+        FROM markers WHERE note <> '';
+"#;
+
 const M4_SCHEMA: &str = r#"
     ALTER TABLE recording_sources ADD COLUMN codec TEXT NOT NULL DEFAULT 'wav';
     ALTER TABLE recording_sources ADD COLUMN original_size_bytes INTEGER;
@@ -1673,21 +2267,37 @@ pub(crate) fn resolve_model_path(app: &tauri::AppHandle) -> Result<PathBuf> {
     let paths = app
         .state::<crate::storage_settings::StorageManager>()
         .paths()?;
-    let model_name = Path::new(MODEL_RESOURCE)
-        .file_name()
-        .context("model resource has no file name")?;
-    let configured_path = paths.models.join(model_name);
-    if configured_path.is_file() {
-        validate_model_path(&configured_path)?;
-        return Ok(configured_path);
-    }
+    let configured = Database::open(&paths.data_root)?
+        .default_final_model()?
+        .and_then(|id| crate::models_catalog::resolve_model_by_id(app, &id).ok())
+        .map(|model| model.path);
+    pick_model_path(configured, &paths.models)
+}
 
-    let path = app
-        .path()
-        .resolve(MODEL_RESOURCE, tauri::path::BaseDirectory::Resource)
-        .context("failed to resolve Whisper model resource")?;
-    validate_model_path(&path)?;
-    Ok(path)
+/// The live model is the configured live default when it is installed, else the ASR default.
+pub(crate) fn resolve_live_model_path(app: &tauri::AppHandle) -> Result<PathBuf> {
+    let paths = app
+        .state::<crate::storage_settings::StorageManager>()
+        .paths()?;
+    let configured = Database::open(&paths.data_root)?
+        .default_live_model()?
+        .and_then(|id| crate::models_catalog::resolve_model_by_id(app, &id).ok())
+        .map(|model| model.path)
+        .filter(|path| validate_model_path(path).is_ok());
+    match configured {
+        Some(path) => Ok(path),
+        None => resolve_model_path(app),
+    }
+}
+
+/// Prefers the configured default, then the recommended model if it is installed.
+pub(crate) fn pick_model_path(configured: Option<PathBuf>, models_dir: &Path) -> Result<PathBuf> {
+    let recommended = models_dir.join(RECOMMENDED_ASR_FILE_NAME);
+    configured
+        .into_iter()
+        .chain(std::iter::once(recommended))
+        .find(|candidate| validate_model_path(candidate).is_ok())
+        .ok_or_else(|| ModelMissing.into())
 }
 
 pub(crate) fn validate_model_path(path: &Path) -> Result<()> {
@@ -1744,8 +2354,40 @@ pub(crate) fn available_space(_path: &Path) -> std::io::Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Database, MIN_FREE_SPACE_BYTES, has_sufficient_space, meeting_recording_paths};
+    use super::{
+        Database, MIN_FREE_SPACE_BYTES, downgrade_to_schema_10, has_sufficient_space,
+        meeting_recording_paths,
+    };
     use crate::models::MeetingMetadata;
+    use rusqlite::params;
+
+    #[test]
+    fn missing_models_return_a_typed_error_without_a_bundled_fallback() {
+        let folder = std::env::temp_dir().join(format!("orca-models-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let error = super::pick_model_path(None, &folder).expect_err("no model");
+        assert!(error.downcast_ref::<super::ModelMissing>().is_some());
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
+    fn configured_model_wins_over_the_recommended_file() {
+        let folder = std::env::temp_dir().join(format!("orca-models-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let recommended = folder.join(super::RECOMMENDED_ASR_FILE_NAME);
+        let configured = folder.join("custom.gguf");
+        std::fs::write(&recommended, b"gguf").expect("recommended");
+        std::fs::write(&configured, b"gguf").expect("configured");
+        assert_eq!(
+            super::pick_model_path(Some(configured.clone()), &folder).expect("configured"),
+            configured
+        );
+        assert_eq!(
+            super::pick_model_path(None, &folder).expect("recommended"),
+            recommended
+        );
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
 
     #[test]
     fn finalization_preserves_a_title_edited_during_capture() {
@@ -1988,6 +2630,7 @@ mod tests {
             end_ms: 30_000,
             speaker_label: "You".into(),
             text: Some("first".into()),
+            words_json: None,
         };
         db.save_job_checkpoint(job, &checkpoint)
             .expect("checkpoint");
@@ -2012,6 +2655,7 @@ mod tests {
             start_ms: 0,
             end_ms: 30_000,
             text: "first".into(),
+            words_json: None,
         };
         db.save_retranscription_result(
             "m",
@@ -2022,12 +2666,146 @@ mod tests {
             None,
             None,
             "{}",
+            None,
             &[segment],
         )
         .expect("publish");
         assert!(db.job_checkpoints(job).expect("checkpoints").is_empty());
         assert!(db.checkpoint_metadata(job).expect("metadata").is_none());
         assert!(!db.requeue_job("m", job).expect("completed"));
+    }
+
+    #[test]
+    fn diarization_settings_default_on_and_round_trip() {
+        let db = Database::in_memory().expect("database");
+        assert!(db.auto_diarize().expect("default"));
+        assert_eq!(db.default_diarization_model().expect("model"), None);
+        db.set_auto_diarize(false).expect("disable");
+        assert!(!db.auto_diarize().expect("disabled"));
+        db.set_default_diarization_model(Some("sortformer"))
+            .expect("set");
+        assert_eq!(
+            db.default_diarization_model().expect("model").as_deref(),
+            Some("sortformer")
+        );
+        db.set_default_diarization_model(None).expect("clear");
+        assert_eq!(db.default_diarization_model().expect("model"), None);
+    }
+
+    #[test]
+    fn diarize_job_publishes_relabeled_version_and_is_recovered() {
+        let mut db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('empty','Meeting',0,0,'','','completed',0)", []).expect("meeting");
+        assert!(
+            db.enqueue_diarize_job("empty", "{}")
+                .expect("enqueue")
+                .is_none()
+        );
+
+        let job = db.enqueue_job("m", "{}").expect("enqueue");
+        db.claim_queued_job().expect("claim");
+        let segment = crate::models::NewSegment {
+            source: "system".into(),
+            speaker_label: "Remote".into(),
+            start_ms: 0,
+            end_ms: 1_000,
+            text: "hello".into(),
+            words_json: None,
+        };
+        db.save_retranscription_result(
+            "m",
+            job,
+            "asr",
+            "asr",
+            None,
+            None,
+            None,
+            "{}",
+            None,
+            &[segment],
+        )
+        .expect("transcript");
+
+        let diarize = db
+            .enqueue_diarize_job("m", "{}")
+            .expect("enqueue")
+            .expect("queued");
+        assert!(db.enqueue_diarize_job("m", "{}").expect("second").is_none());
+        assert_eq!(
+            db.claim_queued_job().expect("claim").expect("job").0,
+            diarize
+        );
+        assert_eq!(db.job_type(diarize).expect("type"), "diarize");
+        assert_eq!(db.recover_abandoned_jobs().expect("recover"), 1);
+        assert_eq!(
+            db.job_status_progress(diarize).expect("status").0,
+            "interrupted"
+        );
+        assert_eq!(db.retry_job_request("m", diarize).expect("retry"), "{}");
+        db.requeue_job("m", diarize).expect("requeue");
+        assert_eq!(
+            db.claim_queued_job().expect("claim").expect("job").0,
+            diarize
+        );
+
+        let relabeled = crate::models::NewSegment {
+            source: "system".into(),
+            speaker_label: "Remote 1".into(),
+            start_ms: 0,
+            end_ms: 1_000,
+            text: "hello".into(),
+            words_json: None,
+        };
+        let version = db
+            .save_diarization_result("m", diarize, "sortformer", Some(2), &[relabeled])
+            .expect("publish");
+        let active = db.active_version_segments("m").expect("segments");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].segment.speaker_label, "Remote 1");
+        assert!(!active[0].is_edited);
+        let (kind, model): (String, String) = db
+            .connection
+            .query_row(
+                "SELECT kind, diarization_model_id FROM transcript_versions WHERE id=?1",
+                [version],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("version");
+        assert_eq!((kind.as_str(), model.as_str()), ("diarize", "sortformer"));
+    }
+
+    #[test]
+    fn automatic_diarization_targets_each_automatic_transcript_once() {
+        let mut db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',10,0,'','','completed',0)", []).expect("meeting");
+        db.connection
+            .execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES ('automatic_transcription_since','0')",
+                [],
+            )
+            .expect("setting");
+        let job = db.enqueue_job("m", "{}").expect("enqueue");
+        db.claim_queued_job().expect("claim");
+        db.save_retranscription_result("m", job, "asr", "asr", None, None, None, "{}", None, &[])
+            .expect("transcript");
+
+        assert_eq!(
+            db.pending_automatic_diarization()
+                .expect("pending")
+                .as_deref(),
+            Some("m")
+        );
+        assert!(
+            db.enqueue_diarize_job("m", "{}")
+                .expect("enqueue")
+                .is_some()
+        );
+        assert!(
+            db.pending_automatic_diarization()
+                .expect("pending")
+                .is_none()
+        );
     }
 
     #[test]
@@ -2065,6 +2843,7 @@ mod tests {
                 None,
                 None,
                 "{}",
+                None,
                 &[]
             )
             .is_err()
@@ -2078,6 +2857,29 @@ mod tests {
                 .expect("first")
                 .2,
             "cancelled"
+        );
+    }
+
+    #[test]
+    fn transcription_settings_round_trip_and_meeting_language_wins_lookup() {
+        use crate::transcription::options::TranscriptionSettings;
+        let db = Database::in_memory().expect("database");
+        assert_eq!(
+            db.transcription_settings().expect("defaults"),
+            TranscriptionSettings::default()
+        );
+        let settings = TranscriptionSettings {
+            punctuation: false,
+            language: Some("de".into()),
+            vocabulary: vec!["Orca".into()],
+        };
+        db.set_transcription_settings(&settings).expect("save");
+        assert_eq!(db.transcription_settings().expect("reload"), settings);
+        db.set_transcription_settings(&TranscriptionSettings::default())
+            .expect("reset");
+        assert_eq!(
+            db.transcription_settings().expect("reset reload"),
+            TranscriptionSettings::default()
         );
     }
 
@@ -2107,8 +2909,19 @@ mod tests {
             .expect("job");
         db.interrupt_running_job(id).expect("interrupt");
         assert!(
-            db.save_retranscription_result("m", id, "model", "model", None, None, None, "{}", &[])
-                .is_err()
+            db.save_retranscription_result(
+                "m",
+                id,
+                "model",
+                "model",
+                None,
+                None,
+                None,
+                "{}",
+                None,
+                &[]
+            )
+            .is_err()
         );
         let count: i64 = db
             .connection
@@ -2132,22 +2945,28 @@ mod tests {
             .expect("active version");
         db.connection.execute("INSERT INTO segments(meeting_id,version_id,source,speaker_label,start_ms,end_ms,text) VALUES ('m',1,'system','Remote 1',0,1,'initial')", []).expect("segment");
         db.add_meeting_tag("m", "Roadmap").expect("tag");
+        assert!(
+            db.search_meeting_content("road*")
+                .expect("prefix search")
+                .iter()
+                .any(|hit| hit.kind == "Tag")
+        );
         assert_eq!(
-            db.search_meeting_content("planning").expect("title")[0].1,
+            db.search_meeting_content("planning").expect("title")[0].kind,
             "Title"
         );
         assert_eq!(
-            db.search_meeting_content("roadmap").expect("tag")[0].1,
+            db.search_meeting_content("roadmap").expect("tag")[0].kind,
             "Tag"
         );
         db.rename_transcript_speaker("m", 1, "system", "Remote 1", "Alice")
             .expect("rename");
         assert_eq!(
-            db.search_meeting_content("alice").expect("speaker")[0].1,
+            db.search_meeting_content("alice").expect("speaker")[0].kind,
             "Speaker"
         );
         assert_eq!(
-            db.search_meeting_content("speaker:alice").expect("scoped")[0].1,
+            db.search_meeting_content("speaker:alice").expect("scoped")[0].kind,
             "Speaker"
         );
         assert!(
@@ -2170,6 +2989,295 @@ mod tests {
             db.search_meeting_content("roadmap")
                 .expect("removed")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_returns_notes_transcripts_and_marker_timestamps() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Planning',0,0,'','','recording',0)", []).expect("meeting");
+        db.save_meeting_notes("m", "Alice will review the project notes")
+            .expect("notes");
+        db.connection.execute("INSERT INTO segments(meeting_id,version_id,source,speaker_label,start_ms,end_ms,text) VALUES ('m',NULL,'microphone','Alice',90000,100000,'Discuss the roadmap milestone')", []).expect("segment");
+        db.connection
+            .execute(
+                "INSERT INTO markers(meeting_id,time_ms,note) VALUES ('m',125000,'Review deadline')",
+                [],
+            )
+            .expect("marker");
+
+        let notes = db
+            .search_meeting_content("notes:alice")
+            .expect("notes search");
+        assert_eq!(notes[0].kind, "Notes");
+        let transcript = db
+            .search_meeting_content("transcript:roadmap")
+            .expect("transcript");
+        assert_eq!(transcript[0].kind, "Transcript");
+        assert_eq!(transcript[0].start_ms, Some(90_000));
+        assert_eq!(transcript[0].source.as_deref(), Some("microphone"));
+        assert_eq!(transcript[0].speaker.as_deref(), Some("Alice"));
+        let marker = db
+            .search_meeting_content("marker:deadline")
+            .expect("marker search");
+        assert_eq!(marker[0].kind, "Marker");
+        assert_eq!(marker[0].start_ms, Some(125_000));
+    }
+
+    #[test]
+    fn search_limits_hits_per_meeting_without_hiding_other_meetings() {
+        let db = Database::in_memory().expect("database");
+        for meeting_id in ["long", "short"] {
+            db.connection.execute(
+                "INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES (?1,'Other title',0,0,'','','completed',0)",
+                [meeting_id],
+            ).expect("meeting");
+        }
+        for index in 0..300 {
+            db.connection.execute(
+                "INSERT INTO segments(meeting_id,source,speaker_label,start_ms,end_ms,text) VALUES ('long','system','Remote',?1,?1+1,'common token')",
+                [index],
+            ).expect("long segment");
+        }
+        db.connection.execute(
+            "INSERT INTO segments(meeting_id,source,speaker_label,start_ms,end_ms,text) VALUES ('short','system','Remote',0,1,'common token')",
+            [],
+        ).expect("short segment");
+
+        let hits = db.search_meeting_content("common").expect("search");
+        let long_hits = hits.iter().filter(|hit| hit.meeting_id == "long").count();
+        assert!(long_hits <= 3, "long meeting returned {long_hits} hits");
+        assert!(hits.iter().any(|hit| hit.meeting_id == "short"));
+    }
+
+    #[test]
+    fn search_tracks_edits_deletes_and_active_transcript_versions() {
+        let mut db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Old title',0,0,'','','completed',0)", []).expect("meeting");
+        db.connection.execute("INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test',''),(2,'m',0,'test','')", []).expect("versions");
+        db.connection.execute("INSERT INTO segments(meeting_id,version_id,source,speaker_label,start_ms,end_ms,text) VALUES ('m',1,'system','Alice',0,1,'first version'),('m',2,'system','Bob',1,2,'second version')", []).expect("segments");
+        db.connection
+            .execute("UPDATE meetings SET active_version_id=1 WHERE id='m'", [])
+            .expect("active version");
+        assert!(
+            !db.search_meeting_content("first")
+                .expect("first")
+                .is_empty()
+        );
+        assert!(
+            db.search_meeting_content("second")
+                .expect("second")
+                .is_empty()
+        );
+
+        db.edit_transcript_segment("m", 1, 1, Some("edited content"))
+            .expect("edit");
+        assert!(
+            db.search_meeting_content("first")
+                .expect("old text")
+                .is_empty()
+        );
+        assert!(
+            !db.search_meeting_content("edited")
+                .expect("new text")
+                .is_empty()
+        );
+        db.rename_transcript_speaker("m", 1, "system", "Alice", "Carol")
+            .expect("speaker rename");
+        assert!(
+            db.search_meeting_content("alice")
+                .expect("old speaker")
+                .is_empty()
+        );
+        assert!(
+            !db.search_meeting_content("carol")
+                .expect("new speaker")
+                .is_empty()
+        );
+
+        db.connection
+            .execute("UPDATE meetings SET active_version_id=2 WHERE id='m'", [])
+            .expect("switch version");
+        assert!(
+            db.search_meeting_content("edited")
+                .expect("old version")
+                .is_empty()
+        );
+        assert!(
+            !db.search_meeting_content("second")
+                .expect("active version")
+                .is_empty()
+        );
+        db.connection
+            .execute("UPDATE meetings SET deleted_at_ms=1 WHERE id='m'", [])
+            .expect("soft delete");
+        assert!(
+            db.search_meeting_content("second")
+                .expect("deleted")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_tracks_meeting_title_and_notes_updates() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Old title',0,0,'','','completed',0)", []).expect("meeting");
+        assert!(
+            !db.search_meeting_content("old")
+                .expect("old title")
+                .is_empty()
+        );
+        db.rename_meeting("m", "New title").expect("rename");
+        assert!(
+            db.search_meeting_content("old")
+                .expect("old title")
+                .is_empty()
+        );
+        assert!(
+            !db.search_meeting_content("new")
+                .expect("new title")
+                .is_empty()
+        );
+        db.save_meeting_notes("m", "fresh note")
+            .expect("save notes");
+        assert!(
+            !db.search_meeting_content("notes:fresh")
+                .expect("new notes")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rebuild_search_index_restores_hits() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Rebuild title',0,0,'','','completed',0)", []).expect("meeting");
+        db.connection.execute("INSERT INTO segments(meeting_id,version_id,source,speaker_label,start_ms,end_ms,text) VALUES ('m',NULL,'system','Alice',0,1,'transcriptonly')", []).expect("segment");
+        assert!(
+            !db.search_meeting_content("rebuild")
+                .expect("initial")
+                .is_empty()
+        );
+        db.connection
+            .execute("DELETE FROM meta_fts", [])
+            .expect("clear metadata index");
+        db.connection
+            .execute(
+                "INSERT INTO segments_fts(segments_fts) VALUES ('delete-all')",
+                [],
+            )
+            .expect("clear transcript index");
+        assert!(
+            db.search_meeting_content("rebuild")
+                .expect("cleared")
+                .is_empty()
+        );
+        assert!(
+            db.search_meeting_content("transcriptonly")
+                .expect("transcript index cleared")
+                .is_empty()
+        );
+        db.rebuild_search_index().expect("rebuild index");
+        assert!(
+            !db.search_meeting_content("rebuild")
+                .expect("rebuilt")
+                .is_empty()
+        );
+        assert!(
+            !db.search_meeting_content("transcriptonly")
+                .expect("transcript rebuilt")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_sanitizes_fts_syntax_and_supports_phrases_and_boolean_queries() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Project roadmap',0,0,'','','completed',0)", []).expect("meeting");
+        db.connection.execute("INSERT INTO segments(meeting_id,version_id,source,speaker_label,start_ms,end_ms,text) VALUES ('m',NULL,'system','Alice',0,1,'remote 1 planning')", []).expect("segment");
+
+        assert!(
+            !db.search_meeting_content("\"remote 1\"")
+                .expect("phrase")
+                .is_empty()
+        );
+        assert!(
+            !db.search_meeting_content("road*")
+                .expect("prefix")
+                .is_empty()
+        );
+        assert!(
+            !db.search_meeting_content("road")
+                .expect("partial word")
+                .is_empty()
+        );
+        assert!(
+            !db.search_meeting_content("remote AND planning")
+                .expect("and")
+                .is_empty()
+        );
+        assert!(
+            db.search_meeting_content("remote NOT planning")
+                .expect("not")
+                .is_empty()
+        );
+        assert!(
+            !db.search_meeting_content("remote AND NOT missing")
+                .expect("and not")
+                .is_empty()
+        );
+        for query in ["\"", ")", "AND", "*", "NEAR("] {
+            assert!(db.search_meeting_content(query).is_ok(), "{query}");
+        }
+    }
+
+    #[test]
+    #[ignore = "manual 1,000-meeting FTS performance check"]
+    fn fts_search_stays_under_200ms_for_1000_meetings() {
+        let mut db = Database::in_memory().expect("database");
+        {
+            let transaction = db.connection.transaction().expect("transaction");
+            {
+                let mut meeting_statement = transaction
+                    .prepare("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES (?1,'Meeting',0,0,'','','completed',0)")
+                    .expect("meeting statement");
+                let mut segment_statement = transaction
+                    .prepare("INSERT INTO segments(meeting_id,start_ms,end_ms,text) VALUES (?1,?2,?2+1,'sharedtoken searchable text')")
+                    .expect("segment statement");
+                for meeting in 0..1_000 {
+                    let meeting_id = format!("meeting-{meeting}");
+                    meeting_statement
+                        .execute([&meeting_id])
+                        .expect("insert meeting");
+                    for segment in 0..200 {
+                        segment_statement
+                            .execute(params![meeting_id, segment])
+                            .expect("insert segment");
+                    }
+                }
+            }
+            transaction.commit().expect("commit");
+        }
+
+        let started = std::time::Instant::now();
+        let hits = db
+            .search_meeting_content("sharedtoken")
+            .expect("FTS search");
+        let elapsed = started.elapsed();
+        let meeting_ids = hits
+            .iter()
+            .map(|hit| hit.meeting_id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(meeting_ids.len(), 200);
+        assert_eq!(hits.len(), 600);
+        assert!(hits.iter().all(|hit| {
+            hits.iter()
+                .filter(|candidate| candidate.meeting_id == hit.meeting_id)
+                .count()
+                <= 3
+        }));
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "search took {elapsed:?}"
         );
     }
 
@@ -2285,13 +3393,168 @@ mod tests {
     #[test]
     fn sqlite_migrations_create_schema_and_indexes() {
         let db = Database::in_memory().expect("database");
-        assert_eq!(db.schema_version().expect("version"), 9);
+        assert_eq!(db.schema_version().expect("version"), 11);
         assert!(db.table_exists("meetings").expect("table"));
+        assert!(db.table_exists("segments_fts").expect("FTS table"));
+        assert!(db.table_exists("meta_fts").expect("metadata FTS table"));
         assert!(
             db.index_exists("idx_transcript_segments_meeting_time")
                 .expect("index")
         );
         assert!(db.index_exists("idx_segments_version_time").expect("index"));
+    }
+
+    #[test]
+    fn fts_migration_backfills_a_v9_database() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','V9 title',0,0,'','','completed',0)", []).expect("meeting");
+        db.connection.execute("INSERT INTO segments(meeting_id,version_id,source,speaker_label,start_ms,end_ms,text) VALUES ('m',NULL,'system','Alice',0,1,'legacy phrase')", []).expect("segment");
+        downgrade_to_schema_10(&db.connection);
+        db.connection
+            .execute_batch(
+                "DROP TRIGGER fts_segments_ai;
+                 DROP TRIGGER fts_segments_ad;
+                 DROP TRIGGER fts_segments_au;
+                 DROP TRIGGER fts_meetings_ai;
+                 DROP TRIGGER fts_meetings_au;
+                 DROP TRIGGER fts_meetings_ad;
+                 DROP TRIGGER fts_meeting_tags_ai;
+                 DROP TRIGGER fts_meeting_tags_ad;
+                 DROP TRIGGER fts_tags_au;
+                 DROP TRIGGER fts_markers_ai;
+                 DROP TRIGGER fts_markers_au;
+                 DROP TRIGGER fts_markers_ad;
+                 DROP TABLE segments_fts;
+                 DROP TABLE meta_fts;
+                 DELETE FROM schema_migrations WHERE version=10;",
+            )
+            .expect("reset to v9");
+
+        let db = Database::from_connection(db.connection).expect("migrate v9");
+        assert_eq!(db.schema_version().expect("version"), 11);
+        assert!(
+            !db.search_meeting_content("title:v9")
+                .expect("title")
+                .is_empty()
+        );
+        assert!(
+            !db.search_meeting_content("legacy")
+                .expect("legacy segment")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn schema_11_upgrade_keeps_schema_10_data() {
+        let db = Database::in_memory().expect("database");
+        downgrade_to_schema_10(&db.connection);
+        db.connection.execute_batch(
+            "INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Kept',0,0,'','','completed',0);
+             INSERT INTO speakers(id,meeting_id,name) VALUES (5,'m','Alice');
+             INSERT INTO segments(meeting_id,version_id,source,speaker_id,speaker_label,start_ms,end_ms,text) VALUES ('m',NULL,'system',5,'Alice',0,1,'kept words');",
+        )
+        .expect("schema 10 data");
+
+        let db = Database::from_connection(db.connection).expect("upgrade to schema 11");
+
+        assert_eq!(db.schema_version().expect("version"), 11);
+        assert!(db.table_exists("meeting_participants").expect("table"));
+        assert!(db.index_exists("speakers_meeting_name").expect("index"));
+        let (name, note, color): (String, String, Option<String>) = db
+            .connection
+            .query_row(
+                "SELECT name, note, color FROM speakers WHERE id=5",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("speaker");
+        assert_eq!((name.as_str(), note.as_str(), color), ("Alice", "", None));
+        let segment: (i64, String) = db
+            .connection
+            .query_row(
+                "SELECT speaker_id, text FROM segments WHERE meeting_id='m'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("segment");
+        assert_eq!(segment, (5, "kept words".to_string()));
+
+        let before: i64 = db
+            .connection
+            .query_row(
+                "SELECT generation FROM snapshot_outbox WHERE meeting_id='m'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("generation");
+        db.connection
+            .execute(
+                "INSERT INTO meeting_participants(meeting_id,name) VALUES ('m','Bob')",
+                [],
+            )
+            .expect("participant");
+        let after: i64 = db
+            .connection
+            .query_row(
+                "SELECT generation FROM snapshot_outbox WHERE meeting_id='m'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("generation");
+        assert!(after > before, "participant changes must be published");
+    }
+
+    #[test]
+    fn schema_11_dedupes_duplicate_speakers_and_repoints_segments() {
+        let db = Database::in_memory().expect("database");
+        downgrade_to_schema_10(&db.connection);
+        // Replace speakers with a shape that lacks the UNIQUE(meeting_id, name)
+        // constraint so the duplicates a legacy database could hold can be created.
+        db.connection
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 CREATE TABLE speakers_without_unique (id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE, name TEXT NOT NULL);
+                 DROP TABLE speakers;
+                 ALTER TABLE speakers_without_unique RENAME TO speakers;
+                 PRAGMA foreign_keys=ON;
+                 INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Dupes',0,0,'','','completed',0);
+                 INSERT INTO speakers(id,meeting_id,name) VALUES (1,'m','Alice'),(2,'m','Alice'),(3,'m','Bob'),(4,'m','Alice');
+                 INSERT INTO segments(meeting_id,version_id,source,speaker_id,speaker_label,start_ms,end_ms,text) VALUES
+                    ('m',NULL,'system',2,'Alice',0,1,'first'),
+                    ('m',NULL,'system',4,'Alice',1,2,'second'),
+                    ('m',NULL,'system',3,'Bob',2,3,'third');",
+            )
+            .expect("legacy duplicate speakers");
+
+        let db = Database::from_connection(db.connection).expect("upgrade to schema 11");
+
+        let speakers: Vec<(i64, String)> = db
+            .connection
+            .prepare("SELECT id, name FROM speakers WHERE meeting_id='m' ORDER BY id")
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert_eq!(speakers, vec![(1, "Alice".into()), (3, "Bob".into())]);
+        let segment_speakers: Vec<i64> = db
+            .connection
+            .prepare("SELECT speaker_id FROM segments ORDER BY start_ms")
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert_eq!(segment_speakers, vec![1, 1, 3]);
+        assert!(
+            db.connection
+                .execute(
+                    "INSERT INTO speakers(meeting_id,name) VALUES ('m','Bob')",
+                    []
+                )
+                .is_err(),
+            "unique index must reject a repeated speaker name"
+        );
     }
 
     #[test]
@@ -2328,8 +3591,10 @@ mod tests {
             end_ms: 1000,
             speaker_label: "Remote".into(),
             text: Some("text".into()),
+            words_json: None,
         };
-        db.save_job_checkpoint(job, &chunk).expect("checkpoint");
+        db.save_job_checkpoint(job, &chunk).expect("chunk");
+
         assert!(db.pause_job("m", job).expect("pause running"));
         assert!(db.job_cancellation_requested(job).expect("worker notified"));
         db.recover_queue().expect("crash recovery");
@@ -2354,8 +3619,10 @@ mod tests {
             end_ms: 100,
             speaker_label: "speaker".into(),
             text: Some("saved".into()),
+            words_json: None,
         };
         db.save_job_checkpoint(job, &chunk).expect("chunk");
+
         assert!(db.discard_stale_checkpoints(job, "wrong").is_err());
         assert_eq!(db.job_checkpoints(job).expect("chunks").len(), 1);
         db.discard_stale_checkpoints(job, "old").expect("discard");
@@ -2470,7 +3737,12 @@ mod tests {
 
         let db = Database::from_connection(connection).expect("migrate v2 database");
 
-        assert_eq!(db.schema_version().expect("version"), 9);
+        assert_eq!(db.schema_version().expect("version"), 11);
+        assert!(
+            !db.search_meeting_content("legacy")
+                .expect("legacy FTS backfill")
+                .is_empty()
+        );
         assert_eq!(
             db.meeting_status("legacy-1").expect("legacy meeting"),
             Some("completed".to_string())

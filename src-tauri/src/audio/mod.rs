@@ -25,8 +25,9 @@ use wasapi::{DeviceEnumerator, Direction, initialize_mta};
 
 const TARGET_SAMPLE_RATE: f64 = 16000.0;
 const RESAMPLE_CHUNK: usize = 1024;
-const TRANSCRIBE_CHUNK: usize = 16000 * 5;
-const LIVE_QUEUE_CHUNKS: usize = 4;
+const TRANSCRIBE_CHUNK: usize = 16000 / 4;
+// At most 20 seconds of 250 ms chunks waiting for the live workers across both sources.
+const LIVE_QUEUE_CHUNKS: usize = 80;
 const SLEEP_GAP_THRESHOLD: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]

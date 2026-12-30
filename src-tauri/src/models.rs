@@ -14,9 +14,22 @@ pub(crate) struct AudioDevice {
 pub(crate) struct TranscriptEvent {
     #[ts(type = "number")]
     pub time_ms: u64,
+    #[ts(type = "number")]
+    pub end_ms: u64,
     pub source: String,
     pub speaker: String,
     pub text: String,
+}
+
+/// Unconfirmed text for an utterance still in progress. Never persisted.
+#[derive(Clone, Serialize, TS)]
+#[ts(export, export_to = "../../src/api/bindings/TranscriptPartialEvent.ts")]
+pub(crate) struct TranscriptPartialEvent {
+    #[ts(type = "number")]
+    pub start_ms: u64,
+    pub source: String,
+    pub committed: String,
+    pub tentative: String,
 }
 
 #[cfg(test)]
@@ -27,6 +40,7 @@ mod tests {
     fn serializes_transcript_event_with_stable_fields() {
         let event = TranscriptEvent {
             time_ms: 1250,
+            end_ms: 3400,
             source: "microphone".into(),
             speaker: "You".into(),
             text: "hello".into(),
@@ -36,6 +50,7 @@ mod tests {
             Err(error) => panic!("transcript event should serialize: {error}"),
         };
         assert_eq!(json["time_ms"], 1250);
+        assert_eq!(json["end_ms"], 3400);
         assert_eq!(json["source"], "microphone");
         assert_eq!(json["speaker"], "You");
         assert_eq!(json["text"], "hello");
@@ -64,6 +79,18 @@ pub(crate) struct MeetingSummaryDto {
 }
 
 #[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/api/bindings/SearchHitDto.ts")]
+pub(crate) struct SearchHitDto {
+    pub meeting_id: String,
+    pub kind: String,
+    pub snippet: String,
+    #[ts(type = "number | null")]
+    pub start_ms: Option<i64>,
+    pub source: Option<String>,
+    pub speaker: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../src/api/bindings/ModelInfoDto.ts")]
 pub(crate) struct ModelInfoDto {
     pub id: String,
@@ -71,9 +98,12 @@ pub(crate) struct ModelInfoDto {
     pub file_name: String,
     #[ts(type = "number")]
     pub size_bytes: u64,
-    pub is_bundled: bool,
     pub roles: Vec<String>,
     pub max_speakers: Option<u32>,
+    // False when roles come from the filename because the model could not be loaded.
+    pub capabilities_verified: bool,
+    pub languages: Vec<String>,
+    pub supports_streaming: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, TS)]
@@ -133,6 +163,25 @@ pub(crate) struct RetranscribeRequestDto {
 }
 
 #[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/api/bindings/DiarizeRequestDto.ts")]
+pub(crate) struct DiarizeRequestDto {
+    pub meeting_id: String,
+    pub diarization_model_id: String,
+    pub num_speakers: Option<u32>,
+}
+
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(
+    export,
+    export_to = "../../src/api/bindings/TranscriptionSettingsDto.ts"
+)]
+pub(crate) struct TranscriptionSettingsDto {
+    pub punctuation: bool,
+    pub language: Option<String>,
+    pub vocabulary: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, TS)]
 #[ts(
     export,
     export_to = "../../src/api/bindings/RetranscriptionProgressDto.ts"
@@ -156,6 +205,7 @@ pub(crate) struct NewSegment {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
+    pub words_json: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

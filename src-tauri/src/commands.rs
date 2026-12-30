@@ -1,7 +1,8 @@
 use crate::errors::{CommandError, ErrorCode};
 use crate::meetings;
 use crate::models::{
-    AudioDevice, MeetingSummaryDto, ModelInfoDto, RetranscribeRequestDto, TranscriptDetailDto,
+    AudioDevice, DiarizeRequestDto, MeetingSummaryDto, ModelInfoDto, RetranscribeRequestDto,
+    SearchHitDto, TranscriptDetailDto, TranscriptionSettingsDto,
 };
 use crate::models_catalog;
 use crate::storage::Database;
@@ -10,9 +11,14 @@ use crate::storage_settings::{
     StorageMigrationProgressDto, StorageMigrationStateDto, StorageSettingsDto,
     validate_storage_location,
 };
+use crate::transcription::options::{
+    TranscriptionSettings, validate_language, validate_vocabulary,
+};
 use crate::transcription::retranscribe::{self, RetranscriptionManager};
 use anyhow::Context;
+use std::path::PathBuf;
 use tauri::Emitter;
+use tauri_plugin_dialog::DialogExt;
 
 #[cfg(test)]
 mod tests {
@@ -446,12 +452,23 @@ pub(crate) fn save_meeting_notes(
 pub(crate) fn search_meeting_content(
     storage: tauri::State<'_, StorageManager>,
     query: String,
-) -> Result<Vec<(String, String, String)>, CommandError> {
+) -> Result<Vec<SearchHitDto>, CommandError> {
     (|| -> anyhow::Result<_> {
         let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.search_meeting_content(&query)
     })()
     .map_err(|error| CommandError::from_error(ErrorCode::Storage, "search_meeting_content", error))
+}
+
+#[tauri::command]
+pub(crate) fn rebuild_search_index(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.rebuild_search_index()
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "rebuild_search_index", error))
 }
 
 #[tauri::command]
@@ -619,16 +636,36 @@ pub(crate) fn rename_transcript_speaker(
 }
 
 #[tauri::command]
-pub(crate) async fn import_model(
-    app: tauri::AppHandle,
-    source_path: String,
-) -> Result<(), CommandError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        models_catalog::import_model(&app, std::path::Path::new(&source_path))
-    })
-    .await
-    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "import_model", error))?
-    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "import_model", error))
+pub(crate) async fn import_model(app: tauri::AppHandle) -> Result<bool, CommandError> {
+    let picker_app = app.clone();
+    let picked =
+        tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Option<PathBuf>> {
+            let Some(file) = picker_app
+                .dialog()
+                .file()
+                .set_title("Import GGUF model")
+                .add_filter("GGUF model", &["gguf"])
+                .blocking_pick_file()
+            else {
+                return Ok(None);
+            };
+            let path = file
+                .into_path()
+                .map_err(|error| anyhow::anyhow!("selected file is not a local path: {error}"))?;
+            Ok(Some(path))
+        })
+        .await
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "import_model", error))?
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "import_model", error))?;
+
+    let Some(path) = picked else {
+        return Ok(false);
+    };
+    tauri::async_runtime::spawn_blocking(move || models_catalog::import_model(&app, &path))
+        .await
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "import_model", error))?
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "import_model", error))?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -663,6 +700,37 @@ pub(crate) fn set_default_final_model(
 }
 
 #[tauri::command]
+pub(crate) fn get_default_live_model(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<Option<String>, CommandError> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.default_live_model()
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_default_live_model", error))
+}
+
+#[tauri::command]
+pub(crate) fn set_default_live_model(
+    app: tauri::AppHandle,
+    storage: tauri::State<'_, StorageManager>,
+    model_id: Option<String>,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        if let Some(id) = model_id.as_deref() {
+            let model = crate::models_catalog::resolve_model_by_id(&app, id)?;
+            anyhow::ensure!(
+                model.info.roles.iter().any(|role| role == "asr"),
+                "Model is not listed as a speech model"
+            );
+        }
+        Database::open(&storage.paths()?.data_root)?.set_default_live_model(model_id.as_deref())
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "set_default_live_model", error))
+}
+
+#[tauri::command]
 pub(crate) fn get_default_vad_model(
     storage: tauri::State<'_, StorageManager>,
 ) -> Result<Option<String>, CommandError> {
@@ -694,6 +762,43 @@ pub(crate) fn set_default_vad_model(
 }
 
 #[tauri::command]
+pub(crate) fn get_transcription_settings(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<TranscriptionSettingsDto, CommandError> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        let settings = Database::open(&storage.paths()?.data_root)?.transcription_settings()?;
+        Ok(TranscriptionSettingsDto {
+            punctuation: settings.punctuation,
+            language: settings.language,
+            vocabulary: settings.vocabulary,
+        })
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "get_transcription_settings", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) fn set_transcription_settings(
+    storage: tauri::State<'_, StorageManager>,
+    settings: TranscriptionSettingsDto,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        let settings = TranscriptionSettings {
+            punctuation: settings.punctuation,
+            language: validate_language(settings.language)?,
+            vocabulary: validate_vocabulary(settings.vocabulary)?,
+        };
+        Database::open(&storage.paths()?.data_root)?.set_transcription_settings(&settings)
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "set_transcription_settings", error)
+    })
+}
+
+#[tauri::command]
 pub(crate) fn get_automatic_transcription(
     storage: tauri::State<'_, StorageManager>,
 ) -> Result<bool, CommandError> {
@@ -718,6 +823,74 @@ pub(crate) fn set_automatic_transcription(
     .map_err(|error| {
         CommandError::from_error(ErrorCode::Storage, "set_automatic_transcription", error)
     })
+}
+
+#[tauri::command]
+pub(crate) fn get_default_diarization_model(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<Option<String>, CommandError> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.default_diarization_model()
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "get_default_diarization_model", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) fn set_default_diarization_model(
+    app: tauri::AppHandle,
+    storage: tauri::State<'_, StorageManager>,
+    model_id: Option<String>,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        if let Some(id) = model_id.as_deref() {
+            let model = crate::models_catalog::resolve_model_by_id(&app, id)?;
+            anyhow::ensure!(
+                model.info.roles.iter().any(|role| role == "diarize"),
+                "Model is not listed as a speaker identification model"
+            );
+        }
+        Database::open(&storage.paths()?.data_root)?
+            .set_default_diarization_model(model_id.as_deref())
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "set_default_diarization_model", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) fn get_auto_diarize(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<bool, CommandError> {
+    (|| -> anyhow::Result<bool> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.auto_diarize()
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_auto_diarize", error))
+}
+
+#[tauri::command]
+pub(crate) fn set_auto_diarize(
+    storage: tauri::State<'_, StorageManager>,
+    enabled: bool,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.set_auto_diarize(enabled)
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "set_auto_diarize", error))
+}
+
+#[tauri::command]
+pub(crate) fn start_diarization(
+    app: tauri::AppHandle,
+    request: DiarizeRequestDto,
+) -> Result<i64, CommandError> {
+    retranscribe::start_diarization(app, request)
+        .map_err(|error| CommandError::from_error(ErrorCode::Recording, "start_diarization", error))
 }
 
 #[tauri::command]

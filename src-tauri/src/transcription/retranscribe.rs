@@ -1,8 +1,12 @@
-use super::engine::{CancelToken, Recognize, SpeechModel};
+use super::align::{group_words_by_speaker, merge_by_start, speaker_label};
+use super::engine::{CancelToken, Recognize, RecognizedWord, SpeechModel};
+use super::options::identity_json;
 use crate::audio::codec;
-use crate::models::{NewSegment, RetranscribeRequestDto, RetranscriptionProgressDto};
+use crate::models::{
+    DiarizeRequestDto, NewSegment, RetranscribeRequestDto, RetranscriptionProgressDto,
+};
 use crate::models_catalog;
-use crate::storage::{Database, JobChunkCheckpoint};
+use crate::storage::{Database, JobChunkCheckpoint, VersionSegment};
 use crate::storage_settings::StorageManager;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -119,7 +123,7 @@ impl ModelRevision {
         vad: Option<&models_catalog::ResolvedModel>,
     ) -> Result<Self> {
         let digest = |model: &models_catalog::ResolvedModel| -> Result<String> {
-            let hash = codec::sha256_file(&model.path)?;
+            let hash = crate::model_download::model_sha256(&model.path)?;
             crate::model_download::check_managed_digest(&model.path, &hash)?;
             Ok(hash)
         };
@@ -304,6 +308,25 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
             }
         }
     }
+    if db.auto_diarize()?
+        && let Some(diarizer_id) = db.default_diarization_model()?
+        && let Some(meeting_id) = db.pending_automatic_diarization()?
+    {
+        let available = models_catalog::resolve_model_by_id(app, &diarizer_id)
+            .is_ok_and(|model| model.info.roles.iter().any(|role| role == "diarize"));
+        if available {
+            let request = DiarizeRequestDto {
+                meeting_id: meeting_id.clone(),
+                diarization_model_id: diarizer_id,
+                num_speakers: None,
+            };
+            if let Some(id) =
+                db.enqueue_diarize_job(&meeting_id, &serde_json::to_string(&request)?)?
+            {
+                emit_progress(app, id, &meeting_id, "queued", 0.0, None, None, None);
+            }
+        }
+    }
     db.recover_queue()?;
     if low_battery() {
         db.set_queued_phase("waiting_for_power")?;
@@ -328,6 +351,24 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
         return Ok(());
     }
     let result = (|| -> Result<(Option<i64>, Option<String>)> {
+        if db.job_type(job_id)? == "diarize" {
+            let request: DiarizeRequestDto = serde_json::from_str(&request_json)?;
+            anyhow::ensure!(request.meeting_id == meeting_id, "job meeting mismatch");
+            let sources = db.get_recording_source_paths(&meeting_id)?;
+            let diarizer = models_catalog::resolve_model_by_id(app, &request.diarization_model_id)
+                .context("Speaker model is unavailable. Restore the selected model, then retry.")?;
+            let (version_id, warning) = run_diarize_job(
+                &paths.data_root,
+                &paths.recordings,
+                job_id,
+                &meeting_id,
+                &sources,
+                &diarizer,
+                request.num_speakers,
+                &token,
+            )?;
+            return Ok((Some(version_id), warning));
+        }
         let QueuedRequest {
             selection: request,
             model_revision,
@@ -440,8 +481,8 @@ fn recording_identity(
     Ok(serde_json::json!({
         "schema": 1, "sample_rate": SAMPLE_RATE, "chunk_samples": CHUNK_SAMPLES,
         "microphone": hash_source("microphone")?, "system": hash_source("system")?,
-        "asr": codec::sha256_file(&asr.path)?,
-        "diarizer": diarizer.map(|model| codec::sha256_file(&model.path)).transpose()?,
+        "asr": crate::model_download::model_sha256(&asr.path)?,
+        "diarizer": diarizer.map(|model| crate::model_download::model_sha256(&model.path)).transpose()?,
         "requested_speakers": speakers,
     })
     .to_string())
@@ -457,7 +498,7 @@ fn checkpointed_chunk(
     start_ms: u64,
     end_ms: u64,
     speaker_label: String,
-    transcribe: impl FnOnce() -> Result<Option<String>>,
+    transcribe: impl FnOnce() -> Result<Option<ChunkTranscript>>,
 ) -> Result<JobChunkCheckpoint> {
     if let Some(saved) = saved_chunks.remove(&(source.to_string(), idx)) {
         anyhow::ensure!(
@@ -466,14 +507,15 @@ fn checkpointed_chunk(
         );
         return Ok(saved);
     }
-    let text = transcribe()?;
+    let transcript = transcribe()?;
     let saved = JobChunkCheckpoint {
         source: source.to_string(),
         chunk_index: idx,
         start_ms,
         end_ms,
         speaker_label,
-        text,
+        text: transcript.as_ref().map(|t| t.text.clone()),
+        words_json: transcript.and_then(|t| t.words_json),
     };
     db.save_job_checkpoint(job_id, &saved)?;
     Ok(saved)
@@ -495,6 +537,10 @@ pub(super) fn run_job(
 ) -> Result<(i64, Option<String>)> {
     let mut warnings: Vec<String> = Vec::new();
     let db = Database::open(data_root)?;
+    let mut settings = db.transcription_settings()?;
+    if let Some(language) = db.meeting_language(meeting_id)? {
+        settings.language = Some(language);
+    }
 
     check_cancelled(cancel_token)?;
     db.update_job_phase(job_id, "checking_inputs", 0.01)?;
@@ -518,11 +564,16 @@ pub(super) fn run_job(
             base =
                 serde_json::json!({"base":base,"native_preparation":1,"parts":native}).to_string();
         }
-        let base = serde_json::json!({"base":base,"stream_preparation":1}).to_string();
+        let base = serde_json::json!({
+            "base": base,
+            "stream_preparation": 1,
+            "transcription": identity_json(&settings),
+        })
+        .to_string();
         match vad_model {
             None => Ok(base),
             Some(model) => Ok(serde_json::json!({
-                "base": base, "vad_sha256": codec::sha256_file(&model.path)?,
+                "base": base, "vad_sha256": crate::model_download::model_sha256(&model.path)?,
                 "speech_plan_version": 1,
             })
             .to_string()),
@@ -574,45 +625,16 @@ pub(super) fn run_job(
             if num_speakers == Some(1) {
                 detected_speakers = Some(1);
             } else if let Some(diarizer_resolved) = diarizer_model_resolved {
-                const MAX_DIARIZATION_SAMPLES: usize = SAMPLE_RATE * 60 * 10;
-                anyhow::ensure!(
-                    sys_audio.len() <= MAX_DIARIZATION_SAMPLES,
-                    "Orca's batch diarization is limited to 10 minutes. Start a new transcription without a speaker model to process this recording."
-                );
-                db.update_job_phase(job_id, "diarizing", 0.15)?;
-
-                let d_model = Model::load(&diarizer_resolved.path).with_context(|| {
-                    format!(
-                        "failed to load diarization model {}",
-                        diarizer_resolved.info.file_name
-                    )
-                })?;
-                if !d_model.roles().contains(Role::Diarize) {
-                    warnings.push(format!(
-                        "Selected diarization model '{}' does not support speaker diarization; using source labels.",
-                        diarizer_resolved.info.name
-                    ));
-                } else {
-                    if let (Some(requested), Ok(info)) = (num_speakers, d_model.diarize_info())
-                        && info.max_speakers > 0
-                        && requested > info.max_speakers as u32
-                    {
-                        warnings.push(format!(
-                            "Requested {requested} speakers, but '{}' supports up to {} speakers.",
-                            diarizer_resolved.info.name, info.max_speakers
-                        ));
-                    }
-
-                    let mut d_session = d_model.diarize_session()?;
-                    d_session.set_cancel_token(cancel_token);
-                    let raw_turns = d_session.run(
-                        &sys_audio.read(0, sys_audio.len())?,
-                        &DiarizeOptions::default(),
-                    )?;
-                    check_cancelled(cancel_token)?;
-
-                    let (normalized, count) = reconcile_speaker_count(raw_turns, num_speakers);
-                    speaker_turns = normalized;
+                if let Some((turns, count)) = diarize_remote(
+                    &db,
+                    job_id,
+                    sys_audio,
+                    diarizer_resolved,
+                    num_speakers,
+                    cancel_token,
+                    &mut warnings,
+                )? {
+                    speaker_turns = turns;
                     detected_speakers = Some(count);
                 }
             } else {
@@ -655,7 +677,7 @@ pub(super) fn run_job(
             asr_model_resolved.info.file_name
         )
     })?;
-    let mut session = asr_model.session(Some(cancel_token))?;
+    let mut session = asr_model.session(Some(cancel_token), &settings)?;
     let backend = asr_model.backend();
 
     let plans = speech_regions.unwrap_or_else(|| {
@@ -675,6 +697,7 @@ pub(super) fn run_job(
         .into_iter()
         .map(|chunk| ((chunk.source.clone(), chunk.chunk_index), chunk))
         .collect();
+    let mut detected_language: Option<String> = None;
 
     for ((source, audio), plan) in [
         ("microphone", mic_pcm.as_mut()),
@@ -715,13 +738,16 @@ pub(super) fn run_job(
                 speaker_label,
                 || {
                     let chunk = audio.read(start, end)?;
-                    let text = if vad_model.is_some() {
-                        recognize_text(&mut session, &chunk)?
+                    let transcript = if vad_model.is_some() {
+                        recognize_text(&mut session, &chunk, start_ms)?
                     } else {
-                        transcribe_chunk(&mut session, &chunk)?
+                        transcribe_chunk(&mut session, &chunk, start_ms)?
                     };
                     check_cancelled(cancel_token)?;
-                    Ok(text)
+                    if let Some(language) = transcript.as_ref().and_then(|t| t.language.as_ref()) {
+                        detected_language.get_or_insert_with(|| language.clone());
+                    }
+                    Ok(transcript)
                 },
             )?;
             if let Some(text) = checkpoint.text {
@@ -731,6 +757,7 @@ pub(super) fn run_job(
                     start_ms,
                     end_ms,
                     text,
+                    words_json: checkpoint.words_json,
                 });
             }
             completed_chunks += 1;
@@ -743,7 +770,18 @@ pub(super) fn run_job(
         "checkpoint contains audio chunks not present in the recording"
     );
 
-    segments.sort_by_key(|s| (s.start_ms, if s.source == "microphone" { 0 } else { 1 }));
+    let (mic_segments, sys_segments): (Vec<NewSegment>, Vec<NewSegment>) = segments
+        .into_iter()
+        .partition(|segment| segment.source == "microphone");
+    let sys_segments = if num_speakers == Some(1) {
+        sys_segments
+    } else {
+        sys_segments
+            .into_iter()
+            .flat_map(|segment| split_by_speaker(segment, &speaker_turns))
+            .collect()
+    };
+    let segments = merge_by_start(mic_segments, sys_segments, |s| s.start_ms as i64);
 
     check_cancelled(cancel_token)?;
     anyhow::ensure!(
@@ -756,7 +794,7 @@ pub(super) fn run_job(
     db.update_job_phase(job_id, "saving", 0.95)?;
     let settings_json = serde_json::json!({
         "backend": backend,
-        "engine": "transcribe-cpp 0.5.1",
+        "engine": "transcribe-cpp 0.6.0",
         "audio_sample_rate_hz": SAMPLE_RATE,
         "audio_inputs": audio.provenance(),
         "vad_model_id": vad_model.map(|model| model.info.id.as_str()),
@@ -778,6 +816,7 @@ pub(super) fn run_job(
         num_speakers,
         detected_speakers,
         &settings_json,
+        detected_language.or(settings.language.clone()).as_deref(),
         &segments,
     )?;
 
@@ -789,10 +828,200 @@ pub(super) fn run_job(
     Ok((version_id, combined_warning))
 }
 
+/// Runs the diarizer over system audio. Returns `None`, with a warning, when the model cannot diarize.
+#[allow(clippy::too_many_arguments)]
+fn diarize_remote(
+    db: &Database,
+    job_id: i64,
+    sys_audio: &mut super::audio_inputs::PreparedAudio,
+    diarizer_resolved: &models_catalog::ResolvedModel,
+    num_speakers: Option<u32>,
+    cancel_token: &CancelToken,
+    warnings: &mut Vec<String>,
+) -> Result<Option<(Vec<SpeakerSegment>, u32)>> {
+    db.update_job_phase(job_id, "diarizing", 0.15)?;
+
+    let d_model = Model::load(&diarizer_resolved.path).with_context(|| {
+        format!(
+            "failed to load diarization model {}",
+            diarizer_resolved.info.file_name
+        )
+    })?;
+    if !d_model.roles().contains(Role::Diarize) {
+        warnings.push(format!(
+            "Selected diarization model '{}' does not support speaker diarization; using source labels.",
+            diarizer_resolved.info.name
+        ));
+        return Ok(None);
+    }
+    if let (Some(requested), Ok(info)) = (num_speakers, d_model.diarize_info())
+        && info.max_speakers > 0
+        && requested > info.max_speakers as u32
+    {
+        warnings.push(format!(
+            "Requested {requested} speakers, but '{}' supports up to {} speakers.",
+            diarizer_resolved.info.name, info.max_speakers
+        ));
+    }
+
+    let mut d_session = d_model.diarize_session()?;
+    d_session.set_cancel_token(cancel_token);
+    let total_samples = sys_audio.len();
+    let streaming = d_model
+        .diarize_info()
+        .is_ok_and(|info| info.supports_streaming);
+    let raw_turns = if streaming {
+        let mut stream = d_session.stream(&DiarizeOptions::default())?;
+        stream_diarization(
+            &mut stream,
+            total_samples,
+            |start, end| sys_audio.read(start, end),
+            || check_cancelled(cancel_token),
+            |fraction| db.update_job_phase(job_id, "diarizing", 0.15 + 0.10 * fraction),
+        )?
+    } else {
+        anyhow::ensure!(
+            total_samples <= MAX_BATCH_DIARIZATION_SAMPLES,
+            "This diarization model does not support streaming and is limited to 10 minutes of audio. Choose a streaming diarization model to process this recording."
+        );
+        d_session.run(
+            &sys_audio.read(0, total_samples)?,
+            &DiarizeOptions::default(),
+        )?
+    };
+    check_cancelled(cancel_token)?;
+    Ok(Some(reconcile_speaker_count(raw_turns, num_speakers)))
+}
+
+/// Re-identifies remote speakers in the active transcript without running speech recognition.
+#[allow(clippy::too_many_arguments)]
+fn run_diarize_job(
+    data_root: &std::path::Path,
+    recordings_root: &std::path::Path,
+    job_id: i64,
+    meeting_id: &str,
+    source_paths: &HashMap<String, std::path::PathBuf>,
+    diarizer: &models_catalog::ResolvedModel,
+    num_speakers: Option<u32>,
+    cancel_token: &CancelToken,
+) -> Result<(i64, Option<String>)> {
+    let mut warnings: Vec<String> = Vec::new();
+    let mut db = Database::open(data_root)?;
+
+    check_cancelled(cancel_token)?;
+    db.update_job_phase(job_id, "decoding_audio", 0.05)?;
+    let audio =
+        super::audio_inputs::AudioInputs::discover(recordings_root, meeting_id, source_paths)?;
+    let check = || check_cancelled(cancel_token);
+    let mut sys_pcm = audio
+        .prepare("system", &data_root.join("database"), check)?
+        .context("System audio is unavailable. Reconnect its storage drive or restore the audio, then retry.")?;
+
+    let (turns, detected_speakers) = if num_speakers == Some(1) {
+        let end_ms = (sys_pcm.len() * 1000 / SAMPLE_RATE) as i64;
+        let single = SpeakerSegment {
+            speaker_id: 1,
+            t0_ms: 0,
+            t1_ms: end_ms,
+            p: 1.0,
+        };
+        (vec![single], 1)
+    } else {
+        diarize_remote(
+            &db,
+            job_id,
+            &mut sys_pcm,
+            diarizer,
+            num_speakers,
+            cancel_token,
+            &mut warnings,
+        )?
+        .context(
+            "The selected model does not support speaker diarization. Choose a diarization model.",
+        )?
+    };
+    anyhow::ensure!(
+        !turns.is_empty(),
+        "No remote speech was detected to identify speakers in."
+    );
+
+    check_cancelled(cancel_token)?;
+    db.update_job_phase(job_id, "saving", 0.95)?;
+    let relabeled: Vec<NewSegment> = db
+        .active_version_segments(meeting_id)?
+        .into_iter()
+        .flat_map(|VersionSegment { segment, is_edited }| {
+            if segment.source == "system" && !is_edited {
+                relabel_segment(segment, &turns)
+            } else {
+                vec![segment]
+            }
+        })
+        .collect();
+    let version_id = db.save_diarization_result(
+        meeting_id,
+        job_id,
+        &diarizer.info.id,
+        Some(detected_speakers),
+        &relabeled,
+    )?;
+
+    let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+    Ok((version_id, warning))
+}
+
+/// Queues speaker identification for a meeting's active transcript.
+pub(crate) fn start_diarization(app: tauri::AppHandle, request: DiarizeRequestDto) -> Result<i64> {
+    let diarizer = models_catalog::resolve_model_by_id(&app, &request.diarization_model_id)?;
+    anyhow::ensure!(
+        diarizer.info.roles.iter().any(|role| role == "diarize"),
+        "Model is not listed as a speaker identification model"
+    );
+    let storage = app.state::<StorageManager>();
+    let _guard = storage.begin_recording()?;
+    let paths = storage.paths()?;
+    let db = Database::open(&paths.data_root)?;
+    let sources = db.get_recording_source_paths(&request.meeting_id)?;
+    anyhow::ensure!(
+        sources.values().any(|path| path.is_file())
+            || super::audio_inputs::inventory_exists(&paths.recordings, &request.meeting_id)?,
+        "no recording audio files found for this meeting"
+    );
+    let meeting_id = request.meeting_id.clone();
+    let job_id = db
+        .enqueue_diarize_job(&meeting_id, &serde_json::to_string(&request)?)?
+        .context("Speaker identification needs a transcript, and only one run can be queued per meeting.")?;
+    emit_progress(&app, job_id, &meeting_id, "queued", 0.0, None, None, None);
+    Ok(job_id)
+}
+
+/// Gives system-audio words their diarized speakers. A segment without word timings, or whose
+/// words all fall under one speaker, takes the speaker that dominates its time span.
+fn relabel_segment(segment: NewSegment, turns: &[SpeakerSegment]) -> Vec<NewSegment> {
+    if turns.is_empty() {
+        return vec![segment];
+    }
+    let parts = split_by_speaker(segment.clone(), turns);
+    if parts.len() > 1 {
+        return parts;
+    }
+    let mut segment = segment;
+    segment.speaker_label = assign_speaker_for_window(segment.start_ms, segment.end_ms, turns);
+    vec![segment]
+}
+
+pub(super) struct ChunkTranscript {
+    pub text: String,
+    pub words_json: Option<String>,
+    /// Set only when the model detected the language (no hint was given).
+    pub language: Option<String>,
+}
+
 pub(super) fn transcribe_chunk(
     session: &mut impl Recognize,
     samples: &[f32],
-) -> Result<Option<String>> {
+    offset_ms: u64,
+) -> Result<Option<ChunkTranscript>> {
     if samples.is_empty() {
         return Ok(None);
     }
@@ -801,16 +1030,24 @@ pub(super) fn transcribe_chunk(
     if rms < SILENCE_RMS_THRESHOLD {
         return Ok(None);
     }
-    recognize_text(session, samples)
+    recognize_text(session, samples, offset_ms)
 }
 
-fn recognize_text(session: &mut impl Recognize, samples: &[f32]) -> Result<Option<String>> {
-    let result = session.recognize(samples)?;
-    let text = result.replace('\n', " ").trim().to_string();
+fn recognize_text(
+    session: &mut impl Recognize,
+    samples: &[f32],
+    offset_ms: u64,
+) -> Result<Option<ChunkTranscript>> {
+    let recognition = session.recognize(samples)?;
+    let text = recognition.text.replace('\n', " ").trim().to_string();
     if text.is_empty() || text == "[BLANK_AUDIO]" || text == "(silence)" {
         return Ok(None);
     }
-    Ok(Some(text))
+    Ok(Some(ChunkTranscript {
+        text,
+        words_json: recognition.words_json(offset_ms),
+        language: recognition.language,
+    }))
 }
 
 fn check_cancelled(token: &CancelToken) -> Result<()> {
@@ -818,6 +1055,53 @@ fn check_cancelled(token: &CancelToken) -> Result<()> {
         anyhow::bail!("re-transcription cancelled by user");
     }
     Ok(())
+}
+
+/// Audio is fed to a diarization stream in pieces of this many samples.
+const DIARIZE_PIECE_SAMPLES: usize = SAMPLE_RATE * 60;
+/// Longest recording a non-streaming diarizer can process in one batch call.
+const MAX_BATCH_DIARIZATION_SAMPLES: usize = SAMPLE_RATE * 60 * 10;
+
+/// The part of `transcribe_cpp::DiarizeStream` used by [`stream_diarization`].
+pub(super) trait DiarizeFeed {
+    fn feed_pcm(&mut self, pcm: &[f32]) -> Result<()>;
+    fn flush_pcm(&mut self) -> Result<Vec<SpeakerSegment>>;
+}
+
+/// Feeds `total_samples` of audio to `stream` in pieces, checking for cancellation before
+/// each piece, and returns the final turns sorted by start time.
+pub(super) fn stream_diarization(
+    stream: &mut impl DiarizeFeed,
+    total_samples: usize,
+    mut read: impl FnMut(usize, usize) -> Result<Vec<f32>>,
+    mut check: impl FnMut() -> Result<()>,
+    mut progress: impl FnMut(f32) -> Result<()>,
+) -> Result<Vec<SpeakerSegment>> {
+    let mut fed = 0usize;
+    while fed < total_samples {
+        check()?;
+        let end = (fed + DIARIZE_PIECE_SAMPLES).min(total_samples);
+        let pcm = read(fed, end)?;
+        stream.feed_pcm(&pcm)?;
+        fed = end;
+        progress(fed as f32 / total_samples as f32)?;
+    }
+    check()?;
+    let mut turns = stream.flush_pcm()?;
+    turns.sort_by_key(|turn| turn.t0_ms);
+    Ok(turns)
+}
+
+impl DiarizeFeed for transcribe_cpp::DiarizeStream<'_> {
+    fn feed_pcm(&mut self, pcm: &[f32]) -> Result<()> {
+        // Each update repeats every turn so far; only the flush result is final.
+        transcribe_cpp::DiarizeStream::feed(self, pcm)?;
+        Ok(())
+    }
+
+    fn flush_pcm(&mut self) -> Result<Vec<SpeakerSegment>> {
+        Ok(transcribe_cpp::DiarizeStream::flush(self)?.segments)
+    }
 }
 
 /// Maps raw diarizer speaker IDs to a contiguous `1..=K` range, merging the
@@ -891,6 +1175,38 @@ pub(crate) fn assign_speaker_for_window(
         .unwrap_or_else(|| "Remote".to_string())
 }
 
+/// Splits a system-audio segment at speaker changes using its word timings. Segments without
+/// word timings, or whose words all fall under one speaker, are returned unchanged.
+fn split_by_speaker(segment: NewSegment, turns: &[SpeakerSegment]) -> Vec<NewSegment> {
+    if turns.is_empty() {
+        return vec![segment];
+    }
+    let words: Option<Vec<RecognizedWord>> = segment
+        .words_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str(json).ok());
+    let Some(words) = words else {
+        return vec![segment];
+    };
+    let groups = group_words_by_speaker(&words, turns);
+    if groups.len() <= 1 {
+        return vec![segment];
+    }
+    groups
+        .into_iter()
+        .filter_map(|group| {
+            Some(NewSegment {
+                source: segment.source.clone(),
+                speaker_label: speaker_label(group.speaker_id),
+                start_ms: group.start_ms.max(0) as u64,
+                end_ms: group.end_ms.max(0) as u64,
+                text: group.text(),
+                words_json: Some(serde_json::to_string(&group.words).ok()?),
+            })
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_progress(
     app: &tauri::AppHandle,
@@ -918,8 +1234,188 @@ pub(crate) fn emit_progress(
 
 #[cfg(test)]
 mod tests {
-    use super::{assign_speaker_for_window, reconcile_speaker_count};
+    use super::{
+        ChunkTranscript, DIARIZE_PIECE_SAMPLES, DiarizeFeed, SAMPLE_RATE,
+        assign_speaker_for_window, reconcile_speaker_count, relabel_segment, stream_diarization,
+    };
+    use crate::models::NewSegment;
     use transcribe_cpp::SpeakerSegment;
+
+    fn system_segment(start_ms: u64, end_ms: u64, words_json: Option<&str>) -> NewSegment {
+        NewSegment {
+            source: "system".into(),
+            speaker_label: "Remote".into(),
+            start_ms,
+            end_ms,
+            text: "one two".into(),
+            words_json: words_json.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn relabel_splits_system_segment_at_speaker_change() {
+        let turns = [
+            SpeakerSegment {
+                speaker_id: 1,
+                t0_ms: 0,
+                t1_ms: 1_000,
+                p: 1.0,
+            },
+            SpeakerSegment {
+                speaker_id: 2,
+                t0_ms: 1_000,
+                t1_ms: 2_000,
+                p: 1.0,
+            },
+        ];
+        let words = serde_json::json!([
+            {"t0_ms": 100, "t1_ms": 400, "text": "one"},
+            {"t0_ms": 1_200, "t1_ms": 1_600, "text": "two"}
+        ])
+        .to_string();
+
+        let parts = relabel_segment(system_segment(100, 1_600, Some(&words)), &turns);
+
+        let labels: Vec<_> = parts.iter().map(|s| s.speaker_label.as_str()).collect();
+        assert_eq!(labels, ["Remote 1", "Remote 2"]);
+    }
+
+    #[test]
+    fn relabel_without_words_uses_dominant_speaker() {
+        let turns = [
+            SpeakerSegment {
+                speaker_id: 2,
+                t0_ms: 0,
+                t1_ms: 300,
+                p: 1.0,
+            },
+            SpeakerSegment {
+                speaker_id: 1,
+                t0_ms: 300,
+                t1_ms: 1_000,
+                p: 1.0,
+            },
+        ];
+
+        let parts = relabel_segment(system_segment(0, 1_000, None), &turns);
+
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].speaker_label, "Remote 1");
+    }
+
+    #[test]
+    fn relabel_keeps_segment_when_no_turns_are_available() {
+        let parts = relabel_segment(system_segment(0, 1_000, None), &[]);
+
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].speaker_label, "Remote");
+    }
+
+    /// Records pushed piece lengths and returns canned turns on flush.
+    struct FakeStream {
+        pushed: Vec<usize>,
+        turns: Vec<SpeakerSegment>,
+        flushed: bool,
+    }
+
+    impl DiarizeFeed for FakeStream {
+        fn feed_pcm(&mut self, pcm: &[f32]) -> anyhow::Result<()> {
+            self.pushed.push(pcm.len());
+            Ok(())
+        }
+
+        fn flush_pcm(&mut self) -> anyhow::Result<Vec<SpeakerSegment>> {
+            self.flushed = true;
+            Ok(self.turns.clone())
+        }
+    }
+
+    fn turn(speaker_id: i32, t0_ms: i64, t1_ms: i64) -> SpeakerSegment {
+        SpeakerSegment {
+            speaker_id,
+            t0_ms,
+            t1_ms,
+            p: 1.0,
+        }
+    }
+
+    fn silent(start: usize, end: usize) -> anyhow::Result<Vec<f32>> {
+        Ok(vec![0.0; end - start])
+    }
+
+    #[test]
+    fn long_audio_is_streamed_in_contiguous_one_minute_pieces() {
+        let total = SAMPLE_RATE * 60 * 45;
+        let mut stream = FakeStream {
+            pushed: Vec::new(),
+            turns: Vec::new(),
+            flushed: false,
+        };
+        let mut ranges = Vec::new();
+        let turns = stream_diarization(
+            &mut stream,
+            total,
+            |start, end| {
+                ranges.push((start, end));
+                silent(start, end)
+            },
+            || Ok(()),
+            |_| Ok(()),
+        )
+        .expect("streams");
+
+        assert_eq!(ranges.len(), 45);
+        assert_eq!(DIARIZE_PIECE_SAMPLES, SAMPLE_RATE * 60);
+        assert_eq!(ranges.first(), Some(&(0, DIARIZE_PIECE_SAMPLES)));
+        assert_eq!(ranges.last().map(|r| r.1), Some(total));
+        assert!(ranges.windows(2).all(|w| w[0].1 == w[1].0));
+        assert_eq!(stream.pushed.len(), 45);
+        assert!(stream.flushed);
+        assert!(turns.is_empty());
+    }
+
+    #[test]
+    fn streamed_turns_are_sorted_by_start_time() {
+        let mut stream = FakeStream {
+            pushed: Vec::new(),
+            turns: vec![
+                turn(2, 9_000, 9_500),
+                turn(1, 1_000, 2_000),
+                turn(2, 5_000, 6_000),
+            ],
+            flushed: false,
+        };
+        let turns = stream_diarization(&mut stream, SAMPLE_RATE, silent, || Ok(()), |_| Ok(()))
+            .expect("streams");
+        let starts: Vec<i64> = turns.iter().map(|t| t.t0_ms).collect();
+        assert_eq!(starts, [1_000, 5_000, 9_000]);
+    }
+
+    #[test]
+    fn cancellation_stops_streaming_before_flush() {
+        let mut stream = FakeStream {
+            pushed: Vec::new(),
+            turns: vec![turn(1, 0, 1_000)],
+            flushed: false,
+        };
+        let mut checks = 0;
+        let result = stream_diarization(
+            &mut stream,
+            SAMPLE_RATE * 60 * 10,
+            silent,
+            || {
+                checks += 1;
+                if checks > 2 {
+                    anyhow::bail!("re-transcription cancelled by user");
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert_eq!(stream.pushed.len(), 2);
+        assert!(!stream.flushed);
+    }
 
     #[test]
     fn defers_on_low_battery_but_not_on_ac_or_unknown_power() {
@@ -966,9 +1462,11 @@ mod tests {
                 name: "model".into(),
                 file_name: "model.gguf".into(),
                 size_bytes: 9,
-                is_bundled: false,
                 roles: vec!["asr".into()],
                 max_speakers: None,
+                capabilities_verified: false,
+                languages: Vec::new(),
+                supports_streaming: false,
             },
         };
         let sources = HashMap::from([("microphone".to_string(), audio.clone())]);
@@ -1043,7 +1541,13 @@ mod tests {
             0,
             500,
             "You".into(),
-            || Ok(Some("hello".into())),
+            || {
+                Ok(Some(ChunkTranscript {
+                    text: "hello".into(),
+                    words_json: None,
+                    language: None,
+                }))
+            },
         )
         .expect("first");
         assert_eq!(first.text.as_deref(), Some("hello"));

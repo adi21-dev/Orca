@@ -7,7 +7,24 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs::OpenOptions, io::Write, path::Path};
 
+/// Meeting tables that participate in publish and rebuild. Records written
+/// before schema 11 have no `meeting_participants` key.
 const MEETING_TABLES: &[&str] = &[
+    "speakers",
+    "audio_files",
+    "transcript_segments",
+    "transcript_versions",
+    "recording_sources",
+    "capture_events",
+    "meeting_tags",
+    "markers",
+    "segments",
+    "meeting_participants",
+];
+
+/// Frozen schema 9 trigger set. Tables added later get their triggers from
+/// their own migrations, so this list must not change.
+const OUTBOX_V9_TABLES: &[&str] = &[
     "speakers",
     "audio_files",
     "transcript_segments",
@@ -19,16 +36,26 @@ const MEETING_TABLES: &[&str] = &[
     "segments",
 ];
 
+fn outbox_triggers(table: &str, key: &str) -> String {
+    let mut sql = String::new();
+    for (event, row) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
+        sql.push_str(&format!("CREATE TRIGGER snapshot_{table}_{} AFTER {event} ON {table} BEGIN INSERT INTO snapshot_outbox(meeting_id,generation) VALUES ({row}.{key},1) ON CONFLICT(meeting_id) DO UPDATE SET generation=generation+1; END;", event.to_lowercase()));
+    }
+    sql
+}
+
+/// Triggers for a meeting-scoped table added after schema 9.
+pub(crate) fn meeting_outbox_triggers(table: &str) -> String {
+    outbox_triggers(table, "meeting_id")
+}
+
 pub(crate) fn outbox_schema() -> String {
     let mut sql = String::from(
         "CREATE TABLE snapshot_outbox (meeting_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, published_generation INTEGER NOT NULL DEFAULT 0); INSERT INTO snapshot_outbox(meeting_id,generation) SELECT id, 1 FROM meetings;",
     );
-    for (table, key) in std::iter::once(("meetings", "id"))
-        .chain(MEETING_TABLES.iter().map(|table| (*table, "meeting_id")))
-    {
-        for (event, row) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
-            sql.push_str(&format!("CREATE TRIGGER snapshot_{table}_{} AFTER {event} ON {table} BEGIN INSERT INTO snapshot_outbox(meeting_id,generation) VALUES ({row}.{key},1) ON CONFLICT(meeting_id) DO UPDATE SET generation=generation+1; END;", event.to_lowercase()));
-        }
+    sql.push_str(&outbox_triggers("meetings", "id"));
+    for table in OUTBOX_V9_TABLES {
+        sql.push_str(&outbox_triggers(table, "meeting_id"));
     }
     for table in ["projects", "tags"] {
         for event in ["INSERT", "UPDATE", "DELETE"] {
@@ -113,19 +140,28 @@ fn insert_record(connection: &Connection, table: &str, row: &Map<String, Value>)
     let columns = stmt
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Records from older schemas omit columns added later; those take their defaults.
     anyhow::ensure!(
-        columns.len() == row.len() && columns.iter().all(|name| row.contains_key(name)),
+        row.keys().all(|name| columns.contains(name)),
         "invalid columns in {table} record"
     );
-    let names = columns
+    let present = columns
+        .iter()
+        .filter(|name| row.contains_key(*name))
+        .collect::<Vec<_>>();
+    if present.is_empty() {
+        connection.execute(&format!("INSERT INTO {table} DEFAULT VALUES"), [])?;
+        return Ok(());
+    }
+    let names = present
         .iter()
         .map(|name| format!("\"{name}\""))
         .collect::<Vec<_>>()
         .join(",");
-    let placeholders = vec!["?"; columns.len()].join(",");
-    let values = columns
+    let placeholders = vec!["?"; present.len()].join(",");
+    let values = present
         .iter()
-        .map(|name| sql_value(&row[name]))
+        .map(|name| sql_value(&row[*name]))
         .collect::<Result<Vec<_>>>()?;
     connection.execute(
         &format!("INSERT INTO {table} ({names}) VALUES ({placeholders})"),
@@ -440,11 +476,12 @@ fn rebuild_inner(paths: &crate::storage_settings::StoragePaths) -> Result<Rebuil
     }
     for table in MEETING_TABLES {
         for payload in &records {
-            for row in payload
-                .tables
-                .get(*table)
-                .context("missing meeting table")?
-            {
+            let Some(rows) = payload.tables.get(*table) else {
+                // Schema 10 records predate meeting_participants.
+                anyhow::ensure!(*table == "meeting_participants", "missing meeting table");
+                continue;
+            };
+            for row in rows {
                 anyhow::ensure!(
                     row.get("meeting_id").and_then(Value::as_str)
                         == Some(payload.meeting_id.as_str()),
@@ -647,6 +684,24 @@ mod tests {
     use super::*;
     use crate::storage::Database;
     use crate::storage_settings::StorageManager;
+
+    #[test]
+    fn insert_record_defaults_columns_missing_from_older_records() {
+        let connection = Connection::open_in_memory().expect("connection");
+        connection
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT NOT NULL DEFAULT '');",
+            )
+            .expect("table");
+        let old_row = serde_json::json!({"id": 1, "name": "Alice"});
+        insert_record(&connection, "t", old_row.as_object().expect("object")).expect("old row");
+        let unknown = serde_json::json!({"id": 2, "name": "Bob", "missing": 1});
+        assert!(insert_record(&connection, "t", unknown.as_object().expect("object")).is_err());
+        let note: String = connection
+            .query_row("SELECT note FROM t WHERE id=1", [], |row| row.get(0))
+            .expect("note");
+        assert_eq!(note, "");
+    }
 
     #[test]
     fn rebuilds_meeting_data_when_database_copy_is_missing() {

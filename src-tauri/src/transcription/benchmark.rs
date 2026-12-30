@@ -1,4 +1,5 @@
 use super::engine::SpeechModel;
+use super::options::TranscriptionSettings;
 use super::retranscribe::{CHUNK_SAMPLES, transcribe_chunk};
 use crate::audio::codec::{load_audio_pcm_16k, sha256_file};
 use anyhow::{Context, Result};
@@ -57,14 +58,15 @@ pub(crate) fn run(manifest: &Path) -> Result<String> {
     let preparation = start.elapsed();
     let start = Instant::now();
     let model = SpeechModel::load(&weights, true)?;
-    let mut session = model.session(None)?;
+    let mut session = model.session(None, &TranscriptionSettings::default())?;
     let load = start.elapsed();
     let cpu_before = process_cpu_seconds();
     let start = Instant::now();
     let mut text = Vec::new();
-    for chunk in pcm.chunks(CHUNK_SAMPLES) {
-        if let Some(chunk) = transcribe_chunk(&mut session, chunk)? {
-            text.push(chunk);
+    for (index, chunk) in pcm.chunks(CHUNK_SAMPLES).enumerate() {
+        let offset_ms = (index * CHUNK_SAMPLES * 1000 / 16_000) as u64;
+        if let Some(chunk) = transcribe_chunk(&mut session, chunk, offset_ms)? {
+            text.push(chunk.text);
         }
     }
     let inference = start.elapsed();
@@ -74,7 +76,7 @@ pub(crate) fn run(manifest: &Path) -> Result<String> {
     let audio_seconds = pcm.len() as f64 / 16_000.0;
     let hypothesis = text.join(" ");
     Ok(serde_json::to_string_pretty(&json!({
-        "engine": "transcribe-cpp 0.5.1",
+        "engine": "transcribe-cpp 0.6.0",
         "backend": model.backend(),
         "available_logical_cpus": std::thread::available_parallelism().ok().map(usize::from),
         "model_sha256": inputs.model.sha256,

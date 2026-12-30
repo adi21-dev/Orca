@@ -55,7 +55,7 @@ fn seed(root: &Path) -> Result<Database> {
 }
 
 fn publish(db: &mut Database, id: i64) -> Result<i64> {
-    db.save_retranscription_result("m", id, "model", "model", None, None, None, "{}", &[])
+    db.save_retranscription_result("m", id, "model", "model", None, None, None, "{}", None, &[])
 }
 
 #[test]
@@ -92,6 +92,7 @@ fn child() -> Result<()> {
                 end_ms: 100,
                 speaker_label: "You".into(),
                 text: Some("saved".into()),
+                words_json: None,
             },
         )?;
         interrupt("checkpoint");
@@ -260,18 +261,22 @@ fn p1_upgrade_backup_migration_repair_and_queue_smoke() -> Result<()> {
         [recording.microphone.to_string_lossy().as_ref()],
     )?;
     let id = db.enqueue_job("m", "{}")?;
-    // Remove only schema 9 objects to exercise the production upgrade from P1.
+    // Remove schema 9 through 11 objects to exercise upgrades from P1.
     let triggers = db
         .connection
-        .prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'snapshot_%'")?
+        .prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE 'snapshot_%' OR name LIKE 'fts_%')")?
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for name in triggers {
         db.connection
             .execute_batch(&format!("DROP TRIGGER {name}"))?;
     }
+    crate::storage::downgrade_to_schema_10(&db.connection);
     db.connection.execute_batch(
-        "DROP TABLE snapshot_outbox; DELETE FROM schema_migrations WHERE version=9;",
+        "DROP TABLE snapshot_outbox;
+         DROP TABLE segments_fts;
+         DROP TABLE meta_fts;
+         DELETE FROM schema_migrations WHERE version IN (9, 10);",
     )?;
     drop(db);
     let upgraded = Database::open(&paths.data_root)?;

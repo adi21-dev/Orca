@@ -57,7 +57,7 @@ impl ErrorCode {
             Self::AudioDevices => "Unable to access audio devices.",
             Self::Recording => "Unable to complete the recording.",
             Self::ModelMissing => {
-                "The Whisper model is missing. Reinstall the application or add the model resource."
+                "No transcription model is installed. Download one or import a GGUF model file."
             }
             Self::ModelCorrupt => "The Whisper model is corrupt or unreadable.",
             Self::ModelIncompatible => "The Whisper model is incompatible with this application.",
