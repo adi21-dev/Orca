@@ -378,7 +378,7 @@ input:focus-visible {
   transition: background var(--transition-fast), border-color var(--transition-fast), box-shadow var(--transition-fast);
 }
 
-.orca-meeting-item:hover:not(:disabled) {
+.orca-meeting-item:not(.is-disabled):hover {
   background: var(--bg-surface);
   border-color: var(--border-subtle);
 }
@@ -389,7 +389,7 @@ input:focus-visible {
   box-shadow: var(--shadow-xs);
 }
 
-.orca-meeting-item:disabled {
+.orca-meeting-item.is-disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
@@ -408,6 +408,39 @@ input:focus-visible {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.orca-meeting-title-button {
+  min-width: 0;
+  flex: 1;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.orca-meeting-title-button:disabled,
+.orca-meeting-hit:disabled {
+  cursor: not-allowed;
+}
+
+.orca-meeting-hit {
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.orca-meeting-hit:hover:not(:disabled) {
+  color: var(--text-primary);
 }
 
 .orca-meeting-meta {

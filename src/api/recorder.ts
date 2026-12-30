@@ -2,13 +2,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { CommandError } from "./bindings/BackendError";
 import type { AudioDevice } from "./bindings/AudioDevice";
+import type { DiarizeRequestDto } from "./bindings/DiarizeRequestDto";
 import type { MeetingSummaryDto } from "./bindings/MeetingSummaryDto";
 import type { ModelInfoDto } from "./bindings/ModelInfoDto";
 import type { RetranscribeRequestDto } from "./bindings/RetranscribeRequestDto";
 import type { RetranscriptionProgressDto } from "./bindings/RetranscriptionProgressDto";
+import type { SearchHitDto } from "./bindings/SearchHitDto";
 import type { StorageMigrationMode } from "./bindings/StorageMigrationMode";
 import type { StorageMigrationProgressDto } from "./bindings/StorageMigrationProgressDto";
 import type { StorageMigrationStateDto } from "./bindings/StorageMigrationStateDto";
+import type { TranscriptionSettingsDto } from "./bindings/TranscriptionSettingsDto";
 import type { StorageLocationValidationDto } from "./bindings/StorageLocationValidationDto";
 import type { StorageSettingsDto } from "./bindings/StorageSettingsDto";
 import type { TranscriptDetailDto } from "./bindings/TranscriptDetailDto";
@@ -19,10 +22,12 @@ import type { TranscriptVersionDto } from "./bindings/TranscriptVersionDto";
 export type {
   AudioDevice,
   TranscriptEvent,
+  DiarizeRequestDto,
   MeetingSummaryDto,
   ModelInfoDto,
   RetranscribeRequestDto,
   RetranscriptionProgressDto,
+  SearchHitDto,
   TranscriptDetailDto,
   TranscriptSegmentDto,
   TranscriptVersionDto,
@@ -40,6 +45,14 @@ export type MeetingMarker = [number, number, string];
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
 const isAudioDevice = (value: unknown): value is AudioDevice => isRecord(value) && typeof value.id === "string" && typeof value.name === "string" && typeof value.is_default === "boolean";
+const isSearchHit = (value: unknown): value is SearchHitDto =>
+  isRecord(value) &&
+  typeof value.meeting_id === "string" &&
+  typeof value.kind === "string" &&
+  typeof value.snippet === "string" &&
+  (typeof value.start_ms === "number" || value.start_ms === null) &&
+  (typeof value.source === "string" || value.source === null) &&
+  (typeof value.speaker === "string" || value.speaker === null);
 const isTranscriptEvent = (value: unknown): value is TranscriptEvent => isRecord(value) && typeof value.time_ms === "number" && typeof value.source === "string" && typeof value.speaker === "string" && typeof value.text === "string";
 const isMeetingSummary = (value: unknown): value is MeetingSummaryDto =>
   isRecord(value) &&
@@ -60,10 +73,13 @@ const isModelInfo = (value: unknown): value is ModelInfoDto =>
   typeof value.name === "string" &&
   typeof value.file_name === "string" &&
   typeof value.size_bytes === "number" &&
-  typeof value.is_bundled === "boolean" &&
   Array.isArray(value.roles) &&
   value.roles.every((r) => typeof r === "string") &&
-  (value.max_speakers === null || typeof value.max_speakers === "number");
+  (value.max_speakers === null || typeof value.max_speakers === "number") &&
+  typeof value.capabilities_verified === "boolean" &&
+  Array.isArray(value.languages) &&
+  value.languages.every((language) => typeof language === "string") &&
+  typeof value.supports_streaming === "boolean";
 const isTranscriptVersion = (value: unknown): value is TranscriptVersionDto =>
   isRecord(value) &&
   typeof value.id === "number" &&
@@ -241,12 +257,17 @@ export async function saveMeetingNotes(meetingId: string, notes: string): Promis
   catch (error) { return rethrow(error); }
 }
 
-export async function searchMeetingContent(query: string): Promise<[string, string, string][]> {
+export async function searchMeetingContent(query: string): Promise<SearchHitDto[]> {
   try {
     const result: unknown = await invoke("search_meeting_content", { query });
-    if (!Array.isArray(result) || !result.every((row) => Array.isArray(row) && row.length === 3 && row.every((item) => typeof item === "string"))) throw new Error("Invalid search response.");
-    return result as [string, string, string][];
+    if (!Array.isArray(result) || !result.every(isSearchHit)) throw new Error("Invalid search response.");
+    return result;
   } catch (error) { return rethrow(error); }
+}
+
+export async function rebuildSearchIndex(): Promise<void> {
+  try { await invoke("rebuild_search_index"); }
+  catch (error) { return rethrow(error); }
 }
 
 export async function listMeetingTags(): Promise<[string, string][]> {
@@ -291,8 +312,8 @@ export async function renameTranscriptSpeaker(meetingId: string, versionId: numb
   catch (error) { return rethrow(error); }
 }
 
-export async function importModel(sourcePath: string): Promise<void> {
-  try { await invoke("import_model", { sourcePath }); }
+export async function importModel(): Promise<boolean> {
+  try { return (await invoke("import_model")) === true; }
   catch (error) { return rethrow(error); }
 }
 
@@ -307,8 +328,12 @@ export async function setDefaultFinalModel(modelId: string | null): Promise<void
 export type DownloadableModel = {
   id: string;
   name: string;
-  role: "asr" | "vad";
+  role: "asr" | "live" | "vad" | "diarization";
   license: string;
+  license_url: string;
+  languages: string[];
+  streaming: boolean;
+  max_speakers: number | null;
   size: number;
   url: string;
   file_name: string;
@@ -361,6 +386,28 @@ export async function getIdlePluggedScheduling(): Promise<boolean> {
 
 export async function setIdlePluggedScheduling(enabled: boolean): Promise<void> {
   try { await invoke("set_idle_plugged_scheduling", { enabled }); }
+  catch (error) { return rethrow(error); }
+}
+
+const isTranscriptionSettings = (value: unknown): value is TranscriptionSettingsDto => {
+  if (typeof value !== "object" || value === null) return false;
+  const settings = value as Record<string, unknown>;
+  return typeof settings.punctuation === "boolean"
+    && (settings.language === null || typeof settings.language === "string")
+    && Array.isArray(settings.vocabulary)
+    && settings.vocabulary.every((term) => typeof term === "string");
+};
+
+export async function getTranscriptionSettings(): Promise<TranscriptionSettingsDto> {
+  try {
+    const value: unknown = await invoke("get_transcription_settings");
+    if (!isTranscriptionSettings(value)) throw new Error("Invalid transcription settings.");
+    return value;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function setTranscriptionSettings(settings: TranscriptionSettingsDto): Promise<void> {
+  try { await invoke("set_transcription_settings", { settings }); }
   catch (error) { return rethrow(error); }
 }
 
@@ -457,6 +504,38 @@ export async function startRetranscription(
   try {
     const result: unknown = await invoke("start_retranscription", { request });
     if (typeof result !== "number") throw new Error("Invalid start_retranscription response.");
+    return result;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function getDefaultDiarizationModel(): Promise<string | null> {
+  try {
+    const value: unknown = await invoke("get_default_diarization_model");
+    if (value !== null && typeof value !== "string") throw new Error("Invalid model setting");
+    return value;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function setDefaultDiarizationModel(modelId: string | null): Promise<void> {
+  try { await invoke("set_default_diarization_model", { modelId }); } catch (error) { return rethrow(error); }
+}
+
+export async function getAutoDiarize(): Promise<boolean> {
+  try {
+    const value: unknown = await invoke("get_auto_diarize");
+    if (typeof value !== "boolean") throw new Error("Invalid speaker identification setting.");
+    return value;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function setAutoDiarize(enabled: boolean): Promise<void> {
+  try { await invoke("set_auto_diarize", { enabled }); } catch (error) { return rethrow(error); }
+}
+
+export async function startDiarization(request: DiarizeRequestDto): Promise<number> {
+  try {
+    const result: unknown = await invoke("start_diarization", { request });
+    if (typeof result !== "number") throw new Error("Invalid start_diarization response.");
     return result;
   } catch (error) { return rethrow(error); }
 }

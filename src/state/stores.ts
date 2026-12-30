@@ -1,0 +1,118 @@
+import { createStore, type StoreApi } from "zustand/vanilla";
+import type {
+  AudioDevice,
+  MeetingSummaryDto,
+  RetranscriptionProgressDto,
+  SearchHitDto,
+  TranscriptDetailDto,
+  TranscriptEvent,
+} from "../api/recorder";
+
+export type ActiveView = "studio" | "settings";
+export type TranscriptTab = "live" | "final";
+export type SpeakerEdit = { source: string; name: string };
+
+export interface RecordingState {
+  isRecording: boolean;
+  isPaused: boolean;
+  isBusy: boolean;
+  previewWarning: boolean;
+  levels: [number, number];
+  markerNote: string;
+  markerBusy: boolean;
+  isLoadingDevices: boolean;
+  deviceError: string | null;
+  micDevices: AudioDevice[];
+  sysDevices: AudioDevice[];
+  selectedMic: string;
+  selectedSys: string;
+  /** Incremented when the backend reports a stop; used to detect failures during start. */
+  failureCount: number;
+}
+
+export interface MeetingsState {
+  meetings: MeetingSummaryDto[];
+  selectedMeetingId: string | null;
+  pendingSearchHit: SearchHitDto | null;
+  editingTitle: boolean;
+  titleDraft: string;
+  savingTitle: boolean;
+  isRetranscribeOpen: boolean;
+  retranscribeProgress: RetranscriptionProgressDto | null;
+}
+
+export interface TranscriptState {
+  transcripts: TranscriptEvent[];
+  transcriptDetail: TranscriptDetailDto | null;
+  transcriptTab: TranscriptTab | null;
+  editingSegment: number | null;
+  segmentDraft: string;
+  segmentSaving: boolean;
+  speakerEdit: SpeakerEdit | null;
+  speakerDraft: string;
+  speakerSaving: boolean;
+}
+
+export interface UiState {
+  activeView: ActiveView;
+  error: string | null;
+  notice: string | null;
+  /** Whether a final (ASR) model is installed; null until the first check completes. */
+  hasTranscriptionModel: boolean | null;
+}
+
+export interface AppStores {
+  recording: StoreApi<RecordingState>;
+  meetings: StoreApi<MeetingsState>;
+  transcript: StoreApi<TranscriptState>;
+  ui: StoreApi<UiState>;
+}
+
+/** Each <App /> instance gets its own stores so separate renders (and tests) do not share state. */
+export function createAppStores(): AppStores {
+  return {
+    recording: createStore<RecordingState>()(() => ({
+      isRecording: false,
+      isPaused: false,
+      isBusy: false,
+      previewWarning: false,
+      levels: [0, 0],
+      markerNote: "",
+      markerBusy: false,
+      isLoadingDevices: true,
+      deviceError: null,
+      micDevices: [],
+      sysDevices: [],
+      selectedMic: "",
+      selectedSys: "",
+      failureCount: 0,
+    })),
+    meetings: createStore<MeetingsState>()(() => ({
+      meetings: [],
+      selectedMeetingId: null,
+      pendingSearchHit: null,
+      editingTitle: false,
+      titleDraft: "",
+      savingTitle: false,
+      isRetranscribeOpen: false,
+      retranscribeProgress: null,
+    })),
+    transcript: createStore<TranscriptState>()(() => ({
+      transcripts: [],
+      transcriptDetail: null,
+      transcriptTab: null,
+      editingSegment: null,
+      segmentDraft: "",
+      segmentSaving: false,
+      speakerEdit: null,
+      speakerDraft: "",
+      speakerSaving: false,
+    })),
+    ui: createStore<UiState>()(() => ({
+      activeView: "studio",
+      error: null,
+      notice: null,
+      hasTranscriptionModel: null,
+    })),
+  };
+}

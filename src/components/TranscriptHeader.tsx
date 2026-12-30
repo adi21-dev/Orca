@@ -1,0 +1,111 @@
+import { useTranscriptView } from "../hooks/useTranscriptView";
+import { useAppContext, useMeetingsState, useRecordingState, useTranscriptState } from "../state/AppStoresContext";
+import { findSelectedMeeting } from "../state/transcriptView";
+import { IconDownload, IconSparkles } from "./Icons";
+
+export default function TranscriptHeader() {
+  const { stores, actions } = useAppContext();
+  const isRecording = useRecordingState((s) => s.isRecording);
+  const selectedMeetingId = useMeetingsState((s) => s.selectedMeetingId);
+  const selectedMeeting = useMeetingsState(findSelectedMeeting);
+  const transcriptCount = useTranscriptState((s) => s.transcripts.length);
+  const detail = useTranscriptState((s) => s.transcriptDetail);
+  const { activeVersion, displayedTab, displayedVersions, showTranscript } = useTranscriptView();
+
+  const activeTitle = !isRecording && selectedMeeting ? selectedMeeting.title : "Live Transcript";
+  const canExportSubtitles =
+    detail !== null && detail.meeting_id === selectedMeetingId && Boolean(detail.selected_version);
+
+  return (
+    <div className="orca-card-header">
+      <div className="orca-card-title-group">
+        <h2 className="orca-card-title">{activeTitle}</h2>
+        {selectedMeeting?.audio_codec && !isRecording && (
+          <span className="orca-badge is-codec">
+            {selectedMeeting.audio_codec.toUpperCase()}
+          </span>
+        )}
+      </div>
+
+      <div className="orca-card-controls">
+        {!isRecording && selectedMeetingId && (
+          <div role="group" aria-label="Transcript view">
+            <button type="button" className="orca-btn orca-btn-sm" aria-pressed={displayedTab === "live"} onClick={() => actions.openTranscriptTab("live")}>Live Draft</button>
+            <button type="button" className="orca-btn orca-btn-sm" aria-pressed={displayedTab === "final"} onClick={() => actions.openTranscriptTab("final")}>Final</button>
+          </div>
+        )}
+        {!isRecording && activeVersion && showTranscript && displayedVersions.length > 0 && (
+          <label htmlFor="transcript-version-select" className="orca-version-control">
+            <span>Version</span>
+            <select
+              id="transcript-version-select"
+              className="orca-select"
+              value={activeVersion.id}
+              onChange={(e) => void actions.selectVersion(Number(e.target.value))}
+            >
+              {displayedVersions.map((v) => (
+                <option key={v.id} value={v.id}>
+                  [{v.kind}] {v.model_name ?? "unknown"}
+                  {v.detected_speakers ? ` · ${v.detected_speakers} spk` : ""}
+                  {` · ${v.segment_count} segs`}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        {!isRecording && selectedMeetingId && (
+          <button
+            type="button"
+            className="orca-btn orca-btn-sm"
+            onClick={() => void actions.identifySpeakers()}
+          >
+            Identify speakers
+          </button>
+        )}
+        {!isRecording && activeVersion?.detected_speakers != null && (
+          <span className="orca-badge">Speakers auto-detected: {activeVersion.detected_speakers}</span>
+        )}
+
+        {!isRecording && selectedMeetingId && (
+          <button
+            type="button"
+            className="orca-btn orca-btn-sm orca-btn-primary"
+            onClick={() => stores.meetings.setState({ isRetranscribeOpen: true })}
+          >
+            <IconSparkles size={14} />
+            Re-transcribe
+          </button>
+        )}
+
+        {showTranscript && transcriptCount > 0 && !isRecording && (
+          <>
+            <button
+              type="button"
+              className="orca-btn orca-btn-sm"
+              onClick={() => actions.exportTranscript("txt")}
+            >
+              <IconDownload size={13} />
+              Export TXT
+            </button>
+            {canExportSubtitles && <>
+              <button type="button" className="orca-btn orca-btn-sm" onClick={() => actions.exportTranscript("srt")}>Export SRT</button>
+              <button type="button" className="orca-btn orca-btn-sm" onClick={() => actions.exportTranscript("vtt")}>Export VTT</button>
+            </>}
+            <button type="button" className="orca-btn orca-btn-sm" onClick={() => actions.exportTranscript("md")}>
+              <IconDownload size={13} /> Export Markdown
+            </button>
+            <button
+              type="button"
+              className="orca-btn orca-btn-sm"
+              onClick={() => actions.exportTranscript("json")}
+            >
+              <IconDownload size={13} />
+              Export JSON
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

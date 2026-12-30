@@ -1,13 +1,13 @@
 import { useEffect, useState } from "react";
-import { importModel, listModels, getDefaultFinalModel, setDefaultFinalModel, getDefaultVadModel, setDefaultVadModel, type ModelInfoDto } from "./api/recorder";
+import { importModel, listModels, getDefaultFinalModel, setDefaultFinalModel, getDefaultVadModel, setDefaultVadModel, getDefaultDiarizationModel, setDefaultDiarizationModel, type ModelInfoDto } from "./api/recorder";
 import { downloadModel, listDownloadableModels, pauseModelDownload, subscribeToModelDownloads, type DownloadableModel } from "./api/recorder";
 
 export default function InstalledModels() {
   const [defaultModel, setDefaultModel] = useState<string | null>(null);
   const [defaultVad, setDefaultVad] = useState<string | null>(null);
+  const [defaultDiarizer, setDefaultDiarizer] = useState<string | null>(null);
   const [models, setModels] = useState<ModelInfoDto[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [sourcePath, setSourcePath] = useState("");
   const [importing, setImporting] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
@@ -35,8 +35,8 @@ export default function InstalledModels() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([listModels(), getDefaultFinalModel(), getDefaultVadModel()]).then(([result, preferred, vad]) => {
-      if (active) { setModels(result); setDefaultModel(preferred); setDefaultVad(vad); setError(null); }
+    Promise.all([listModels(), getDefaultFinalModel(), getDefaultVadModel(), getDefaultDiarizationModel()]).then(([result, preferred, vad, diarizer]) => {
+      if (active) { setModels(result); setDefaultModel(preferred); setDefaultVad(vad); setDefaultDiarizer(diarizer); setError(null); }
     }).catch((cause: unknown) => {
       if (active) { setModels(null); setError(`Unable to load models: ${String(cause)}`); }
     });
@@ -44,13 +44,13 @@ export default function InstalledModels() {
   }, [revision]);
 
   async function handleImport() {
-    if (!sourcePath.trim() || importing) return;
+    if (importing) return;
     setImporting(true);
     setError(null);
     setMessage(null);
     try {
-      await importModel(sourcePath.trim());
-      setSourcePath("");
+      const imported = await importModel();
+      if (!imported) return;
       setMessage("Model imported.");
       setRevision((value) => value + 1);
     } catch (cause) { setError(`Unable to import model: ${String(cause)}`); }
@@ -75,7 +75,7 @@ export default function InstalledModels() {
     }
   }
 
-  return <section className="orca-card orca-installed-models" aria-label="Installed models">
+  return <section className="orca-card orca-installed-models" id="installed-models" aria-label="Installed models">
     <h2 className="orca-card-title">Installed models</h2>
     <p>Models in the configured model folder are detected when refreshed.</p>
     <label>Default final transcription model
@@ -101,12 +101,25 @@ export default function InstalledModels() {
           <option key={model.id} value={model.id}>{model.name}</option>)}
       </select>
     </label>
-    <button type="button" className="orca-btn orca-btn-sm" onClick={() => { setError(null); setModels(null); setRevision((value) => value + 1); }}>Refresh models</button>
+    <label>Default speaker identification model
+      <select value={defaultDiarizer ?? ""} onChange={(event) => {
+        const selected = event.target.value || null;
+        void setDefaultDiarizationModel(selected).then(() => { setDefaultDiarizer(selected); setError(null); })
+          .catch((cause) => setError(`Unable to save speaker identification model: ${String(cause)}`));
+      }}>
+        <option value="">None</option>
+        {defaultDiarizer && models && !models.some(model => model.id === defaultDiarizer) &&
+          <option value={defaultDiarizer}>Unavailable: {defaultDiarizer}</option>}
+        {models?.filter(model => model.roles.includes("diarize")).map(model =>
+          <option key={model.id} value={model.id}>{model.name}</option>)}
+      </select>
+    </label>
+
     {catalog.length > 0 && <div>
       <h3>Available downloads</h3>
       <ul>
         {catalog.map(model => <li key={model.id}>
-          <strong>{model.name}</strong> · {model.role === "vad" ? "Speech detection" : "Transcription"} · {(model.size / (1024 * 1024)).toFixed(1)} MB · {model.license}
+          <strong>{model.name}</strong> · {model.role === "vad" ? "Speech detection" : model.role === "diarization" ? "Speaker diarization" : "Transcription"} · {(model.size / (1024 * 1024)).toFixed(1)} MB · {model.license}
           {models?.some(installed => installed.file_name === model.file_name) ? <span> · Installed</span>
             : download?.id === model.id ? <>
               <progress aria-label={`Downloading ${model.name}`} value={download.downloaded} max={model.size} />
@@ -117,16 +130,12 @@ export default function InstalledModels() {
         </li>)}
       </ul>
     </div>}
-    <form onSubmit={(event) => { event.preventDefault(); void handleImport(); }}>
-      <label htmlFor="model-import-path">Path to a local GGUF model</label>
-      <input id="model-import-path" className="orca-input" value={sourcePath} onChange={(event) => setSourcePath(event.target.value)} disabled={importing} />
-      <button type="submit" className="orca-btn orca-btn-sm" disabled={importing || !sourcePath.trim()}>{importing ? "Importing..." : "Import model"}</button>
-    </form>
+    <button type="button" className="orca-btn orca-btn-sm" disabled={importing} onClick={() => void handleImport()}>{importing ? "Importing..." : "Import GGUF model"}</button>
     {message && <p role="status">{message}</p>}
     {error ? <p role="alert">{error}</p> : models === null ? <p role="status">Loading models...</p> : models.length === 0 ? <p>No models found.</p> : (
       <ul>
         {models.map((model) => <li key={model.id}>
-          <strong>{model.name}</strong> <span>({model.is_bundled ? "Bundled" : "Local"})</span>
+          <strong>{model.name}</strong> <span>(Local)</span>
           <div>{model.file_name} · {(model.size_bytes / (1024 * 1024)).toFixed(1)} MB</div>
           <div>Detected role: {model.roles.join(", ") || "Unknown"}{model.max_speakers ? ` · Up to ${model.max_speakers} speakers` : ""}</div>
         </li>)}

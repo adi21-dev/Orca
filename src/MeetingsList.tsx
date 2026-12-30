@@ -1,11 +1,12 @@
-import { useEffect, useState } from "react";
-import { addMeetingTag, listMeetingTags, removeMeetingTag, searchMeetingContent, type MeetingSummaryDto } from "./api/recorder";
+import { Fragment, useEffect, useState } from "react";
+import { addMeetingTag, listMeetingTags, removeMeetingTag, searchMeetingContent, type MeetingSummaryDto, type SearchHitDto } from "./api/recorder";
 import { IconRefresh } from "./components/Icons";
 
 interface MeetingsListProps {
   meetings: MeetingSummaryDto[];
   selectedMeetingId: string | null;
   onSelect: (meetingId: string) => void;
+  onOpenHit?: (hit: SearchHitDto) => void;
   onRefresh: () => void;
   disabled?: boolean;
 }
@@ -41,10 +42,43 @@ function highlightMatch(text: string, query: string) {
   return <>{text.slice(0, index)}<mark>{text.slice(index, index + query.length)}</mark>{text.slice(index + query.length)}</>;
 }
 
+function renderSnippet(snippet: string) {
+  const pieces: { text: string; start: number; highlighted: boolean }[] = [];
+  let cursor = 0;
+  while (cursor < snippet.length) {
+    const start = snippet.indexOf("\u0001", cursor);
+    if (start < 0) {
+      pieces.push({ text: snippet.slice(cursor), start: cursor, highlighted: false });
+      break;
+    }
+    if (start > cursor) pieces.push({ text: snippet.slice(cursor, start), start: cursor, highlighted: false });
+    const end = snippet.indexOf("\u0002", start + 1);
+    if (end < 0) {
+      pieces.push({ text: snippet.slice(start + 1), start, highlighted: true });
+      break;
+    }
+    pieces.push({ text: snippet.slice(start + 1, end), start, highlighted: true });
+    cursor = end + 1;
+  }
+  return (
+    <>
+      {pieces.map((piece) => piece.highlighted
+        ? <mark key={piece.start}>{piece.text}</mark>
+        : <Fragment key={piece.start}>{piece.text}</Fragment>)}
+    </>
+  );
+}
+
+function formatTimestamp(ms: number): string {
+  const totalSeconds = Math.floor(ms / 1000);
+  return `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, "0")}`;
+}
+
 export default function MeetingsList({
   meetings,
   selectedMeetingId,
   onSelect,
+  onOpenHit,
   onRefresh,
   disabled = false,
 }: MeetingsListProps) {
@@ -75,9 +109,9 @@ export default function MeetingsList({
   const selectedTags = tags.filter((tag) => tag[0] === selectedMeetingId);
   const [search, setSearch] = useState("");
   const query = search.trim().toLocaleLowerCase();
-  const scopedMatch = /^(title|notes|tag|speaker|transcript):/i.exec(query);
+  const scopedMatch = /^(title|notes|tag|speaker|transcript|marker):/i.exec(query);
   const highlightQuery = scopedMatch ? query.slice(scopedMatch[0].length).trim() : query;
-  const [matches, setMatches] = useState<[string, string, string][]>([]);
+  const [matches, setMatches] = useState<SearchHitDto[]>([]);
   const [searchError, setSearchError] = useState(false);
   const [loading, setLoading] = useState(false);
   useEffect(() => {
@@ -89,7 +123,7 @@ export default function MeetingsList({
     }, 200);
     return () => { active = false; clearTimeout(timer); };
   }, [query, meetings, tags]);
-  const filteredMeetings = meetings.filter((meeting) => (!tagFilter || tags.some((tag) => tag[0] === meeting.meeting_id && tag[1] === tagFilter)) && ((!scopedMatch && meeting.title.toLocaleLowerCase().includes(query)) || (!!query && matches.some((match) => match[0] === meeting.meeting_id)) ));
+  const filteredMeetings = meetings.filter((meeting) => (!tagFilter || tags.some((tag) => tag[0] === meeting.meeting_id && tag[1] === tagFilter)) && ((!scopedMatch && meeting.title.toLocaleLowerCase().includes(query)) || (!!query && matches.some((hit) => hit.meeting_id === meeting.meeting_id)) ));
 
   return (
     <section className="orca-meetings" aria-label="Saved Meetings">
@@ -131,8 +165,8 @@ export default function MeetingsList({
         </form>
       </div>}
       {tagError && <div role="alert">{tagError}</div>}
-      {searchError && <div role="alert">Unable to search notes and transcripts.</div>}
-      {loading && <div role="status">Searching notes and transcripts…</div>}
+      {searchError && <div role="alert">Unable to search meeting content.</div>}
+      {loading && <div role="status">Searching meeting content…</div>}
       {meetings.length === 0 ? (
         <div className="orca-meetings-empty">
           No saved recordings yet.
@@ -147,20 +181,38 @@ export default function MeetingsList({
             const isSelected = meeting.meeting_id === selectedMeetingId;
             const codecLabel = meeting.audio_codec ? meeting.audio_codec.toUpperCase() : "RAW";
             return (
-              <button
+              <article
                 key={meeting.meeting_id}
-                type="button"
-                disabled={disabled}
-                onClick={() => onSelect(meeting.meeting_id)}
-                className={`orca-meeting-item${isSelected ? " is-selected" : ""}`}
-                aria-current={isSelected ? "true" : undefined}
+                className={`orca-meeting-item${isSelected ? " is-selected" : ""}${disabled ? " is-disabled" : ""}`}
               >
                 <div className="orca-meeting-row">
-                  <span className="orca-meeting-name">{highlightMatch(meeting.title, highlightQuery)}</span>
+                  <button
+                    type="button"
+                    className="orca-meeting-title-button"
+                    disabled={disabled}
+                    onClick={() => onSelect(meeting.meeting_id)}
+                    aria-current={isSelected ? "true" : undefined}
+                  >
+                    <span className="orca-meeting-name">{highlightMatch(meeting.title, highlightQuery)}</span>
+                  </button>
                   <span className="orca-meeting-meta">{formatDuration(meeting.duration_ms)}</span>
                 </div>
                 <div className="orca-meeting-meta">{formatDateShort(meeting.start_time_ms)}</div>
-                {query && matches.filter((match) => match[0] === meeting.meeting_id).slice(0, 1).map((match) => <div className="orca-meeting-meta" key={match[1]}>{match[1]}: …{highlightMatch(match[2], highlightQuery)}…</div>)}
+                {query && matches.filter((hit) => hit.meeting_id === meeting.meeting_id).slice(0, 3).map((hit) => {
+                  const timestamp = hit.start_ms === null ? null : formatTimestamp(hit.start_ms);
+                  return (
+                    <button
+                      type="button"
+                      className="orca-meeting-hit"
+                      key={`${hit.kind}-${hit.start_ms}-${hit.source}-${hit.speaker}-${hit.snippet}`}
+                      disabled={disabled}
+                      aria-label={timestamp === null ? `Open ${hit.kind} search match` : `Open ${hit.kind} match at ${timestamp}`}
+                      onClick={() => onOpenHit ? onOpenHit(hit) : onSelect(meeting.meeting_id)}
+                    >
+                      {hit.kind}{timestamp === null ? "" : ` [${timestamp}]`}: …{renderSnippet(hit.snippet)}…
+                    </button>
+                  );
+                })}
                 <div className="orca-meeting-badges">
                   {(meeting.status === "interrupted" || meeting.status === "failed") && <span className="orca-badge is-warning">{meeting.status === "interrupted" ? "Interrupted" : "Failed"}</span>}
                   <span className="orca-badge is-codec">{codecLabel}</span>
@@ -169,7 +221,7 @@ export default function MeetingsList({
                     {meeting.version_count} v{meeting.version_count === 1 ? "" : "s"}
                   </span>
                 </div>
-              </button>
+              </article>
             );
           })}
         </div>

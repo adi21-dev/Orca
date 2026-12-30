@@ -45,6 +45,11 @@ vi.mock("./api/recorder", () => ({
   pauseProcessingJob: vi.fn().mockResolvedValue(true),
   resumeProcessingJob: vi.fn().mockResolvedValue(true),
   getDefaultVadModel: vi.fn().mockResolvedValue(null),
+  getDefaultDiarizationModel: vi.fn().mockResolvedValue(null),
+  setDefaultDiarizationModel: vi.fn().mockResolvedValue(undefined),
+  getAutoDiarize: vi.fn().mockResolvedValue(true),
+  setAutoDiarize: vi.fn().mockResolvedValue(undefined),
+  startDiarization: vi.fn(),
   listDownloadableModels: vi.fn().mockResolvedValue([]),
   subscribeToModelDownloads: vi.fn().mockResolvedValue(() => undefined),
   setDefaultVadModel: vi.fn().mockResolvedValue(undefined),
@@ -56,6 +61,8 @@ vi.mock("./api/recorder", () => ({
   getAutomaticModelBlockedCount: vi.fn().mockResolvedValue(0),
   getProcessingQueue: vi.fn().mockResolvedValue([]),
   setIdlePluggedScheduling: vi.fn().mockResolvedValue(undefined),
+  getTranscriptionSettings: vi.fn().mockResolvedValue({ punctuation: true, language: null, vocabulary: [] }),
+  setTranscriptionSettings: vi.fn().mockResolvedValue(undefined),
   importModel: vi.fn(),
   getMeetingTranscript: vi.fn(),
   setActiveTranscriptVersion: vi.fn(),
@@ -73,6 +80,9 @@ vi.mock("./api/recorder", () => ({
   confirmStorageMoveCleanup: vi.fn(),
   subscribeToStorageMigrationProgress: vi.fn(),
 }));
+vi.mock("@tauri-apps/api/core", () => ({
+  convertFileSrc: vi.fn((path: string) => path),
+}));
 
 const devices: recorder.AudioDevices = {
   microphones: [{ id: "mic-1", name: "Microphone", is_default: true }],
@@ -81,6 +91,7 @@ const devices: recorder.AudioDevices = {
 
 const transcript: recorder.TranscriptEvent = {
   time_ms: 65_000,
+  end_ms: 67_000,
   source: "microphone",
   speaker: "You",
   text: "Hello from the microphone",
@@ -117,13 +128,15 @@ describe("App", () => {
     vi.mocked(recorder.listMeetings).mockReset().mockResolvedValue([]);
     vi.mocked(recorder.listModels).mockReset().mockResolvedValue([
       {
-        id: "bundled:whisper-base.en-Q5_K_M.gguf",
+        id: "local:whisper-base.en-Q5_K_M.gguf",
         name: "whisper-base.en-Q5_K_M",
         file_name: "whisper-base.en-Q5_K_M.gguf",
         size_bytes: 58_000_000,
-        is_bundled: true,
         roles: ["asr"],
         max_speakers: null,
+        capabilities_verified: true,
+        languages: ["en"],
+        supports_streaming: false,
       },
     ]);
     vi.mocked(recorder.getMeetingTranscript).mockReset().mockResolvedValue({
@@ -150,7 +163,10 @@ describe("App", () => {
     vi.mocked(recorder.subscribeToStorageMigrationProgress).mockReset().mockResolvedValue(vi.fn());
   });
 
-  afterEach(() => cleanup());
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
 
   it("pauses and resumes a queued transcription job", async () => {
     vi.mocked(recorder.getMeetingJobs).mockResolvedValueOnce([[12, "retranscribe", "queued", 0.25, null, true, 1]])
@@ -215,6 +231,51 @@ describe("App", () => {
     expect(screen.getByText(/live transcription may be incomplete/i)).toBeInTheDocument();
   });
 
+  it("shows an informational no-model message while recording continues", async () => {
+    let onWarning = () => {};
+    vi.mocked(recorder.listModels).mockResolvedValue([]);
+    vi.mocked(recorder.subscribeToLiveTranscriptionIncomplete).mockImplementationOnce(async (handler) => {
+      onWarning = handler;
+      return () => {};
+    });
+    render(<App />);
+    await startRecording();
+    act(() => onWarning());
+    expect(screen.getAllByText(/no live model installed/i).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/may be incomplete/i)).not.toBeInTheDocument();
+    expect(screen.getByText("RECORDING")).toBeInTheDocument();
+  });
+
+  it("offers dismissible first-run model setup with size and licence until dismissed", async () => {
+    vi.mocked(recorder.listModels).mockResolvedValue([]);
+    vi.mocked(recorder.listDownloadableModels).mockResolvedValue([
+      {
+        id: "whisper-base-en-q5",
+        name: "Whisper base English",
+        role: "asr",
+        license: "MIT",
+        license_url: "https://example.com/license",
+        languages: ["en"],
+        streaming: false,
+        max_speakers: null,
+        size: 58_000_000,
+        url: "https://example.com/model.gguf",
+        file_name: "whisper-base-en-q5.gguf",
+      },
+    ]);
+    window.localStorage.removeItem("orca.firstRunModelsDismissed");
+    const { unmount } = render(<App />);
+    expect(await screen.findByText(/Licence:/)).toHaveTextContent("55 MB");
+    expect(screen.getByRole("link", { name: "MIT" })).toHaveAttribute("href", "https://example.com/license");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss model setup" }));
+    expect(screen.queryByText("Set up a transcription model")).not.toBeInTheDocument();
+    unmount();
+    render(<App />);
+    await waitFor(() => expect(recorder.listModels).toHaveBeenCalled());
+    expect(screen.queryByText("Set up a transcription model")).not.toBeInTheDocument();
+    window.localStorage.removeItem("orca.firstRunModelsDismissed");
+  });
+
   it("does not replace the current transcript when another meeting finishes", async () => {
     let onProgress: (value: recorder.RetranscriptionProgressDto) => void = () => {};
     vi.mocked(recorder.subscribeToRetranscriptionProgress).mockImplementationOnce(async (handler) => { onProgress = handler; return () => {}; });
@@ -243,11 +304,37 @@ describe("App", () => {
     await waitFor(() => expect(checkbox).toBeChecked());
   });
 
+  it("saves punctuation, model-limited language, and vocabulary", async () => {
+    vi.mocked(recorder.getTranscriptionSettings).mockResolvedValueOnce({ punctuation: true, language: null, vocabulary: ["Orca"] });
+    vi.mocked(recorder.getDefaultFinalModel).mockResolvedValueOnce("local:m.gguf");
+    vi.mocked(recorder.listModels).mockResolvedValueOnce([
+      { id: "local:m.gguf", name: "M", file_name: "m.gguf", size_bytes: 10, roles: ["asr"], max_speakers: null, capabilities_verified: true, languages: ["en", "de"], supports_streaming: false },
+    ]);
+    render(<TranscriptionSettings />);
+    const language = await screen.findByLabelText("Transcription language");
+    const options = within(language).getAllByRole("option").map((option) => option.textContent);
+    expect(options).toEqual(["Auto-detect", "en", "de"]);
+    fireEvent.change(language, { target: { value: "de" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: /automatic punctuation/i }));
+    fireEvent.change(screen.getByLabelText("Custom vocabulary"), { target: { value: "Orca\n\n Acme " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save transcription settings" }));
+    await waitFor(() => expect(recorder.setTranscriptionSettings).toHaveBeenCalledWith({ punctuation: false, language: "de", vocabulary: ["Orca", "Acme"] }));
+  });
+
+  it("rejects vocabulary terms longer than 64 characters without saving", async () => {
+    render(<TranscriptionSettings />);
+    const vocabulary = await screen.findByLabelText("Custom vocabulary");
+    fireEvent.change(vocabulary, { target: { value: "x".repeat(65) } });
+    fireEvent.click(screen.getByRole("button", { name: "Save transcription settings" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("64 characters");
+    expect(recorder.setTranscriptionSettings).not.toHaveBeenCalled();
+  });
+
   it("selects the saved final model for manual retranscription", async () => {
     vi.mocked(recorder.getDefaultFinalModel).mockResolvedValueOnce("local:chosen.gguf");
     vi.mocked(recorder.listModels).mockResolvedValueOnce([
-      { id: "local:first.gguf", name: "First", file_name: "first.gguf", size_bytes: 10, is_bundled: false, roles: ["asr"], max_speakers: null },
-      { id: "local:chosen.gguf", name: "Chosen", file_name: "chosen.gguf", size_bytes: 10, is_bundled: false, roles: ["asr"], max_speakers: null },
+      { id: "local:first.gguf", name: "First", file_name: "first.gguf", size_bytes: 10, roles: ["asr"], max_speakers: null, capabilities_verified: true, languages: ["en"], supports_streaming: false },
+      { id: "local:chosen.gguf", name: "Chosen", file_name: "chosen.gguf", size_bytes: 10, roles: ["asr"], max_speakers: null, capabilities_verified: true, languages: ["en"], supports_streaming: false },
     ]);
     render(<RetranscribeModal meetingId="m" isOpen progress={null} onClose={() => {}} onStarted={() => {}} />);
     await waitFor(() => expect(screen.getByLabelText("Transcription Model (ASR)")).toHaveValue("local:chosen.gguf"));
@@ -461,6 +548,173 @@ describe("App", () => {
     await waitFor(() => expect(unlisten).toHaveBeenCalledOnce());
   });
 
+  it("opens a transcript search result at its source timestamp", async () => {
+    const meeting: recorder.MeetingSummaryDto = {
+      meeting_id: "search-meeting",
+      title: "Search meeting",
+      start_time_ms: 1_700_000_000_000,
+      duration_ms: 180_000,
+      status: "completed",
+      microphone_recording: "C:\\data\\search-meeting\\mic.flac",
+      system_recording: "C:\\data\\search-meeting\\sys.flac",
+      audio_codec: "flac",
+      total_size_bytes: 1_048_576,
+      active_version_id: 1,
+      version_count: 1,
+    };
+    const version: recorder.TranscriptVersionDto = {
+      id: 1,
+      meeting_id: meeting.meeting_id,
+      created_at_ms: meeting.start_time_ms,
+      kind: "retranscribe",
+      reason: "manual",
+      model_id: "model",
+      model_name: "Model",
+      diarization_model_id: null,
+      requested_speakers: null,
+      detected_speakers: null,
+      segment_count: 1,
+    };
+    const hit: recorder.SearchHitDto = {
+      meeting_id: meeting.meeting_id,
+      kind: "Transcript",
+      snippet: "\u0001roadmap\u0002",
+      start_ms: 125_000,
+      source: "system",
+      speaker: "Remote",
+    };
+    vi.mocked(recorder.listMeetings).mockResolvedValue([meeting]);
+    vi.mocked(recorder.searchMeetingContent).mockReset().mockResolvedValue([hit]);
+    vi.mocked(recorder.getMeetingTranscript).mockResolvedValueOnce({
+      meeting_id: meeting.meeting_id,
+      active_version_id: 1,
+      selected_version: version,
+      versions: [version],
+      segments: [{
+        id: 15,
+        source: "system",
+        speaker: "Remote",
+        start_ms: 125_000,
+        end_ms: 130_000,
+        text: "Discuss the roadmap",
+        is_edited: false,
+      }],
+    });
+    const setCurrentTime = vi.spyOn(HTMLMediaElement.prototype, "currentTime", "set");
+
+    render(<App />);
+    await readyToRecord();
+    fireEvent.change(screen.getByRole("searchbox", { name: /search meetings/i }), { target: { value: "roadmap" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Open Transcript match at 2:05" }));
+    await waitFor(() => expect(screen.getByText("Discuss the roadmap")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByLabelText("Audio source")).toHaveValue("system"));
+    const audio = await screen.findByLabelText("Recording audio");
+    fireEvent.loadedMetadata(audio);
+    await waitFor(() => expect(setCurrentTime).toHaveBeenCalledWith(125));
+    expect(screen.getByRole("button", { name: "Final" })).toHaveAttribute("aria-pressed", "true");
+    setCurrentTime.mockRestore();
+  });
+
+  it("identifies speakers with the default diarizer and shows the detected count", async () => {
+    const meeting: recorder.MeetingSummaryDto = {
+      meeting_id: "m-1",
+      title: "Standup",
+      start_time_ms: 1_700_000_000_000,
+      duration_ms: 120_000,
+      status: "completed",
+      microphone_recording: "C:\\data\\m-1\\mic.flac",
+      system_recording: "C:\\data\\m-1\\sys.flac",
+      audio_codec: "flac",
+      total_size_bytes: 1_048_576,
+      active_version_id: 1,
+      version_count: 1,
+    };
+    const version: recorder.TranscriptVersionDto = {
+      id: 1,
+      meeting_id: "m-1",
+      created_at_ms: meeting.start_time_ms,
+      kind: "retranscribe",
+      reason: "manual",
+      model_id: "asr",
+      model_name: "ASR",
+      diarization_model_id: null,
+      requested_speakers: null,
+      detected_speakers: 3,
+      segment_count: 1,
+    };
+    vi.mocked(recorder.listMeetings).mockResolvedValue([meeting]);
+    vi.mocked(recorder.getMeetingTranscript).mockResolvedValue({
+      meeting_id: "m-1",
+      active_version_id: 1,
+      selected_version: version,
+      versions: [version],
+      segments: [{ id: 10, source: "system", speaker: "Remote 1", start_ms: 5_000, end_ms: 10_000, text: "Saved segment text", is_edited: false }],
+    });
+    vi.mocked(recorder.getDefaultDiarizationModel).mockResolvedValue("sortformer");
+    vi.mocked(recorder.startDiarization).mockResolvedValue(7);
+
+    render(<App />);
+    await readyToRecord();
+
+    fireEvent.click(await screen.findByText("Standup"));
+    expect(await screen.findByText("Speakers auto-detected: 3")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Identify speakers" }));
+    await waitFor(() =>
+      expect(recorder.startDiarization).toHaveBeenCalledWith({
+        meeting_id: "m-1",
+        diarization_model_id: "sortformer",
+        num_speakers: null,
+      }),
+    );
+  });
+
+  it("asks for a speaker model before identifying speakers when none is selected", async () => {
+    const meeting: recorder.MeetingSummaryDto = {
+      meeting_id: "m-2",
+      title: "Review",
+      start_time_ms: 1_700_000_000_000,
+      duration_ms: 60_000,
+      status: "completed",
+      microphone_recording: "C:\\data\\m-2\\mic.flac",
+      system_recording: "C:\\data\\m-2\\sys.flac",
+      audio_codec: "flac",
+      total_size_bytes: 1_048_576,
+      active_version_id: 1,
+      version_count: 1,
+    };
+    const version: recorder.TranscriptVersionDto = {
+      id: 1,
+      meeting_id: "m-2",
+      created_at_ms: meeting.start_time_ms,
+      kind: "retranscribe",
+      reason: "manual",
+      model_id: "asr",
+      model_name: "ASR",
+      diarization_model_id: null,
+      requested_speakers: null,
+      detected_speakers: null,
+      segment_count: 1,
+    };
+    vi.mocked(recorder.listMeetings).mockResolvedValue([meeting]);
+    vi.mocked(recorder.getMeetingTranscript).mockResolvedValue({
+      meeting_id: "m-2",
+      active_version_id: 1,
+      selected_version: version,
+      versions: [version],
+      segments: [{ id: 11, source: "system", speaker: "Remote", start_ms: 0, end_ms: 4_000, text: "Hello", is_edited: false }],
+    });
+    vi.mocked(recorder.getDefaultDiarizationModel).mockResolvedValue(null);
+    vi.mocked(recorder.startDiarization).mockClear();
+
+    render(<App />);
+    await readyToRecord();
+
+    fireEvent.click(await screen.findByText("Review"));
+    fireEvent.click(await screen.findByRole("button", { name: "Identify speakers" }));
+    expect(await screen.findByText(/Choose one in Settings/)).toBeInTheDocument();
+    expect(recorder.startDiarization).not.toHaveBeenCalled();
+  });
+
   it("loads a saved meeting and starts re-transcription with chosen model and speakers", async () => {
     vi.mocked(recorder.listMeetings).mockResolvedValue([
       {
@@ -556,7 +810,7 @@ describe("App", () => {
 
     await waitFor(() =>
       expect(screen.getByLabelText("Transcription Model (ASR)")).toHaveValue(
-        "bundled:whisper-base.en-Q5_K_M.gguf",
+        "local:whisper-base.en-Q5_K_M.gguf",
       ),
     );
 
@@ -569,7 +823,7 @@ describe("App", () => {
     await waitFor(() =>
       expect(recorder.startRetranscription).toHaveBeenCalledWith({
         meeting_id: "m-1",
-        asr_model_id: "bundled:whisper-base.en-Q5_K_M.gguf",
+        asr_model_id: "local:whisper-base.en-Q5_K_M.gguf",
         diarization_model_id: null,
         num_speakers: 3,
       }),

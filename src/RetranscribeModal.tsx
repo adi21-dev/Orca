@@ -248,8 +248,7 @@ export default function RetranscribeModal({
                   ) : (
                     asrModels.map((model) => (
                       <option key={model.id} value={model.id}>
-                        {model.name} ({formatSizeMb(model.size_bytes)}
-                        {model.is_bundled ? ", bundled" : ", local"})
+                        {model.name} ({formatSizeMb(model.size_bytes)}, local)
                       </option>
                     ))
                   )}

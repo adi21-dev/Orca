@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, expect, it, vi } from "vitest";
 import MeetingsList from "./MeetingsList";
 vi.mock("./api/recorder", () => ({ searchMeetingContent: vi.fn().mockResolvedValue([]), listMeetingTags: vi.fn().mockResolvedValue([]), addMeetingTag: vi.fn(), removeMeetingTag: vi.fn() }));
-import { addMeetingTag, listMeetingTags, searchMeetingContent, type MeetingSummaryDto } from "./api/recorder";
+import { addMeetingTag, listMeetingTags, searchMeetingContent, type MeetingSummaryDto, type SearchHitDto } from "./api/recorder";
 
 afterEach(cleanup);
 
@@ -55,9 +55,27 @@ it("refreshes an active search after adding a tag", async () => {
 it("uses the field value to highlight scoped search results", async () => {
   const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: null, system_recording: null, audio_codec: null, total_size_bytes: 0, active_version_id: null, version_count: 0 };
   vi.mocked(listMeetingTags).mockResolvedValue([]);
-  vi.mocked(searchMeetingContent).mockResolvedValue([["m", "Speaker", "Alice"]]);
+  const hit: SearchHitDto = { meeting_id: "m", kind: "Speaker", snippet: "\u0001Alice\u0002", start_ms: 125_000, source: "system", speaker: "Alice" };
+  vi.mocked(searchMeetingContent).mockResolvedValue([hit]);
   render(<MeetingsList meetings={[meeting]} selectedMeetingId={null} onSelect={vi.fn()} onRefresh={vi.fn()} />);
   fireEvent.change(screen.getByRole("searchbox", { name: /search meetings/i }), { target: { value: "speaker:Alice" } });
   const match = await screen.findByText("Alice");
   expect(match.tagName).toBe("MARK");
+  expect(screen.getByRole("button", { name: "Open Speaker match at 2:05" })).toHaveTextContent("Speaker [2:05]: …Alice…");
+});
+
+it("opens a timestamped search hit without selecting its parent meeting row", async () => {
+  const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: null, system_recording: null, audio_codec: null, total_size_bytes: 0, active_version_id: null, version_count: 0 };
+  const onSelect = vi.fn();
+  const onOpenHit = vi.fn();
+  const hit: SearchHitDto = { meeting_id: "m", kind: "Transcript", snippet: "\u0001road\u0002", start_ms: 125_000, source: "system", speaker: "Alice" };
+  vi.mocked(listMeetingTags).mockResolvedValue([]);
+  vi.mocked(searchMeetingContent).mockResolvedValue([hit]);
+  render(<MeetingsList meetings={[meeting]} selectedMeetingId={null} onSelect={onSelect} onOpenHit={onOpenHit} onRefresh={vi.fn()} />);
+  fireEvent.change(screen.getByRole("searchbox", { name: /search meetings/i }), { target: { value: "road" } });
+
+  const hitButton = await screen.findByRole("button", { name: /open transcript match at 2:05/i });
+  fireEvent.click(hitButton);
+  expect(onOpenHit).toHaveBeenCalledWith(hit);
+  expect(onSelect).not.toHaveBeenCalled();
 });
