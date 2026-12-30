@@ -22,7 +22,7 @@ const FAILURE_MESSAGE =
 const SLEEP_MESSAGE =
   "Recording stopped after sleep or a prolonged interruption. Captured audio may be incomplete; start a new recording to continue.";
 const LOW_DISK_MESSAGE =
-  "Recording stopped because disk space is low. Captured audio was saved as WAV; free space before recording again.";
+  "Recording stopped because disk space is low. Free space and check the saved WAV files for missing audio before recording again.";
 const RECOVERY_NOTICE =
   "Interrupted recordings were detected or repaired. Check the saved meetings list for details.";
 const DISK_WARNING_NOTICE =

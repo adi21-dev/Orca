@@ -267,6 +267,10 @@ pub(crate) fn start_recording(
             .as_ref()
             .err()
             .is_some_and(|e| e.downcast_ref::<crate::audio::LowDiskStop>().is_some());
+        let disk_full = pipeline_result
+            .as_ref()
+            .err()
+            .is_some_and(crate::audio::disk_full);
         let sleep_interrupted = pipeline_result
             .as_ref()
             .err()
@@ -283,7 +287,7 @@ pub(crate) fn start_recording(
 
         recorder_state.finish(&meeting_id);
         refresh_recording_title(&app, &recorder_state);
-        if low_disk {
+        if low_disk || disk_full {
             let _ = app.emit("recording-low-disk", ());
         } else if sleep_interrupted {
             let _ = app.emit("recording-sleep-stop", ());

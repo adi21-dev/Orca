@@ -30,6 +30,17 @@ const TRANSCRIBE_CHUNK: usize = 16000 / 4;
 const LIVE_QUEUE_CHUNKS: usize = 80;
 const SLEEP_GAP_THRESHOLD: Duration = Duration::from_secs(2);
 
+// Windows can report a full volume between free-space polls, including on flush.
+pub(crate) fn disk_full(error: &anyhow::Error) -> bool {
+    fn full(io: &std::io::Error) -> bool {
+        io.kind() == std::io::ErrorKind::StorageFull || matches!(io.raw_os_error(), Some(39 | 112))
+    }
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(full)
+            || matches!(cause.downcast_ref::<hound::Error>(), Some(hound::Error::IoError(io)) if full(io))
+    })
+}
+
 #[derive(Debug)]
 pub(crate) struct LowDiskStop;
 impl std::fmt::Display for LowDiskStop {
@@ -409,6 +420,23 @@ pub(crate) fn run_pipeline(
 #[cfg(test)]
 mod tests {
     use super::{duration_ms_for_samples, sleep_gap_detected};
+
+    #[test]
+    fn detects_full_volume_during_native_and_derived_writes() {
+        for code in [39, 112] {
+            let io = std::io::Error::from_raw_os_error(code);
+            assert!(super::disk_full(
+                &anyhow::Error::new(io).context("native WAV")
+            ));
+            let wav = hound::Error::IoError(std::io::Error::from_raw_os_error(code));
+            assert!(super::disk_full(
+                &anyhow::Error::new(wav).context("derived WAV")
+            ));
+        }
+        assert!(!super::disk_full(
+            &std::io::Error::from_raw_os_error(5).into()
+        ));
+    }
 
     #[test]
     fn detects_a_sleep_gap_without_platform_clock_dependencies() {

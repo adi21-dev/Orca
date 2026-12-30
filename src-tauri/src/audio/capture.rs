@@ -11,6 +11,34 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
+#[derive(Debug, PartialEq)]
+enum DiskAction {
+    Continue,
+    Warn,
+    Stop,
+}
+
+#[derive(Default)]
+struct DiskGuard {
+    warned: bool,
+}
+
+impl DiskGuard {
+    fn check(&mut self, available: u64, warning: u64, stop: u64) -> DiskAction {
+        if available < stop {
+            return DiskAction::Stop;
+        }
+        let low = available < warning;
+        let warn = low && !self.warned;
+        self.warned = low;
+        if warn {
+            DiskAction::Warn
+        } else {
+            DiskAction::Continue
+        }
+    }
+}
+
 /// Shared handles and limits for the capture loop.
 pub(super) struct CaptureContext<'a> {
     pub(super) app: &'a AppHandle,
@@ -45,7 +73,7 @@ pub(super) fn run_capture(
     let started = progress.started;
     let mut excluded = Duration::ZERO;
     let mut pause_started: Option<Instant> = None;
-    let mut disk_warning_sent = false;
+    let mut disk = DiskGuard::default();
     let mut last_tick = Instant::now();
     let mut last_heartbeat = Instant::now();
     let mut last_level_update = Instant::now();
@@ -61,16 +89,29 @@ pub(super) fn run_capture(
         let now = Instant::now();
         if now.duration_since(last_heartbeat) >= Duration::from_secs(5) {
             match available_space(ctx.recording_dir) {
-                Ok(bytes) if bytes < ctx.stop_bytes => {
-                    progress.low_disk = true;
-                    break;
-                }
-                Ok(bytes) if bytes < ctx.warning_bytes && !disk_warning_sent => {
-                    let _ = ctx.app.emit("recording-disk-warning", ());
-                    disk_warning_sent = true;
-                }
+                Ok(bytes) => match disk.check(bytes, ctx.warning_bytes, ctx.stop_bytes) {
+                    DiskAction::Stop => {
+                        progress.low_disk = true;
+                        events.log(
+                            progress.active_elapsed,
+                            "low_disk_stop",
+                            "",
+                            &bytes.to_string(),
+                        );
+                        break;
+                    }
+                    DiskAction::Warn => {
+                        events.log(
+                            progress.active_elapsed,
+                            "low_disk_warning",
+                            "",
+                            &bytes.to_string(),
+                        );
+                        let _ = ctx.app.emit("recording-disk-warning", ());
+                    }
+                    DiskAction::Continue => {}
+                },
                 Err(error) => tracing::warn!(%error, "unable to check recording disk space"),
-                _ => {}
             }
             // Checkpoint headers and buffered audio before advertising the heartbeat.
             mic.checkpoint_wav()?;
@@ -180,4 +221,26 @@ pub(super) fn run_capture(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiskAction::*, DiskGuard};
+
+    #[test]
+    fn warns_once_per_low_space_episode_and_stops_even_without_warning() {
+        let mut disk = DiskGuard::default();
+        for (bytes, expected) in [
+            (500, Continue),
+            (499, Warn),
+            (100, Continue),
+            (500, Continue),
+            (200, Warn),
+            (99, Stop),
+            (0, Stop),
+        ] {
+            assert_eq!(disk.check(bytes, 500, 100), expected);
+        }
+        assert_eq!(DiskGuard::default().check(0, 500, 100), Stop);
+    }
 }
