@@ -19,7 +19,7 @@ it("filters meeting titles case-insensitively and restores the list when cleared
   expect(screen.getByText("Alpha").tagName).toBe("MARK");
   expect(screen.queryByText("Weekly review")).not.toBeInTheDocument();
   fireEvent.change(search, { target: { value: "missing" } });
-  await waitFor(() => expect(screen.getByText("No meetings match your search or tag filter.")).toBeInTheDocument());
+  await waitFor(() => expect(screen.getByText("No meetings match your search or filters.")).toBeInTheDocument());
   fireEvent.change(search, { target: { value: "" } });
   expect(screen.getByText("Weekly review")).toBeInTheDocument();
 });
@@ -94,4 +94,20 @@ it("applies project changes to a selection and restores from trash", async () =>
   fireEvent.click(screen.getByText("Open Trash"));
   fireEvent.click(await screen.findByText("Restore"));
   await waitFor(() => expect(organizeMeetings).toHaveBeenCalledWith(["gone"],"restore",""));
+});
+
+it("combines speaker, project and star filters and sorts by duration", () => {
+  const item = { project:"Orca", starred:true, language:"en", has_notes:true, speakers:["Sam"], start_time_ms: 0, duration_ms: 1, status:"completed", microphone_recording:null, system_recording:null, audio_codec:null,total_size_bytes:0,active_version_id:null,version_count:0 };
+  const rows = [{...item,title:"Short",meeting_id:"a"}, {...item,title:"Long",meeting_id:"b",duration_ms:200}, {...item,title:"Other",meeting_id:"c",starred:false}, {...item,title:"External",meeting_id:"d",project:"Home"}, {...item,title:"Unknown",meeting_id:"e",speakers:[]}];
+  render(<MeetingsList meetings={rows} selectedMeetingId={null} onSelect={vi.fn()} onRefresh={vi.fn()} />);
+  fireEvent.click(screen.getByText("Filter and sort"));
+  fireEvent.change(screen.getByLabelText("Filter by project"), {target:{value:"Orca"}});
+  fireEvent.change(screen.getByLabelText("Filter by speaker"), {target:{value:"Sam"}});
+  fireEvent.click(screen.getByLabelText("Starred", {selector:"input"}));
+  fireEvent.change(screen.getByLabelText("Sort by"), {target:{value:"Duration"}});
+  expect(screen.getAllByRole("article")).toHaveLength(2);
+  expect(screen.getAllByRole("article")[0]).toHaveTextContent("Long");
+  fireEvent.click(screen.getByText("Clear filters and search"));
+  expect(screen.getAllByRole("article")).toHaveLength(5);
+  localStorage.clear();
 });

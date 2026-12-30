@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useState } from "react";
 import { addMeetingTag, listMeetingTags, removeMeetingTag, searchMeetingContent, type MeetingSummaryDto, type SearchHitDto } from "./api/recorder";
 import { listTrash, organizeMeetings, type MeetingAction } from "./api/recorder";
+import { useLibraryFilters } from "./LibraryFilters";
 import { IconRefresh } from "./components/Icons";
 
 interface MeetingsListProps {
@@ -132,8 +133,11 @@ export default function MeetingsList({
     }, 200);
     return () => { active = false; clearTimeout(timer); };
   }, [query, meetings, tags]);
-  const filteredMeetings = meetings.filter((meeting) => (!tagFilter || tags.some((tag) => tag[0] === meeting.meeting_id && tag[1] === tagFilter)) && ((!scopedMatch && meeting.title.toLocaleLowerCase().includes(query)) || (!!query && matches.some((hit) => hit.meeting_id === meeting.meeting_id)) ));
+  const results = meetings.filter((meeting) => (!tagFilter || tags.some((tag) => tag[0] === meeting.meeting_id && tag[1] === tagFilter)) && ((!scopedMatch && meeting.title.toLocaleLowerCase().includes(query)) || (!!query && matches.some((hit) => hit.meeting_id === meeting.meeting_id)) ));
 
+  const { items: filteredMeetings, controls, compact } = useLibraryFilters(meetings, results, () => {
+    setSearch(""); setTagFilter(""); setMatches([]); setLoading(false); setSearchError(false);
+  });
   const targets = bulk ? checked : selectedMeetingId ? [selectedMeetingId] : [];
   async function apply(ids: string[], kind: MeetingAction, name = "") {
     if (busy || disabled || !ids.length) return;
@@ -182,6 +186,7 @@ export default function MeetingsList({
         <option value="">All tags</option>
         {tagNames.map((name) => <option value={name} key={name}>{name}</option>)}
       </select>
+      {controls}
       <details className="orca-organize">
         <summary>Organize meetings</summary>
         <label><input type="checkbox" checked={bulk} onChange={(e) => { setChecked([]); setBulk(e.target.checked); }} /> Select multiple</label>
@@ -226,9 +231,9 @@ export default function MeetingsList({
           Start a session to capture and compress audio locally.
         </div>
       ) : filteredMeetings.length === 0 && !loading ? (
-        <div className="orca-meetings-empty" role="status">No meetings match your search or tag filter.</div>
+        <div className="orca-meetings-empty" role="status">No meetings match your search or filters.</div>
       ) : (
-        <div className="orca-meetings-list">
+        <div className={compact ? "orca-meetings-list is-compact" : "orca-meetings-list"}>
           {filteredMeetings.map((meeting) => {
             const isSelected = meeting.meeting_id === selectedMeetingId;
             const codecLabel = meeting.audio_codec ? meeting.audio_codec.toUpperCase() : "RAW";
