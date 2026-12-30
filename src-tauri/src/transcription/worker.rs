@@ -416,13 +416,28 @@ fn run_lane(
             Ok(())
         });
         let reader = scope.spawn(move || -> Result<()> {
+            let mut partial_start = None;
             while let Some(reply) = receive::<Reply>(&mut output)? {
+                if !matches!(&reply, Reply::Partial { .. })
+                    && let Some(start_ms) = partial_start.take()
+                {
+                    ctx.app.emit(
+                        "transcript-partial",
+                        TranscriptPartialEvent {
+                            start_ms,
+                            source: source.into(),
+                            committed: String::new(),
+                            tentative: String::new(),
+                        },
+                    )?;
+                }
                 match reply {
                     Reply::Partial {
                         start_ms,
                         committed,
                         tentative,
                     } => {
+                        partial_start = Some(start_ms);
                         ctx.app.emit(
                             "transcript-partial",
                             TranscriptPartialEvent {
@@ -503,6 +518,15 @@ fn spawn_lane(ctx: Arc<LaneContext>, source: &'static str, speaker: &'static str
     let (sender, rx) = mpsc::sync_channel(LANE_CAPACITY);
     let handle = thread::spawn(move || {
         if let Err(error) = run_lane(&ctx, source, speaker, rx) {
+            let _ = ctx.app.emit(
+                "transcript-partial",
+                TranscriptPartialEvent {
+                    start_ms: 0,
+                    source: source.into(),
+                    committed: String::new(),
+                    tentative: String::new(),
+                },
+            );
             ctx.failed.store(true, Ordering::Release);
             tracing::warn!(%error,source,"live inference unavailable");
         }

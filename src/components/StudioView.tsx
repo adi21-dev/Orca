@@ -1,4 +1,5 @@
 import { useCallback, type RefObject } from "react";
+import LivePreview from "./LivePreview";
 import LiveCopy from "../LiveCopy";
 import MeetingMarkers from "../MeetingMarkers";
 import type { RecordingPlayerHandle } from "../RecordingPlayer";
@@ -53,6 +54,7 @@ export default function StudioView({ playerRef }: StudioViewProps) {
         <TranscriptHeader />
         {isRecording && <LiveCopy lines={lines} />}
         <TranscriptList onSeek={seek} />
+        {isRecording && <LivePreview />}
       </section>
     </>
   );

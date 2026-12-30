@@ -1148,3 +1148,11 @@ input:focus-visible {
 
 .orca-installed-models { padding: 20px; margin-top: 16px; }
 .orca-installed-models li { margin-top: 12px; overflow-wrap: anywhere; }
+
+.orca-live-preview {
+  margin: 0;
+  padding: 8px 20px;
+  max-height: 6em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
