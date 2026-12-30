@@ -19,7 +19,7 @@ Development currently targets Windows 10/11 because capture uses WASAPI.
 
 - WebView2 Runtime.
 - Node.js 20+ and pnpm 10 (`npm i -g pnpm`).
-- Rust 1.85+ with edition 2024.
+- Rust 1.92+ with edition 2024.
 - Visual Studio Build Tools with **Desktop development with C++** and MSVC.
 - CMake 3.20+ on `PATH`.
 
