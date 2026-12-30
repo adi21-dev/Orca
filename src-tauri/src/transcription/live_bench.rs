@@ -39,7 +39,7 @@ fn paced_streaming() -> Result<()> {
         let model = SpeechModel::load(&path, cpu_only)?;
         println!("cpu_only={cpu_only} backend={}", model.backend());
         ensure!(model.supports_streaming(), "native streaming unavailable");
-        let mut session = model.session(None, &TranscriptionSettings::default())?;
+        let mut session = model.session_for(None, &TranscriptionSettings::default(), true)?;
         let mut stream = session.begin_stream()?;
         let load = start.elapsed();
         let clock = Instant::now();

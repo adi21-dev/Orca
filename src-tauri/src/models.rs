@@ -176,6 +176,9 @@ pub(crate) struct DiarizeRequestDto {
     export_to = "../../src/api/bindings/TranscriptionSettingsDto.ts"
 )]
 pub(crate) struct TranscriptionSettingsDto {
+    #[serde(default)]
+    #[ts(type = "'fast' | 'balanced' | 'accurate'")]
+    pub preset: crate::transcription::options::Preset,
     pub punctuation: bool,
     pub language: Option<String>,
     pub vocabulary: Vec<String>,

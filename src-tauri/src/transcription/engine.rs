@@ -99,7 +99,20 @@ impl SpeechModel {
         cancel: Option<&CancelToken>,
         settings: &TranscriptionSettings,
     ) -> anyhow::Result<SpeechSession> {
-        let mut session = self.0.session()?;
+        self.session_for(cancel, settings, false)
+    }
+
+    pub(super) fn session_for(
+        &self,
+        cancel: Option<&CancelToken>,
+        settings: &TranscriptionSettings,
+        live: bool,
+    ) -> anyhow::Result<SpeechSession> {
+        let logical = std::thread::available_parallelism().map_or(1, usize::from);
+        let mut session = self.0.session_with(&transcribe_cpp::SessionOptions {
+            n_threads: settings.preset.threads(logical, live),
+            ..Default::default()
+        })?;
         if let Some(cancel) = cancel {
             session.set_cancel_token(cancel);
         }

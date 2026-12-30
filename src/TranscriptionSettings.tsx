@@ -1,3 +1,4 @@
+import type { TranscriptionSettingsDto } from "./api/bindings/TranscriptionSettingsDto";
 import { useEffect, useState } from "react";
 import { getAutomaticTranscription, setAutomaticTranscription, getAutoDiarize, setAutoDiarize, getIdlePluggedScheduling, setIdlePluggedScheduling, getTranscriptionSettings, setTranscriptionSettings, getDefaultFinalModel, listModels } from "./api/recorder";
 
@@ -12,6 +13,7 @@ function parseVocabulary(text: string): string[] {
 }
 
 export default function TranscriptionSettings() {
+  const [preset, setPreset] = useState<TranscriptionSettingsDto["preset"]>("balanced");
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [autoDiarizeEnabled, setAutoDiarizeEnabled] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -34,6 +36,7 @@ export default function TranscriptionSettings() {
       .catch((cause) => { if (active) setError(String(cause)); });
     getTranscriptionSettings().then((value) => {
       if (!active) return;
+      setPreset(value.preset);
       setPunctuation(value.punctuation);
       setLanguage(value.language ?? "");
       setVocabularyText(value.vocabulary.join("\n"));
@@ -54,7 +57,7 @@ export default function TranscriptionSettings() {
     setSaving(true);
     setSettingsError(null);
     try {
-      await setTranscriptionSettings({ punctuation: punctuation === true, language: language || null, vocabulary });
+      await setTranscriptionSettings({ preset, punctuation: punctuation === true, language: language || null, vocabulary });
       setSettingsSaved(true);
     }
     catch (cause) { setSettingsError(String(cause)); }
@@ -97,6 +100,20 @@ export default function TranscriptionSettings() {
   </section>
   <section className="orca-card" aria-label="Transcription options">
     <h2>Transcription options</h2>
+    <label>Resource preset
+      <select value={preset} disabled={saving || punctuation === null} onChange={(event) => {
+        const value = event.target.value;
+        if (value === "fast" || value === "balanced" || value === "accurate") {
+          setPreset(value);
+          setSettingsSaved(false);
+        }
+      }}>
+        <option value="fast">Fast · 10 seconds of context · up to 6 CPU threads</option>
+        <option value="balanced">Balanced · 20 seconds of context · up to 4 CPU threads</option>
+        <option value="accurate">Accurate · 30 seconds of context · up to 6 CPU threads</option>
+      </select>
+    </label>
+    <p>Context applies to final transcription. Live preview uses half the thread limit per source. Speed and accuracy depend on the selected model.</p>
     <label><input type="checkbox" checked={punctuation === true} disabled={punctuation === null || saving}
       onChange={(event) => setPunctuation(event.target.checked)} /> Automatic punctuation</label>
     <label>Transcription language

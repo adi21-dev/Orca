@@ -1,6 +1,6 @@
 use super::engine::SpeechModel;
 use super::options::TranscriptionSettings;
-use super::retranscribe::{CHUNK_SAMPLES, transcribe_chunk};
+use super::retranscribe::transcribe_chunk;
 use crate::audio::codec::{load_audio_pcm_16k, sha256_file};
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -26,6 +26,8 @@ struct Manifest {
     provenance: String,
     language: String,
     reference: Option<String>,
+    #[serde(default)]
+    preset: super::options::Preset,
 }
 
 impl Input {
@@ -58,13 +60,18 @@ pub(crate) fn run(manifest: &Path) -> Result<String> {
     let preparation = start.elapsed();
     let start = Instant::now();
     let model = SpeechModel::load(&weights, true)?;
-    let mut session = model.session(None, &TranscriptionSettings::default())?;
+    let settings = TranscriptionSettings {
+        preset: inputs.preset,
+        ..Default::default()
+    };
+    let chunk_samples = settings.preset.final_seconds() * 16_000;
+    let mut session = model.session(None, &settings)?;
     let load = start.elapsed();
     let cpu_before = process_cpu_seconds();
     let start = Instant::now();
     let mut text = Vec::new();
-    for (index, chunk) in pcm.chunks(CHUNK_SAMPLES).enumerate() {
-        let offset_ms = (index * CHUNK_SAMPLES * 1000 / 16_000) as u64;
+    for (index, chunk) in pcm.chunks(chunk_samples).enumerate() {
+        let offset_ms = (index * chunk_samples * 1000 / 16_000) as u64;
         if let Some(chunk) = transcribe_chunk(&mut session, chunk, offset_ms)? {
             text.push(chunk.text);
         }
@@ -78,6 +85,8 @@ pub(crate) fn run(manifest: &Path) -> Result<String> {
     Ok(serde_json::to_string_pretty(&json!({
         "engine": "transcribe-cpp 0.6.0",
         "backend": model.backend(),
+        "preset": settings.preset,
+        "chunk_samples": chunk_samples,
         "available_logical_cpus": std::thread::available_parallelism().ok().map(usize::from),
         "model_sha256": inputs.model.sha256,
         "model_license": inputs.model_license,

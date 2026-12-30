@@ -64,7 +64,7 @@ vi.mock("./api/recorder", () => ({
   getAutomaticModelBlockedCount: vi.fn().mockResolvedValue(0),
   getProcessingQueue: vi.fn().mockResolvedValue([]),
   setIdlePluggedScheduling: vi.fn().mockResolvedValue(undefined),
-  getTranscriptionSettings: vi.fn().mockResolvedValue({ punctuation: true, language: null, vocabulary: [] }),
+  getTranscriptionSettings: vi.fn().mockResolvedValue({ preset: "balanced", punctuation: true, language: null, vocabulary: [] }),
   setTranscriptionSettings: vi.fn().mockResolvedValue(undefined),
   importModel: vi.fn(),
   getMeetingTranscript: vi.fn(),
@@ -318,7 +318,7 @@ describe("App", () => {
   });
 
   it("saves punctuation, model-limited language, and vocabulary", async () => {
-    vi.mocked(recorder.getTranscriptionSettings).mockResolvedValueOnce({ punctuation: true, language: null, vocabulary: ["Orca"] });
+    vi.mocked(recorder.getTranscriptionSettings).mockResolvedValueOnce({ preset: "balanced", punctuation: true, language: null, vocabulary: ["Orca"] });
     vi.mocked(recorder.getDefaultFinalModel).mockResolvedValueOnce("local:m.gguf");
     vi.mocked(recorder.listModels).mockResolvedValueOnce([
       { id: "local:m.gguf", name: "M", file_name: "m.gguf", size_bytes: 10, roles: ["asr"], max_speakers: null, capabilities_verified: true, languages: ["en", "de"], supports_streaming: false },
@@ -327,11 +327,12 @@ describe("App", () => {
     const language = await screen.findByLabelText("Transcription language");
     const options = within(language).getAllByRole("option").map((option) => option.textContent);
     expect(options).toEqual(["Auto-detect", "en", "de"]);
+    fireEvent.change(screen.getByLabelText("Resource preset"), { target: { value: "accurate" } });
     fireEvent.change(language, { target: { value: "de" } });
     fireEvent.click(screen.getByRole("checkbox", { name: /automatic punctuation/i }));
     fireEvent.change(screen.getByLabelText("Custom vocabulary"), { target: { value: "Orca\n\n Acme " } });
     fireEvent.click(screen.getByRole("button", { name: "Save transcription settings" }));
-    await waitFor(() => expect(recorder.setTranscriptionSettings).toHaveBeenCalledWith({ punctuation: false, language: "de", vocabulary: ["Orca", "Acme"] }));
+    await waitFor(() => expect(recorder.setTranscriptionSettings).toHaveBeenCalledWith({ preset: "accurate", punctuation: false, language: "de", vocabulary: ["Orca", "Acme"] }));
   });
 
   it("rejects vocabulary terms longer than 64 characters without saving", async () => {

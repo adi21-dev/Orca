@@ -405,7 +405,8 @@ export async function setIdlePluggedScheduling(enabled: boolean): Promise<void> 
 const isTranscriptionSettings = (value: unknown): value is TranscriptionSettingsDto => {
   if (typeof value !== "object" || value === null) return false;
   const settings = value as Record<string, unknown>;
-  return typeof settings.punctuation === "boolean"
+  return (settings.preset === "fast" || settings.preset === "balanced" || settings.preset === "accurate")
+    && typeof settings.punctuation === "boolean"
     && (settings.language === null || typeof settings.language === "string")
     && Array.isArray(settings.vocabulary)
     && settings.vocabulary.every((term) => typeof term === "string");

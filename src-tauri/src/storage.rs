@@ -1303,6 +1303,11 @@ impl Database {
         let language = read("transcription_language")?.filter(|value| !value.is_empty());
         let vocabulary = vocabulary_from_json(read("custom_vocabulary")?.as_deref())?;
         Ok(TranscriptionSettings {
+            preset: read("transcription_preset")?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default(),
             punctuation,
             language,
             vocabulary,
@@ -1313,21 +1318,24 @@ impl Database {
         &self,
         settings: &TranscriptionSettings,
     ) -> Result<()> {
+        let tx = self.connection.unchecked_transaction()?;
+        tx.execute("INSERT INTO settings(key,value) VALUES ('transcription_preset',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [serde_json::to_string(&settings.preset)?])?;
         let vocabulary = serde_json::to_string(&settings.vocabulary)?;
         let punctuation = if settings.punctuation { "1" } else { "0" };
-        self.connection.execute("INSERT INTO settings(key,value) VALUES ('transcription_punctuation',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [punctuation])?;
-        self.connection.execute("INSERT INTO settings(key,value) VALUES ('custom_vocabulary',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [vocabulary])?;
+        tx.execute("INSERT INTO settings(key,value) VALUES ('transcription_punctuation',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [punctuation])?;
+        tx.execute("INSERT INTO settings(key,value) VALUES ('custom_vocabulary',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [vocabulary])?;
         match settings.language.as_deref() {
             Some(language) => {
-                self.connection.execute("INSERT INTO settings(key,value) VALUES ('transcription_language',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [language])?;
+                tx.execute("INSERT INTO settings(key,value) VALUES ('transcription_language',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [language])?;
             }
             None => {
-                self.connection.execute(
+                tx.execute(
                     "DELETE FROM settings WHERE key='transcription_language'",
                     [],
                 )?;
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2869,6 +2877,7 @@ mod tests {
             TranscriptionSettings::default()
         );
         let settings = TranscriptionSettings {
+            preset: crate::transcription::options::Preset::Accurate,
             punctuation: false,
             language: Some("de".into()),
             vocabulary: vec!["Orca".into()],

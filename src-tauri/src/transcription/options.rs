@@ -5,10 +5,47 @@ pub(crate) const MAX_VOCABULARY_ITEMS: usize = 200;
 pub(crate) const MAX_VOCABULARY_ITEM_CHARS: usize = 64;
 const MAX_LANGUAGE_CHARS: usize = 16;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Preset {
+    Fast,
+    #[default]
+    Balanced,
+    Accurate,
+}
+
+impl Preset {
+    // Bound each independent source and leave CPU time for the recorder.
+    pub(super) fn threads(self, logical: usize, live: bool) -> i32 {
+        let budget = logical.saturating_sub(1).max(1);
+        let cap = match self {
+            Self::Fast => 6,
+            Self::Balanced => 4,
+            Self::Accurate => 6,
+        };
+        let total = budget.min(cap);
+        if live {
+            (total / 2).max(1) as i32
+        } else {
+            total as i32
+        }
+    }
+
+    pub(super) fn final_seconds(self) -> usize {
+        match self {
+            Self::Fast => 10,
+            Self::Balanced => 20,
+            Self::Accurate => 30,
+        }
+    }
+}
+
 /// User-facing transcription options. `language` is the already-resolved hint
 /// (meeting language, else the global setting); `None` means automatic.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TranscriptionSettings {
+    #[serde(default)]
+    pub preset: Preset,
     pub punctuation: bool,
     pub language: Option<String>,
     pub vocabulary: Vec<String>,
@@ -17,6 +54,7 @@ pub(crate) struct TranscriptionSettings {
 impl Default for TranscriptionSettings {
     fn default() -> Self {
         Self {
+            preset: Preset::default(),
             punctuation: true,
             language: None,
             vocabulary: Vec::new(),
@@ -110,6 +148,7 @@ pub(crate) fn run_options(settings: &TranscriptionSettings, support: &ModelSuppo
 /// The options that affect output, for the checkpoint identity hash.
 pub(crate) fn identity_json(settings: &TranscriptionSettings) -> serde_json::Value {
     serde_json::json!({
+        "preset": settings.preset,
         "punctuation": settings.punctuation,
         "language": settings.language,
         "vocabulary": settings.vocabulary,
@@ -168,6 +207,7 @@ mod tests {
     #[test]
     fn options_follow_model_support_and_settings() {
         let settings = TranscriptionSettings {
+            preset: Preset::default(),
             punctuation: false,
             language: Some("de".into()),
             vocabulary: vec!["Orca".into()],
@@ -183,6 +223,7 @@ mod tests {
     #[test]
     fn unsupported_options_stay_at_defaults() {
         let settings = TranscriptionSettings {
+            preset: Preset::default(),
             punctuation: false,
             language: Some("fr".into()),
             vocabulary: vec!["Orca".into()],
@@ -196,9 +237,28 @@ mod tests {
     }
 
     #[test]
+    fn resource_caps_scale_down_on_small_cpus() {
+        for (profile, cap, seconds) in [
+            (Preset::Fast, 6, 10),
+            (Preset::Balanced, 4, 20),
+            (Preset::Accurate, 6, 30),
+        ] {
+            assert_eq!(profile.threads(1, true), 1);
+            assert_eq!(profile.threads(2, false), 1);
+            assert_eq!(profile.threads(16, true), cap / 2);
+            assert_eq!(profile.threads(16, false), cap);
+            assert_eq!(profile.final_seconds(), seconds);
+        }
+    }
+
+    #[test]
     fn identity_changes_with_each_output_affecting_option() {
         let base = TranscriptionSettings::default();
         let changed = [
+            TranscriptionSettings {
+                preset: Preset::Accurate,
+                ..base.clone()
+            },
             TranscriptionSettings {
                 punctuation: false,
                 ..base.clone()

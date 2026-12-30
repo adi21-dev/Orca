@@ -769,6 +769,7 @@ pub(crate) fn get_transcription_settings(
         let _guard = storage.begin_recording()?;
         let settings = Database::open(&storage.paths()?.data_root)?.transcription_settings()?;
         Ok(TranscriptionSettingsDto {
+            preset: settings.preset,
             punctuation: settings.punctuation,
             language: settings.language,
             vocabulary: settings.vocabulary,
@@ -787,6 +788,7 @@ pub(crate) fn set_transcription_settings(
     (|| -> anyhow::Result<()> {
         let _guard = storage.begin_recording()?;
         let settings = TranscriptionSettings {
+            preset: settings.preset,
             punctuation: settings.punctuation,
             language: validate_language(settings.language)?,
             vocabulary: validate_vocabulary(settings.vocabulary)?,

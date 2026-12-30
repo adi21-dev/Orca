@@ -17,8 +17,6 @@ use tauri::{Emitter, Manager};
 use transcribe_cpp::{DiarizeOptions, Model, Role, SpeakerSegment};
 
 const SAMPLE_RATE: usize = 16_000;
-const CHUNK_SECONDS: usize = 30;
-pub(super) const CHUNK_SAMPLES: usize = SAMPLE_RATE * CHUNK_SECONDS;
 const SILENCE_RMS_THRESHOLD: f32 = 0.001;
 
 fn lease_file(data_root: &std::path::Path) -> Result<std::fs::File> {
@@ -479,7 +477,7 @@ fn recording_identity(
             .transpose()
     };
     Ok(serde_json::json!({
-        "schema": 1, "sample_rate": SAMPLE_RATE, "chunk_samples": CHUNK_SAMPLES,
+        "schema": 1, "sample_rate": SAMPLE_RATE,
         "microphone": hash_source("microphone")?, "system": hash_source("system")?,
         "asr": crate::model_download::model_sha256(&asr.path)?,
         "diarizer": diarizer.map(|model| crate::model_download::model_sha256(&model.path)).transpose()?,
@@ -538,6 +536,7 @@ pub(super) fn run_job(
     let mut warnings: Vec<String> = Vec::new();
     let db = Database::open(data_root)?;
     let mut settings = db.transcription_settings()?;
+    let chunk_samples = settings.preset.final_seconds() * SAMPLE_RATE;
     if let Some(language) = db.meeting_language(meeting_id)? {
         settings.language = Some(language);
     }
@@ -567,6 +566,7 @@ pub(super) fn run_job(
         let base = serde_json::json!({
             "base": base,
             "stream_preparation": 1,
+            "chunk_samples": chunk_samples,
             "transcription": identity_json(&settings),
         })
         .to_string();
@@ -651,7 +651,7 @@ pub(super) fn run_job(
                 &model.path,
                 [mic_pcm.as_mut(), sys_pcm.as_mut()],
                 cancel_token,
-                CHUNK_SAMPLES,
+                chunk_samples,
             )?)
         } else {
             None
@@ -684,8 +684,8 @@ pub(super) fn run_job(
         [mic_pcm.as_mut(), sys_pcm.as_mut()].map(|audio| {
             let len = audio.map_or(0, |audio| audio.len());
             (0..len)
-                .step_by(CHUNK_SAMPLES)
-                .map(|start| [start, (start + CHUNK_SAMPLES).min(len)])
+                .step_by(chunk_samples)
+                .map(|start| [start, (start + chunk_samples).min(len)])
                 .collect()
         })
     });
@@ -713,7 +713,7 @@ pub(super) fn run_job(
         for (idx, [start, end]) in plan.into_iter().enumerate() {
             check_cancelled(cancel_token)?;
             anyhow::ensure!(
-                end >= start && end - start <= CHUNK_SAMPLES,
+                end >= start && end - start <= chunk_samples,
                 "speech region exceeds the supported length"
             );
             let start_ms = start as u64 * 1000 / SAMPLE_RATE as u64;
@@ -794,6 +794,8 @@ pub(super) fn run_job(
     db.update_job_phase(job_id, "saving", 0.95)?;
     let settings_json = serde_json::json!({
         "backend": backend,
+        "preset": settings.preset,
+        "chunk_samples": chunk_samples,
         "engine": "transcribe-cpp 0.6.0",
         "audio_sample_rate_hz": SAMPLE_RATE,
         "audio_inputs": audio.provenance(),

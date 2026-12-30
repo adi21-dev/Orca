@@ -242,7 +242,7 @@ fn load_speech(
 }
 
 fn create_session(model: &SpeechModel, settings: &TranscriptionSettings) -> Option<SpeechSession> {
-    (0..=crate::errors::MAX_SAFE_RETRIES).find_map(|attempt| match model.session(None, settings) {
+    (0..=crate::errors::MAX_SAFE_RETRIES).find_map(|attempt| match model.session_for(None, settings, true) {
         Ok(session) => Some(session),
         Err(error)
             if crate::errors::should_retry(crate::errors::RetryOperation::WorkerStartup, attempt) =>
