@@ -355,13 +355,38 @@ fn next_start(feed: &mut Feed) -> Option<LaneEvent> {
     std::iter::from_fn(|| feed.next_event()).find(|event| matches!(event, LaneEvent::Start { .. }))
 }
 
-fn spawn_lane(
-    ctx: Arc<LaneContext>,
-    source: &'static str,
-) -> (mpsc::Sender<LaneChunk>, thread::JoinHandle<()>) {
-    let (tx, rx) = mpsc::channel();
+// Eight 250 ms blocks per source. A slow model must never stall the other source
+// or accumulate a meeting's worth of queued PCM. Timeline resets at dropped gaps.
+const LANE_CAPACITY: usize = 8;
+
+struct Lane {
+    sender: mpsc::SyncSender<LaneChunk>,
+    handle: thread::JoinHandle<()>,
+    warned: bool,
+}
+
+impl Lane {
+    fn offer(&mut self, chunk: LaneChunk, failed: &AtomicBool) -> bool {
+        match self.sender.try_send(chunk) {
+            Ok(()) => false,
+            Err(error) => {
+                failed.store(true, Ordering::Release);
+                let warn = matches!(error, mpsc::TrySendError::Full(_)) && !self.warned;
+                self.warned |= warn;
+                warn
+            }
+        }
+    }
+}
+
+fn spawn_lane(ctx: Arc<LaneContext>, source: &'static str) -> Lane {
+    let (sender, rx) = mpsc::sync_channel(LANE_CAPACITY);
     let handle = thread::spawn(move || run_lane(&ctx, source, rx));
-    (tx, handle)
+    Lane {
+        sender,
+        handle,
+        warned: false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -384,8 +409,7 @@ pub(crate) fn spawn(
             live_version_id,
             failed,
         });
-        let mut lanes: HashMap<&'static str, (mpsc::Sender<LaneChunk>, thread::JoinHandle<()>)> =
-            HashMap::new();
+        let mut lanes: HashMap<&'static str, Lane> = HashMap::new();
 
         loop {
             while paused.load(Ordering::SeqCst) && running.load(Ordering::SeqCst) {
@@ -409,15 +433,21 @@ pub(crate) fn spawn(
                     if samples.is_empty() {
                         continue;
                     }
-                    let (sender, _) = lanes
+                    let lane = lanes
                         .entry(source)
                         .or_insert_with(|| spawn_lane(ctx.clone(), source));
-                    // A lane that failed to start has dropped its receiver; recording continues.
-                    let _ = sender.send(LaneChunk {
-                        speaker,
-                        time_ms,
-                        samples,
-                    });
+                    if lane.offer(
+                        LaneChunk {
+                            speaker,
+                            time_ms,
+                            samples,
+                        },
+                        &ctx.failed,
+                    ) {
+                        let _ = ctx.app.emit("recording-device-notice", format!(
+                            "Live preview lagging on {source}. Skipping preview audio to keep recording."
+                        ));
+                    }
                 }
                 AudioMessage::Stop => {
                     tracing::debug!("transcription stop signal received");
@@ -426,9 +456,10 @@ pub(crate) fn spawn(
             }
         }
 
-        for (_, (sender, handle)) in lanes {
-            drop(sender);
+        let handles: Vec<_> = lanes.into_values().map(|lane| lane.handle).collect();
+        for handle in handles {
             if handle.join().is_err() {
+                ctx.failed.store(true, Ordering::Release);
                 tracing::error!("live transcription lane panicked");
             }
         }
@@ -448,6 +479,32 @@ mod tests {
             time_ms,
             samples: vec![value; samples],
         }
+    }
+
+    #[test]
+    fn slow_lane_sheds_load_warns_once_and_resumes() {
+        let (sender, rx) = mpsc::sync_channel(super::LANE_CAPACITY);
+        let mut lane = super::Lane {
+            sender,
+            handle: std::thread::spawn(|| {}),
+            warned: false,
+        };
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        for i in 0..super::LANE_CAPACITY {
+            assert!(!lane.offer(chunk(i as u64 * 250, 4000, 0.2), &failed));
+        }
+        assert!(!failed.load(std::sync::atomic::Ordering::Acquire));
+        assert!(lane.offer(chunk(2000, 4000, 0.2), &failed));
+        assert!(failed.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!lane.offer(chunk(2250, 4000, 0.2), &failed));
+        assert_eq!(rx.try_iter().count(), super::LANE_CAPACITY);
+        assert!(!lane.offer(chunk(2500, 4000, 0.2), &failed));
+        assert_eq!(rx.try_recv().unwrap().time_ms, 2500);
+        drop(rx);
+        failed.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!lane.offer(chunk(2750, 4000, 0.2), &failed));
+        assert!(failed.load(std::sync::atomic::Ordering::Acquire));
+        lane.handle.join().unwrap();
     }
 
     fn drain(feed: &mut Feed) -> Vec<LaneEvent> {
