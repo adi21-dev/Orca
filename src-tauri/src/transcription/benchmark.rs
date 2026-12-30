@@ -96,7 +96,7 @@ pub(crate) fn run(manifest: &Path) -> Result<String> {
     }))?)
 }
 
-fn word_error_rate(reference: &str, hypothesis: &str) -> Option<f64> {
+pub(super) fn word_error_rate(reference: &str, hypothesis: &str) -> Option<f64> {
     let reference = reference.to_lowercase();
     let hypothesis = hypothesis.to_lowercase();
     let reference: Vec<_> = reference.split_whitespace().collect();
