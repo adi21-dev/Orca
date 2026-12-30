@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import InstalledModels from "./InstalledModels";
 import App from "./App";
 import RetranscribeModal from "./RetranscribeModal";
 import TranscriptionSettings from "./TranscriptionSettings";
@@ -53,6 +54,8 @@ vi.mock("./api/recorder", () => ({
   listDownloadableModels: vi.fn().mockResolvedValue([]),
   subscribeToModelDownloads: vi.fn().mockResolvedValue(() => undefined),
   setDefaultVadModel: vi.fn().mockResolvedValue(undefined),
+  getDefaultLiveModel: vi.fn().mockResolvedValue(null),
+  setDefaultLiveModel: vi.fn().mockResolvedValue(undefined),
   getDefaultFinalModel: vi.fn().mockResolvedValue(null),
   setDefaultFinalModel: vi.fn().mockResolvedValue(undefined),
   getAutomaticTranscription: vi.fn().mockResolvedValue(true),
@@ -302,6 +305,16 @@ describe("App", () => {
     fireEvent.click(checkbox);
     await waitFor(() => expect(recorder.setIdlePluggedScheduling).toHaveBeenCalledWith(true));
     await waitFor(() => expect(checkbox).toBeChecked());
+  });
+
+  it("saves the live model independently of the final pass", async () => {
+    render(<InstalledModels />);
+    const option = await screen.findByRole("option", { name: /whisper-base.*Batch/ });
+    const select = screen.getByLabelText("Live preview model");
+    fireEvent.change(select, { target: { value: option.getAttribute("value") } });
+    await waitFor(() => expect(select).toHaveValue("local:whisper-base.en-Q5_K_M.gguf"));
+    expect(recorder.setDefaultLiveModel).toHaveBeenCalledWith("local:whisper-base.en-Q5_K_M.gguf");
+    expect(recorder.setDefaultFinalModel).not.toHaveBeenCalled();
   });
 
   it("saves punctuation, model-limited language, and vocabulary", async () => {

@@ -95,7 +95,7 @@ pub(crate) fn run_pipeline(
 
     let live_version_id = match Database::open(&storage_paths.data_root) {
         Ok(db) => {
-            let model_name = crate::storage::resolve_model_path(&app)
+            let model_name = crate::storage::resolve_live_model_path(&app)
                 .ok()
                 .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()));
             match db.create_transcript_version(

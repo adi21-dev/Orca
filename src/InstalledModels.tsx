@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
-import { importModel, listModels, getDefaultFinalModel, setDefaultFinalModel, getDefaultVadModel, setDefaultVadModel, getDefaultDiarizationModel, setDefaultDiarizationModel, type ModelInfoDto } from "./api/recorder";
+import { getDefaultLiveModel, setDefaultLiveModel, importModel, listModels, getDefaultFinalModel, setDefaultFinalModel, getDefaultVadModel, setDefaultVadModel, getDefaultDiarizationModel, setDefaultDiarizationModel, type ModelInfoDto } from "./api/recorder";
 import { downloadModel, listDownloadableModels, pauseModelDownload, subscribeToModelDownloads, type DownloadableModel } from "./api/recorder";
 
 export default function InstalledModels() {
+  const [live, setLive] = useState<string | null>(null);
+  const [savingLive, setSavingLive] = useState(false);
   const [defaultModel, setDefaultModel] = useState<string | null>(null);
   const [defaultVad, setDefaultVad] = useState<string | null>(null);
   const [defaultDiarizer, setDefaultDiarizer] = useState<string | null>(null);
@@ -35,8 +37,8 @@ export default function InstalledModels() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([listModels(), getDefaultFinalModel(), getDefaultVadModel(), getDefaultDiarizationModel()]).then(([result, preferred, vad, diarizer]) => {
-      if (active) { setModels(result); setDefaultModel(preferred); setDefaultVad(vad); setDefaultDiarizer(diarizer); setError(null); }
+    Promise.all([listModels(), getDefaultFinalModel(), getDefaultVadModel(), getDefaultDiarizationModel(), getDefaultLiveModel()]).then(([result, preferred, vad, diarizer, preview]) => {
+      if (active) { setLive(preview); setModels(result); setDefaultModel(preferred); setDefaultVad(vad); setDefaultDiarizer(diarizer); setError(null); }
     }).catch((cause: unknown) => {
       if (active) { setModels(null); setError(`Unable to load models: ${String(cause)}`); }
     });
@@ -78,6 +80,20 @@ export default function InstalledModels() {
   return <section className="orca-card orca-installed-models" id="installed-models" aria-label="Installed models">
     <h2 className="orca-card-title">Installed models</h2>
     <p>Models in the configured model folder are detected when refreshed.</p>
+    <label>Live preview model
+      <select aria-label="Live preview model" value={live ?? ""} disabled={!models || savingLive} onChange={(event) => {
+        const selected = event.target.value || null;
+        setSavingLive(true);
+        void setDefaultLiveModel(selected).then(() => { setLive(selected); setError(null); })
+          .catch((cause) => setError(`Unable to save live model: ${String(cause)}`))
+          .finally(() => setSavingLive(false));
+      }}>
+        <option value="">Use final model</option>
+        {live && models && !models.some((model) => model.id === live) && <option value={live}>Unavailable: {live}</option>}
+        {models?.filter((model) => model.roles.includes("asr")).map((model) =>
+          <option key={model.id} value={model.id}>{model.name} · {model.supports_streaming ? "Streaming" : "Batch"}</option>)}
+      </select>
+    </label>
     <label>Default final transcription model
       <select aria-label="Default final transcription model" value={defaultModel ?? ""} onChange={(event) => {
         const selected = event.target.value || null;

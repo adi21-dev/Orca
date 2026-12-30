@@ -317,6 +317,19 @@ export async function importModel(): Promise<boolean> {
   catch (error) { return rethrow(error); }
 }
 
+export async function getDefaultLiveModel(): Promise<string | null> {
+  try {
+    const value: unknown = await invoke("get_default_live_model");
+    if (value !== null && typeof value !== "string") throw new Error("Invalid live model setting");
+    return value;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function setDefaultLiveModel(modelId: string | null): Promise<void> {
+  try { await invoke("set_default_live_model", { modelId }); }
+  catch (error) { return rethrow(error); }
+}
+
 export async function getDefaultFinalModel(): Promise<string | null> {
   try { const value: unknown = await invoke("get_default_final_model"); if (value !== null && typeof value !== "string") throw new Error("Invalid model setting"); return value; }
   catch (error) { return rethrow(error); }
