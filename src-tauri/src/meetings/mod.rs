@@ -362,6 +362,80 @@ mod tests {
     }
 
     #[test]
+    fn recording_crash_releases_lease_and_repairs_both_sources() -> anyhow::Result<()> {
+        use std::{env, fs, process};
+        const KEY: &str = "ORCA_TEST_CRASH_RECORDING";
+        let child = env::var_os(KEY);
+        let root = child
+            .clone()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                env::temp_dir().join(format!("orca-crash-{}", uuid::Uuid::new_v4()))
+            });
+        let paths = StoragePaths {
+            database: root.join("database/meetings.db"),
+            recordings: root.join("recordings"),
+            transcripts: root.join("transcripts"),
+            models: root.join("models"),
+            trash: root.join("trash"),
+            backups: root.join("backups"),
+            data_root: root.clone(),
+        };
+        let files = crate::storage::meeting_recording_paths_at(&paths.recordings, "crash")?;
+        if child.is_some() {
+            fs::create_dir(&root)?;
+            super::initialize(&paths, "crash", "mic", "sys")?;
+            let _lease = super::acquire_recording_lease(&files.directory)?;
+            let db = crate::storage::Database::open(&root)?;
+            db.heartbeat("crash", 123)?;
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writers = Vec::new();
+            for (path, sample) in [(&files.microphone, 1i16), (&files.system, -1i16)] {
+                let mut writer = hound::WavWriter::new(fs::File::create_new(path)?, spec)?;
+                writer.write_sample(sample)?;
+                writer.flush()?;
+                writer.write_sample(sample * 2)?;
+                writers.push(writer);
+            }
+            // Bypass Drop, leaving the WAV headers one sample behind the data.
+            process::exit(73);
+        }
+        let status = process::Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "meetings::tests::recording_crash_releases_lease_and_repairs_both_sources",
+            ])
+            .env(KEY, &root)
+            .status()?;
+        assert_eq!(status.code(), Some(73));
+        let db = crate::storage::Database::open(&root)?;
+        let before = [fs::read(&files.microphone)?, fs::read(&files.system)?];
+        assert_eq!(super::recover_abandoned(&paths, &db, 124)?, 1);
+        assert_eq!(super::recover_recording_audio(&paths, &db)?, 2);
+        let sources = db.get_recording_source_paths("crash")?;
+        for (source, sample) in [("microphone", 1i16), ("system", -1i16)] {
+            let data = hound::WavReader::open(&sources[source])?
+                .samples::<i16>()
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(data, [sample, sample * 2]);
+        }
+        assert_eq!(super::recover_abandoned(&paths, &db, 125)?, 0);
+        assert_eq!(super::recover_recording_audio(&paths, &db)?, 0);
+        assert_eq!(
+            before,
+            [fs::read(files.microphone)?, fs::read(files.system)?]
+        );
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn repair_waits_for_recording_thread_to_release_lease() {
         use std::io::Write;
         let root = std::env::temp_dir().join(format!("orca-repair-{}", uuid::Uuid::new_v4()));
