@@ -11,7 +11,7 @@ Orca is a Windows-only, local meeting recorder built with Tauri v2, Rust, React,
 - Capture separate native-format WAV streams and 16 kHz mono derived streams; derived audio is normally compressed to FLAC.
 - Export transcript text as TXT, Markdown, JSON, SRT, or VTT (subtitle export requires a saved transcript).
 
-The current application also has a saved-meeting list, basic search and tags, persistent transcript versions and editing, source-specific playback, model import, background retranscription, and an optional diarization path. These workflows are incomplete relative to V2 and have not all been validated end to end. See the [P0 verification audit](docs/p0-verification-audit.md) and [V2 roadmap](docs/todo.md).
+The current application also has a saved-meeting list, search and tags, persistent transcript versions and editing, source-specific playback, model import, background retranscription, and an optional diarization path. Search prefix-matches the final term and does not support arbitrary mid-word substring matches. These workflows are incomplete relative to V2 and have not all been validated end to end. See the [P0 verification audit](docs/p0-verification-audit.md) and [V2 roadmap](docs/todo.md).
 
 ## Prerequisites
 
@@ -27,7 +27,9 @@ Development currently targets Windows 10/11 because capture uses WASAPI.
 
 ## Runtime model setup
 
-Model weights are not committed. Download the expected model into `src-tauri/models/`:
+Model weights are not committed and are not bundled with the app. Install a model from the **Installed models** panel (download from the catalog or import a local `.gguf` file with the file picker), or place one in the app's models folder. Recording works without a model; transcription needs one.
+
+For a manual download into the models folder:
 
 ```powershell
 New-Item -ItemType Directory -Force src-tauri\models | Out-Null
@@ -36,7 +38,7 @@ Invoke-WebRequest `
   -OutFile "src-tauri\models\whisper-base.en-Q5_K_M.gguf"
 ```
 
-The model identifier is `models/whisper-base.en-Q5_K_M.gguf`. `storage::resolve_model_path` first checks the configured models folder, then falls back to the Tauri resource directory; [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) bundles `models/*`. A different quantization requires changing the resource name and configuration consistently. Model distribution and model management remain open product work.
+`storage::resolve_model_path` uses the configured default model, then the recommended `whisper-base.en-Q5_K_M.gguf` if it is present in the models folder. If neither exists, transcription reports that no model is installed. The Content Security Policy in [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) restricts scripts and connections to the app itself; the asset protocol is used only for local audio playback.
 
 ## Development and release
 
