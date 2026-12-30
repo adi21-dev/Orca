@@ -311,6 +311,57 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "accelerated 4h15m WAV soak writes 490 MB"]
+    fn four_hour_capture_rotates_and_checkpoints_without_frame_loss() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("orca-soak-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        let format = NativeFormat {
+            channels: 1,
+            sample_rate: 16_000,
+            container_bits: 16,
+            valid_bits: 16,
+            block_align: 2,
+            channel_mask: 4,
+            is_float: false,
+        };
+        // One part per hour, with one distinct sample at the start of every second.
+        let mut writer =
+            NativeWavWriter::create_with_limit(&root.join("soak.wav"), format, 3600 * 32000)?;
+        let mut block = vec![0; 32_000];
+        const SECONDS: u32 = 4 * 3600 + 15 * 60;
+        for second in 0..SECONDS {
+            block[..2].copy_from_slice(&(second as i16).to_le_bytes());
+            writer.write_frames(&block)?;
+            if second % 5 == 4 {
+                writer.checkpoint()?;
+            }
+        }
+        writer.finish()?;
+        let mut elapsed = 0;
+        for part in 0..5 {
+            let filename = if part == 0 {
+                "soak.wav".into()
+            } else {
+                format!("soak-part-{part:04}.wav")
+            };
+            let mut reader = hound::WavReader::open(root.join(filename))?;
+            let seconds = (SECONDS - elapsed).min(3600);
+            assert_eq!(reader.duration(), seconds * 16000);
+            for offset in 0..seconds {
+                reader.seek(offset * 16000)?;
+                assert_eq!(
+                    reader.samples::<i16>().next().unwrap()?,
+                    (elapsed + offset) as i16
+                );
+            }
+            elapsed += seconds;
+        }
+        assert_eq!(elapsed, SECONDS);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn rotates_native_wav_at_frame_boundaries_without_losing_samples() {
         let root = std::env::temp_dir().join(format!("orca-native-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).expect("directory");
