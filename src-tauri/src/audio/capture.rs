@@ -49,6 +49,7 @@ pub(super) fn run_capture(
     let mut last_tick = Instant::now();
     let mut last_heartbeat = Instant::now();
     let mut last_level_update = Instant::now();
+    let mut last_position = Instant::now();
     let mut signal_warnings = SignalWarnings::default();
     let mut streams_paused = false;
 
@@ -99,6 +100,13 @@ pub(super) fn run_capture(
         }
         last_tick = now;
 
+        if now.duration_since(last_position) >= Duration::from_millis(250) {
+            last_position = now;
+            let _ = ctx.app.emit(
+                "recording-position",
+                ctx.captured_ms.load(Ordering::Relaxed),
+            );
+        }
         if ctx.paused.load(Ordering::SeqCst) {
             if !streams_paused {
                 mic.stop_device();

@@ -1,4 +1,5 @@
 import { useCallback, type RefObject } from "react";
+import LiveCopy from "../LiveCopy";
 import MeetingMarkers from "../MeetingMarkers";
 import type { RecordingPlayerHandle } from "../RecordingPlayer";
 import RecordingPlayer from "../RecordingPlayer";
@@ -20,6 +21,7 @@ export default function StudioView({ playerRef }: StudioViewProps) {
   const isRecording = useRecordingState((s) => s.isRecording);
   const selectedMeetingId = useMeetingsState((s) => s.selectedMeetingId);
   const selectedMeeting = useMeetingsState(findSelectedMeeting);
+  const lines = useTranscriptState((s) => s.transcripts);
   const detail = useTranscriptState((s) => s.transcriptDetail);
   const { showTranscript } = useTranscriptView();
   const hasModel = useUiState((s) => s.hasTranscriptionModel);
@@ -49,6 +51,7 @@ export default function StudioView({ playerRef }: StudioViewProps) {
 
       <section className="orca-card" aria-label="Transcript workspace">
         <TranscriptHeader />
+        {isRecording && <LiveCopy lines={lines} />}
         <TranscriptList onSeek={seek} />
       </section>
     </>
