@@ -1,8 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import MeetingsList from "./MeetingsList";
-vi.mock("./api/recorder", () => ({ searchMeetingContent: vi.fn().mockResolvedValue([]), listMeetingTags: vi.fn().mockResolvedValue([]), addMeetingTag: vi.fn(), removeMeetingTag: vi.fn() }));
-import { addMeetingTag, listMeetingTags, searchMeetingContent, type MeetingSummaryDto, type SearchHitDto } from "./api/recorder";
+vi.mock("./api/recorder", () => ({ organizeMeetings: vi.fn().mockResolvedValue(undefined), listTrash: vi.fn().mockResolvedValue([["gone", "Archived"]]), searchMeetingContent: vi.fn().mockResolvedValue([]), listMeetingTags: vi.fn().mockResolvedValue([]), addMeetingTag: vi.fn(), removeMeetingTag: vi.fn() }));
+import { organizeMeetings, addMeetingTag, listMeetingTags, searchMeetingContent, type MeetingSummaryDto, type SearchHitDto } from "./api/recorder";
 
 afterEach(cleanup);
 
@@ -10,7 +10,7 @@ it("filters meeting titles case-insensitively and restores the list when cleared
   const meeting = (id: string, title: string): MeetingSummaryDto => ({
     meeting_id: id, title, start_time_ms: 0, duration_ms: 0, status: "completed",
     microphone_recording: null, system_recording: null, audio_codec: null,
-    total_size_bytes: 0, active_version_id: null, version_count: 0,
+    total_size_bytes: 0, active_version_id: null, project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 0,
   });
   render(<MeetingsList meetings={[meeting("1", "Project Alpha"), meeting("2", "Weekly review")]} selectedMeetingId={null} onSelect={vi.fn()} onRefresh={vi.fn()} />);
   const search = screen.getByRole("searchbox", { name: /search meetings/i });
@@ -29,7 +29,7 @@ it("marks interrupted and failed recordings in the list", () => {
   const meeting = (id: string, status: string): MeetingSummaryDto => ({
     meeting_id: id, title: id, start_time_ms: 0, duration_ms: 0, status,
     microphone_recording: null, system_recording: null, audio_codec: null,
-    total_size_bytes: 0, active_version_id: null, version_count: 0,
+    total_size_bytes: 0, active_version_id: null, project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 0,
   });
   render(<MeetingsList meetings={[meeting("a", "interrupted"), meeting("b", "failed"), meeting("c", "completed")]} selectedMeetingId={null} onSelect={vi.fn()} onRefresh={vi.fn()} />);
   expect(screen.getByText("Interrupted")).toBeInTheDocument();
@@ -39,7 +39,7 @@ it("marks interrupted and failed recordings in the list", () => {
 
 
 it("refreshes an active search after adding a tag", async () => {
-  const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: null, system_recording: null, audio_codec: null, total_size_bytes: 0, active_version_id: null, version_count: 0 };
+  const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: null, system_recording: null, audio_codec: null, total_size_bytes: 0, active_version_id: null, project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 0 };
   vi.mocked(listMeetingTags).mockResolvedValueOnce([]).mockResolvedValueOnce([["m", "Roadmap"]]);
   vi.mocked(addMeetingTag).mockResolvedValueOnce(undefined);
   vi.mocked(searchMeetingContent).mockClear().mockResolvedValue([]);
@@ -53,7 +53,7 @@ it("refreshes an active search after adding a tag", async () => {
 
 
 it("uses the field value to highlight scoped search results", async () => {
-  const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: null, system_recording: null, audio_codec: null, total_size_bytes: 0, active_version_id: null, version_count: 0 };
+  const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: null, system_recording: null, audio_codec: null, total_size_bytes: 0, active_version_id: null, project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 0 };
   vi.mocked(listMeetingTags).mockResolvedValue([]);
   const hit: SearchHitDto = { meeting_id: "m", kind: "Speaker", snippet: "\u0001Alice\u0002", start_ms: 125_000, source: "system", speaker: "Alice" };
   vi.mocked(searchMeetingContent).mockResolvedValue([hit]);
@@ -65,7 +65,7 @@ it("uses the field value to highlight scoped search results", async () => {
 });
 
 it("opens a timestamped search hit without selecting its parent meeting row", async () => {
-  const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: null, system_recording: null, audio_codec: null, total_size_bytes: 0, active_version_id: null, version_count: 0 };
+  const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: null, system_recording: null, audio_codec: null, total_size_bytes: 0, active_version_id: null, project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 0 };
   const onSelect = vi.fn();
   const onOpenHit = vi.fn();
   const hit: SearchHitDto = { meeting_id: "m", kind: "Transcript", snippet: "\u0001road\u0002", start_ms: 125_000, source: "system", speaker: "Alice" };
@@ -78,4 +78,20 @@ it("opens a timestamped search hit without selecting its parent meeting row", as
   fireEvent.click(hitButton);
   expect(onOpenHit).toHaveBeenCalledWith(hit);
   expect(onSelect).not.toHaveBeenCalled();
+});
+
+it("applies project changes to a selection and restores from trash", async () => {
+  const item = { project:null, starred:false, language:null, has_notes:false, speakers:[], title:"Review", start_time_ms: 0, duration_ms: 1, status:"completed", microphone_recording:null, system_recording:null, audio_codec:null,total_size_bytes:0,active_version_id:null,version_count:0 };
+  const refresh = vi.fn();
+  render(<MeetingsList meetings={["a","b"].map(meeting_id => ({...item,meeting_id}))} selectedMeetingId={null} onSelect={vi.fn()} onRefresh={refresh} />);
+  fireEvent.click(screen.getByText("Organize meetings"));
+  fireEvent.click(screen.getByLabelText("Select multiple"));
+  fireEvent.click(screen.getByText("Select all results"));
+  fireEvent.change(screen.getByLabelText("Project name"), {target:{value:"Orca"}});
+  fireEvent.click(screen.getByText("Apply to 2"));
+  await waitFor(() => expect(refresh).toHaveBeenCalled());
+  expect(organizeMeetings).toHaveBeenCalledWith(["a","b"], "project","Orca");
+  fireEvent.click(screen.getByText("Open Trash"));
+  fireEvent.click(await screen.findByText("Restore"));
+  await waitFor(() => expect(organizeMeetings).toHaveBeenCalledWith(["gone"],"restore",""));
 });

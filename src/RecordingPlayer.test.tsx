@@ -9,7 +9,7 @@ vi.mock("./api/recorder", () => ({ recordingPlaybackPath: vi.fn(async (_id: stri
 afterEach(cleanup);
 
 it("switches sources and applies the requested seek when metadata loads", async () => {
-  const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: "mic.flac", system_recording: "system.flac", audio_codec: "flac", total_size_bytes: 0, active_version_id: null, version_count: 0 };
+  const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: "mic.flac", system_recording: "system.flac", audio_codec: "flac", total_size_bytes: 0, active_version_id: null, project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 0 };
   const playerRef = createRef<RecordingPlayerHandle>();
   render(<RecordingPlayer meeting={meeting} playerRef={playerRef} />);
   await screen.findByLabelText("Recording audio");

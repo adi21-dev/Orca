@@ -105,6 +105,10 @@ export default function Sidebar() {
         onSelect={(meetingId) => actions.selectMeeting(meetingId)}
         onOpenHit={(hit) => actions.selectMeeting(hit.meeting_id, hit)}
         onRefresh={() => actions.refreshMeetings()}
+        onTrashed={() => {
+          stores.meetings.setState({ selectedMeetingId: null, pendingSearchHit: null, isRetranscribeOpen: false });
+          stores.transcript.setState({ transcripts: [], transcriptDetail: null, editingSegment: null });
+        }}
         disabled={isBusy || isRecording}
       />
     </aside>

@@ -66,7 +66,11 @@ const isMeetingSummary = (value: unknown): value is MeetingSummaryDto =>
   (value.audio_codec === null || typeof value.audio_codec === "string") &&
   typeof value.total_size_bytes === "number" &&
   (value.active_version_id === null || typeof value.active_version_id === "number") &&
-  typeof value.version_count === "number";
+  typeof value.version_count === "number" &&
+  typeof value.starred === "boolean" && typeof value.has_notes === "boolean" &&
+  (value.project === null || typeof value.project === "string") &&
+  (value.language === null || typeof value.language === "string") &&
+  Array.isArray(value.speakers) && value.speakers.every((speaker) => typeof speaker === "string");
 const isModelInfo = (value: unknown): value is ModelInfoDto =>
   isRecord(value) &&
   typeof value.id === "string" &&
@@ -229,6 +233,21 @@ export function subscribeToTranscripts(handler: (event: TranscriptEvent) => void
   return listen<TranscriptEvent>("transcript", (event) => {
     if (isTranscriptEvent(event.payload)) handler(event.payload);
   });
+}
+
+export type MeetingAction = "project" | "tag" | "star" | "unstar" | "trash" | "restore";
+
+export async function organizeMeetings(ids: string[], action: MeetingAction, value = ""): Promise<void> {
+  try { await invoke("organize_meetings", { ids, action, value }); }
+  catch (error) { return rethrow(error); }
+}
+
+export async function listTrash(): Promise<[string, string][]> {
+  try {
+    const rows: unknown = await invoke("list_trash");
+    if (!Array.isArray(rows) || !rows.every((row) => Array.isArray(row) && row.length === 2 && row.every((v) => typeof v === "string"))) throw new Error("Invalid trash response");
+    return rows;
+  } catch (error) { return rethrow(error); }
 }
 
 export async function listMeetings(): Promise<MeetingSummaryDto[]> {

@@ -107,7 +107,7 @@ const storageSettings: recorder.StorageSettingsDto = {
 };
 
 async function readyToRecord() {
-  await waitFor(() => expect(screen.getAllByRole("combobox").filter((element) => element.id !== "tag-filter")).toHaveLength(2));
+  await waitFor(() => expect(screen.getAllByRole("combobox").filter((element) => ["orca-mic-select", "orca-sys-select"].includes(element.id))).toHaveLength(2));
 }
 
 async function startRecording() {
@@ -412,7 +412,7 @@ describe("App", () => {
   it("loads default devices and enables recording", async () => {
     render(<App />);
     await readyToRecord();
-    const selects = screen.getAllByRole("combobox").filter((element) => element.id !== "tag-filter");
+    const selects = screen.getAllByRole("combobox").filter((element) => ["orca-mic-select", "orca-sys-select"].includes(element.id));
     expect(selects[0]).toHaveValue("mic-1");
     expect(selects[1]).toHaveValue("sys-1");
     expect(screen.getByRole("button", { name: /start recording/i })).toBeEnabled();
@@ -574,7 +574,7 @@ describe("App", () => {
       audio_codec: "flac",
       total_size_bytes: 1_048_576,
       active_version_id: 1,
-      version_count: 1,
+      project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 1,
     };
     const version: recorder.TranscriptVersionDto = {
       id: 1,
@@ -641,7 +641,7 @@ describe("App", () => {
       audio_codec: "flac",
       total_size_bytes: 1_048_576,
       active_version_id: 1,
-      version_count: 1,
+      project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 1,
     };
     const version: recorder.TranscriptVersionDto = {
       id: 1,
@@ -694,7 +694,7 @@ describe("App", () => {
       audio_codec: "flac",
       total_size_bytes: 1_048_576,
       active_version_id: 1,
-      version_count: 1,
+      project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 1,
     };
     const version: recorder.TranscriptVersionDto = {
       id: 1,
@@ -742,7 +742,7 @@ describe("App", () => {
         audio_codec: "flac",
         total_size_bytes: 1_048_576,
         active_version_id: 1,
-        version_count: 1,
+        project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 1,
       },
     ]);
     vi.mocked(recorder.getMeetingTranscript).mockResolvedValue({

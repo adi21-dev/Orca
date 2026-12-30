@@ -170,6 +170,8 @@ pub fn run() {
             commands::repair_recordings,
             commands::archive_database_files,
             list_meetings,
+            commands::organize_meetings,
+            commands::list_trash,
             meeting_jobs,
             commands::processing_queue,
             commands::automatic_model_blocked_count,

@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useState } from "react";
 import { addMeetingTag, listMeetingTags, removeMeetingTag, searchMeetingContent, type MeetingSummaryDto, type SearchHitDto } from "./api/recorder";
+import { listTrash, organizeMeetings, type MeetingAction } from "./api/recorder";
 import { IconRefresh } from "./components/Icons";
 
 interface MeetingsListProps {
@@ -8,6 +9,7 @@ interface MeetingsListProps {
   onSelect: (meetingId: string) => void;
   onOpenHit?: (hit: SearchHitDto) => void;
   onRefresh: () => void;
+  onTrashed?: () => void;
   disabled?: boolean;
 }
 
@@ -79,9 +81,16 @@ export default function MeetingsList({
   selectedMeetingId,
   onSelect,
   onOpenHit,
-  onRefresh,
+  onRefresh, onTrashed,
   disabled = false,
 }: MeetingsListProps) {
+  const [bulk, setBulk] = useState(false);
+  const [checked, setChecked] = useState<string[]>([]);
+  const [action, setAction] = useState<MeetingAction>("project");
+  const [value, setValue] = useState("");
+  const [trash, setTrash] = useState<[string, string][] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [issue, setIssue] = useState("");
   const [tags, setTags] = useState<[string, string][]>([]);
   const [tagFilter, setTagFilter] = useState("");
   const [tagDraft, setTagDraft] = useState("");
@@ -125,6 +134,24 @@ export default function MeetingsList({
   }, [query, meetings, tags]);
   const filteredMeetings = meetings.filter((meeting) => (!tagFilter || tags.some((tag) => tag[0] === meeting.meeting_id && tag[1] === tagFilter)) && ((!scopedMatch && meeting.title.toLocaleLowerCase().includes(query)) || (!!query && matches.some((hit) => hit.meeting_id === meeting.meeting_id)) ));
 
+  const targets = bulk ? checked : selectedMeetingId ? [selectedMeetingId] : [];
+  async function apply(ids: string[], kind: MeetingAction, name = "") {
+    if (busy || disabled || !ids.length) return;
+    if (kind === "trash" && !window.confirm(`Move ${ids.length} meeting(s) to Trash? You can restore them later.`)) return;
+    setIssue("");
+    setBusy(true);
+    try {
+      await organizeMeetings(ids, kind, name);
+      if (kind === "trash" && selectedMeetingId && ids.includes(selectedMeetingId)) onTrashed?.();
+      if (kind === "restore") setTrash((rows) => rows?.filter(([id]) => !ids.includes(id)) ?? null);
+      if (kind === "trash") setTrash(null);
+      setChecked([]);
+      setValue("");
+      onRefresh();
+    } catch { setIssue("Unable to update the selection. Check for active jobs and refresh."); }
+    finally { setBusy(false); }
+  }
+
   return (
     <section className="orca-meetings" aria-label="Saved Meetings">
       <div className="orca-meetings-header">
@@ -155,6 +182,31 @@ export default function MeetingsList({
         <option value="">All tags</option>
         {tagNames.map((name) => <option value={name} key={name}>{name}</option>)}
       </select>
+      <details className="orca-organize">
+        <summary>Organize meetings</summary>
+        <label><input type="checkbox" checked={bulk} onChange={(e) => { setChecked([]); setBulk(e.target.checked); }} /> Select multiple</label>
+        {bulk && <button type="button" onClick={() => setChecked(filteredMeetings.map((m) => m.meeting_id))}>Select all results</button>}
+        <form onSubmit={(e) => { e.preventDefault(); void apply(targets, action, value); }}>
+          <select className="orca-input" aria-label="Library action" value={action} onChange={(e) => { setAction(e.target.value as MeetingAction); setValue(""); }}>
+            <option value="project">Set project</option><option value="tag">Add tag</option>
+            <option value="star">Star</option><option value="unstar">Remove star</option>
+            <option value="trash">Move to Trash</option>
+          </select>
+          {(action === "project" || action === "tag") && <input className="orca-input" aria-label={action === "tag" ? "Tag name" : "Project name"}
+            list={action === "tag" ? "existing-tags" : "existing-projects"} value={value} maxLength={action === "tag" ? 50 : 100}
+            placeholder={action === "tag" ? "Tag" : "Leave empty to clear project"} onChange={(e) => setValue(e.target.value)} />}
+          <datalist id="existing-projects">{[...new Set(meetings.map((m) => m.project))].map((name) => name && <option key={name} value={name} />)}</datalist>
+          <button className="orca-btn orca-btn-sm" disabled={busy || disabled || !targets.length || (action === "tag" && !value.trim())}>Apply to {targets.length}</button>
+        </form>
+        <button type="button" className="orca-btn orca-btn-sm" disabled={busy || disabled} onClick={() => {
+          if (trash) { setTrash(null); return; }
+          setBusy(true);
+          void listTrash().then(setTrash).catch(() => setIssue("Unable to open Trash.")).finally(() => setBusy(false));
+        }}>{trash ? "Close Trash" : "Open Trash"}</button>
+        {trash?.length === 0 && <p>Trash is empty.</p>}
+        {trash?.map(([id, title]) => <div key={id}>{title} <button type="button" disabled={busy || disabled} onClick={() => void apply([id], "restore")}>Restore</button></div>)}
+        {issue && <p role="alert">{issue}</p>}
+      </details>
       {selectedMeetingId && <div className="orca-meeting-tags">
         <span className="orca-label">Tags for selected meeting</span>
         {selectedTags.map((tag) => <button type="button" className="orca-badge" key={tag[1]} disabled={tagBusy || disabled} onClick={() => void changeTag("remove", tag[1])} aria-label={`Remove tag ${tag[1]}`}>{tag[1]} ×</button>)}
@@ -186,6 +238,9 @@ export default function MeetingsList({
                 className={`orca-meeting-item${isSelected ? " is-selected" : ""}${disabled ? " is-disabled" : ""}`}
               >
                 <div className="orca-meeting-row">
+                  {bulk && <input type="checkbox" disabled={busy || disabled} aria-label={`Select ${meeting.title}`} checked={checked.includes(meeting.meeting_id)}
+                    onChange={(e) => setChecked(e.target.checked ? [...checked, meeting.meeting_id] : checked.filter((id) => id !== meeting.meeting_id))} />}
+                  {meeting.starred && <span aria-label="Starred">★</span>}
                   <button
                     type="button"
                     className="orca-meeting-title-button"
@@ -214,6 +269,7 @@ export default function MeetingsList({
                   );
                 })}
                 <div className="orca-meeting-badges">
+                  {meeting.project && <span className="orca-badge">{meeting.project}</span>}
                   {(meeting.status === "interrupted" || meeting.status === "failed") && <span className="orca-badge is-warning">{meeting.status === "interrupted" ? "Interrupted" : "Failed"}</span>}
                   <span className="orca-badge is-codec">{codecLabel}</span>
                   <span className="orca-badge" title="Playback audio size; native originals are not included">{formatBytes(meeting.total_size_bytes)} playback</span>

@@ -1156,3 +1156,12 @@ input:focus-visible {
   overflow: auto;
   overflow-wrap: anywhere;
 }
+
+.orca-meetings { overflow-y: auto; }
+.orca-meetings > * { flex-shrink: 0; }
+.orca-meetings-list { flex: 1 0 150px; }
+.orca-organize { font-size: 0.83rem; margin: 5px 0 10px; color: var(--text-secondary); }
+.orca-organize summary { cursor: pointer; font-weight: 600; }
+.orca-organize[open] { display: grid; gap: 6px; }
+.orca-organize form { display: grid; gap: 6px; margin: 6px 0; }
+.orca-organize .orca-input { width: 100%; min-width: 0; }

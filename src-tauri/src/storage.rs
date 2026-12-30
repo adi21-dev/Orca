@@ -568,10 +568,58 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn organize(&mut self, ids: &[String], action: &str, value: &str) -> Result<()> {
+        anyhow::ensure!(!ids.is_empty() && ids.len() <= 10_000, "Invalid selection");
+        let value = value.trim();
+        anyhow::ensure!(
+            value.chars().count() <= 100 && !value.chars().any(char::is_control),
+            "Invalid name"
+        );
+        let tx = self.connection.transaction()?;
+        if action == "project" && !value.is_empty() {
+            tx.execute("INSERT INTO projects(name) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM projects WHERE name=?1 COLLATE NOCASE)", [value])?;
+        }
+        if action == "tag" {
+            anyhow::ensure!(
+                !value.is_empty() && value.chars().count() <= 50,
+                "Invalid tag"
+            );
+            tx.execute("INSERT INTO tags(name) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM tags WHERE name=?1 COLLATE NOCASE)",[value])?;
+        }
+        for id in ids {
+            let changed = match action {
+                "star" | "unstar" => tx.execute("UPDATE meetings SET starred=?2 WHERE id=?1 AND deleted_at_ms IS NULL",params![id,action=="star"])?,
+                "project" => tx.execute("UPDATE meetings SET project_id=(SELECT id FROM projects WHERE name=?2 COLLATE NOCASE AND ?2<>'' LIMIT 1) WHERE id=?1 AND deleted_at_ms IS NULL",params![id,value])?,
+                "tag" => {
+                    anyhow::ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM meetings WHERE id=?1 AND deleted_at_ms IS NULL)",[id],|r|r.get::<_,bool>(0))?, "Missing meeting");
+                    tx.execute("INSERT OR IGNORE INTO meeting_tags(meeting_id,tag_id) SELECT ?1,id FROM tags WHERE name=?2 COLLATE NOCASE LIMIT 1",params![id,value])?;
+                    continue;
+                }
+                "trash" => tx.execute("UPDATE meetings SET deleted_at_ms=?2 WHERE id=?1 AND status!='recording' AND deleted_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM jobs WHERE meeting_id=?1 AND status IN ('running','queued','paused','pausing','cancelling'))",params![id,current_time_ms()?])?,
+                "restore" => tx.execute("UPDATE meetings SET deleted_at_ms=NULL WHERE id=?1 AND deleted_at_ms IS NOT NULL",[id])?,
+                _ => anyhow::bail!("Unknown library action"),
+            };
+            anyhow::ensure!(changed == 1, "Meeting unavailable or busy");
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn trash(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt=self.connection.prepare("SELECT id,title FROM meetings WHERE deleted_at_ms IS NOT NULL ORDER BY deleted_at_ms DESC")?;
+        Ok(stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn meeting_summaries(&self) -> Result<Vec<MeetingSummaryDto>> {
         let mut statement = self.connection.prepare(
             "SELECT id, title, start_time_ms, duration_ms, status, active_version_id,
-                    (SELECT COUNT(*) FROM transcript_versions tv WHERE tv.meeting_id = meetings.id)
+                    (SELECT COUNT(*) FROM transcript_versions tv WHERE tv.meeting_id = meetings.id),
+                    (SELECT name FROM projects WHERE id=meetings.project_id), starred,
+                    COALESCE((SELECT language FROM transcript_versions WHERE id=meetings.active_version_id),language),
+                    length(trim(notes))>0,
+                    (SELECT json_group_array(DISTINCT speaker_label) FROM segments WHERE meeting_id=meetings.id AND version_id=meetings.active_version_id)
              FROM meetings
              WHERE deleted_at_ms IS NULL ORDER BY start_time_ms DESC",
         )?;
@@ -584,6 +632,11 @@ impl Database {
                 row.get::<_, String>(4)?,
                 row.get::<_, Option<i64>>(5)?,
                 row.get::<_, i64>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, bool>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, bool>(10)?,
+                row.get::<_, String>(11)?,
             ))
         })?;
         let mut meetings = Vec::new();
@@ -596,6 +649,11 @@ impl Database {
                 status,
                 active_version_id,
                 version_count,
+                project,
+                starred,
+                language,
+                has_notes,
+                speakers,
             ) = row?;
             let mut source_statement = self.connection.prepare(
                 "SELECT source, file_path, codec, size_bytes FROM recording_sources WHERE meeting_id=?1",
@@ -632,6 +690,11 @@ impl Database {
                 }
             }
             meetings.push(MeetingSummaryDto {
+                project,
+                starred,
+                language,
+                has_notes,
+                speakers: serde_json::from_str(&speakers)?,
                 meeting_id,
                 title,
                 start_time_ms: start_time_ms as u64,
@@ -3804,6 +3867,30 @@ mod tests {
         ] {
             assert!(db.table_exists(table).expect("M1 table"));
         }
+    }
+
+    #[test]
+    fn organizes_and_restores_without_partial_bulk_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut db = Database::in_memory()?;
+        db.connection.execute_batch("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms,notes) VALUES ('m','Budget',0,0,'','','completed',0,'review');")?;
+        let ids = ["m".to_string()];
+        db.organize(&ids, "project", "Orca")?;
+        db.organize(&ids, "star", "")?;
+        db.organize(&ids, "tag", "Prep")?;
+        assert!(
+            db.organize(&["m".into(), "missing".into()], "unstar", "")
+                .is_err()
+        );
+        db.organize(&ids, "trash", "")?;
+        assert!(db.meeting_summaries()?.is_empty());
+        assert_eq!(db.trash()?.len(), 1);
+        db.organize(&ids, "restore", "")?;
+        let saved = db.meeting_summaries()?.remove(0);
+        assert_eq!(saved.project.as_deref(), Some("Orca"));
+        assert!(saved.starred && saved.has_notes);
+        assert_eq!(db.list_meeting_tags()?.len(), 1);
+        Ok(())
     }
 
     #[test]

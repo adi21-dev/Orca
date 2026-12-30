@@ -414,6 +414,31 @@ pub(crate) fn list_meetings(
 }
 
 #[tauri::command]
+pub(crate) fn organize_meetings(
+    storage: tauri::State<'_, StorageManager>,
+    ids: Vec<String>,
+    action: String,
+    value: String,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.organize(&ids, &action, &value)
+    })()
+    .map_err(|e| CommandError::from_error(ErrorCode::Storage, "organize_meetings", e))
+}
+
+#[tauri::command]
+pub(crate) fn list_trash(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<Vec<(String, String)>, CommandError> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.trash()
+    })()
+    .map_err(|e| CommandError::from_error(ErrorCode::Storage, "list_trash", e))
+}
+
+#[tauri::command]
 pub(crate) fn rename_meeting(
     storage: tauri::State<'_, StorageManager>,
     meeting_id: String,

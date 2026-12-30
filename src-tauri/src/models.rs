@@ -60,6 +60,11 @@ mod tests {
 #[derive(Clone, Serialize, TS)]
 #[ts(export, export_to = "../../src/api/bindings/MeetingSummaryDto.ts")]
 pub(crate) struct MeetingSummaryDto {
+    pub project: Option<String>,
+    pub starred: bool,
+    pub language: Option<String>,
+    pub has_notes: bool,
+    pub speakers: Vec<String>,
     pub meeting_id: String,
     pub title: String,
     #[ts(type = "number")]
