@@ -2,10 +2,15 @@ import { useEffect, useImperativeHandle, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { recordingPlaybackPath, type MeetingSummaryDto } from "./api/recorder";
 
-export interface RecordingPlayerHandle { seek: (source: "microphone" | "system", timeMs: number) => void; }
+export interface RecordingPlayerHandle { seek: (source: "microphone" | "system", timeMs: number, play?: boolean) => void; }
 
-export default function RecordingPlayer({ meeting, playerRef }: { meeting: MeetingSummaryDto; playerRef: React.Ref<RecordingPlayerHandle> }) {
+export default function RecordingPlayer({ meeting, playerRef, onPosition }: { meeting: MeetingSummaryDto; onPosition?: (source: string, ms: number) => void; playerRef: React.Ref<RecordingPlayerHandle> }) {
   const audioRef = useRef<HTMLAudioElement>(null);
+  const [speed, setSpeed] = useState(1);
+  const pendingPlayRef = useRef(false);
+  function start(audio: HTMLAudioElement) {
+    void audio.play()?.catch(() => setError("Press Play to start the recording."));
+  }
   const pendingSeekRef = useRef<number | null>(null);
   const [source, setSource] = useState<"microphone" | "system">(meeting.microphone_recording ? "microphone" : "system");
   const [url, setUrl] = useState<string | null>(null);
@@ -14,15 +19,17 @@ export default function RecordingPlayer({ meeting, playerRef }: { meeting: Meeti
   const available = source === "microphone" ? meeting.microphone_recording : meeting.system_recording;
 
   useImperativeHandle(playerRef, () => ({
-    seek(target, timeMs) {
+    seek(target, timeMs, play = false) {
       const path = target === "microphone" ? meeting.microphone_recording : meeting.system_recording;
       if (!path) { setError("Audio for this transcript source is unavailable."); return; }
       setError(null);
       const seconds = Math.max(0, timeMs / 1000);
       if (target === source && audioRef.current && audioRef.current.readyState >= 1) {
         audioRef.current.currentTime = seconds;
+        if (play) start(audioRef.current);
       } else {
         pendingSeekRef.current = seconds;
+        pendingPlayRef.current = play;
         if (target !== source) { setUrl(null); setLoading(true); setSource(target); }
       }
     },
@@ -42,13 +49,35 @@ export default function RecordingPlayer({ meeting, playerRef }: { meeting: Meeti
     {!meeting.microphone_recording && !meeting.system_recording ? <p>No recording audio is available.</p> : <>
       <label htmlFor="playback-source">Audio source</label>{" "}
       <select id="playback-source" className="orca-input" value={source} onChange={(event) => {
+        pendingPlayRef.current = false; onPosition?.(source, -1);
         pendingSeekRef.current = null; setUrl(null); setError(null); setLoading(true); setSource(event.target.value as "microphone" | "system");
       }}>
         {meeting.microphone_recording && <option value="microphone">Microphone</option>}
         {meeting.system_recording && <option value="system">System audio</option>}
       </select>
+      <label>Playback speed
+        <select className="orca-input" value={speed} onChange={(event) => {
+          const next = Number(event.target.value);
+          setSpeed(next);
+          if (audioRef.current) audioRef.current.playbackRate = next;
+        }}>
+          {[0.5,0.75,1,1.25,1.5,1.75,2].map((rate) => <option key={rate} value={rate}>{rate}×</option>)}
+        </select>
+      </label>
       {loading && <p role="status">Loading recording...</p>}
-      {url && <audio ref={audioRef} controls preload="metadata" src={url} aria-label="Recording audio" onLoadedMetadata={(event) => { if (pendingSeekRef.current !== null) { event.currentTarget.currentTime = pendingSeekRef.current; pendingSeekRef.current = null; } }} onError={() => setError("Unable to play this audio file.")} />}
+      {url && <audio ref={audioRef} controls preload="metadata" src={url} aria-label="Recording audio" onTimeUpdate={(e) => onPosition?.(source, e.currentTarget.currentTime * 1000)}
+        onSeeked={(e) => onPosition?.(source, e.currentTarget.currentTime * 1000)}
+        onEnded={() => onPosition?.(source, -1)}
+        onLoadedMetadata={(event) => {
+          const audio = event.currentTarget;
+          audio.playbackRate = speed;
+          if (pendingSeekRef.current !== null) {
+            audio.currentTime = pendingSeekRef.current;
+            pendingSeekRef.current = null;
+            if (pendingPlayRef.current) start(audio);
+            pendingPlayRef.current = false;
+          }
+        }} onError={() => setError("Unable to play this audio file.")} />}
       {error && <p role="alert">{error}</p>}
     </>}
   </section>;

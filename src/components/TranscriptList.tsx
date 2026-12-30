@@ -7,10 +7,11 @@ import { IconWaveform } from "./Icons";
 import TranscriptSegment from "./TranscriptSegment";
 
 interface TranscriptListProps {
+  activeId: number | null;
   onSeek: (source: "microphone" | "system", timeMs: number) => void;
 }
 
-export default function TranscriptList({ onSeek }: TranscriptListProps) {
+export default function TranscriptList({ onSeek, activeId }: TranscriptListProps) {
   const transcripts = useTranscriptState((s) => s.transcripts);
   const detail = useTranscriptState((s) => s.transcriptDetail);
   const isRecording = useRecordingState((s) => s.isRecording);
@@ -57,6 +58,7 @@ export default function TranscriptList({ onSeek }: TranscriptListProps) {
         return (
           <TranscriptSegment
             key={`${event.time_ms}-${event.source}-${event.speaker}-${event.text.slice(0, 24)}`}
+            active={segment?.id === activeId}
             transcript={event}
             segment={segment}
             sourceSpeakers={sourceSpeakers}

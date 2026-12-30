@@ -6,6 +6,7 @@ import { speakerInitials } from "../speakerInitials";
 import SpeakerControls from "./SpeakerControls";
 
 interface TranscriptSegmentProps {
+  active: boolean;
   transcript: TranscriptEvent;
   segment: TranscriptSegmentDto | undefined;
   sourceSpeakers: string[];
@@ -15,6 +16,7 @@ interface TranscriptSegmentProps {
 }
 
 function TranscriptSegmentRow({
+  active,
   transcript,
   segment,
   sourceSpeakers,
@@ -32,6 +34,7 @@ function TranscriptSegmentRow({
 
   return (
     <article
+      aria-current={active ? "time" : undefined}
       id={segment ? `transcript-segment-${segment.id}` : undefined}
       className={`orca-segment ${isMic ? "is-mic" : "is-sys"}`}
     >

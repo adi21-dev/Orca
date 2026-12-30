@@ -10,13 +10,18 @@ afterEach(cleanup);
 
 it("switches sources and applies the requested seek when metadata loads", async () => {
   const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: "mic.flac", system_recording: "system.flac", audio_codec: "flac", total_size_bytes: 0, active_version_id: null, project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 0 };
+  const onPosition = vi.fn();
   const playerRef = createRef<RecordingPlayerHandle>();
-  render(<RecordingPlayer meeting={meeting} playerRef={playerRef} />);
+  render(<RecordingPlayer meeting={meeting} playerRef={playerRef} onPosition={onPosition} />);
   await screen.findByLabelText("Recording audio");
+  fireEvent.change(screen.getByLabelText("Playback speed"), {target:{value:"1.5"}});
   act(() => playerRef.current?.seek("system", 5000));
   await waitFor(() => expect(recordingPlaybackPath).toHaveBeenCalledWith("m", "system"));
   const audio = await screen.findByLabelText("Recording audio") as HTMLAudioElement;
   fireEvent.loadedMetadata(audio);
   expect(audio.currentTime).toBe(5);
+  expect(audio.playbackRate).toBe(1.5);
+  fireEvent.timeUpdate(audio);
+  expect(onPosition).toHaveBeenCalledWith("system", 5000);
   expect(screen.getByLabelText("Audio source")).toHaveValue("system");
 });

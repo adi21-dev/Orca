@@ -1171,3 +1171,13 @@ input:focus-visible {
 .orca-filter-grid .orca-input { font-size:12px; padding:6px 3px; }
 .orca-meetings-list.is-compact .orca-meeting-item { padding:4px 8px; }
 .orca-meetings-list.is-compact .orca-meeting-badges { display:none; }
+
+.orca-main > .orca-card { flex: 0 0 auto; }
+.orca-main > .orca-card[aria-label="Transcript workspace"] { flex: 1 0 auto; min-height: 450px; }
+.orca-recording-player { display:grid; grid-template-columns: auto 1fr 1fr; align-items:center; gap:8px; margin:0; }
+.orca-recording-player > :is(h2,audio,p) { grid-column:1 / -1; }
+.orca-recording-player label:last-of-type { display:flex; align-items:center; gap:6px; }
+.orca-follow { padding:6px 18px; font-size:0.85rem; }
+.orca-segment[aria-current="time"] { background:var(--accent-soft); outline:2px solid var(--accent); }
+.orca-transcript-body { max-height:70vh; }
+@media (max-width:760px) { .orca-recording-player { grid-template-columns:minmax(0,1fr); } }

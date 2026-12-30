@@ -626,6 +626,8 @@ describe("App", () => {
     fireEvent.loadedMetadata(audio);
     await waitFor(() => expect(setCurrentTime).toHaveBeenCalledWith(125));
     expect(screen.getByRole("button", { name: "Final" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.timeUpdate(audio);
+    expect(screen.getByText("Discuss the roadmap").closest("article")).toHaveAttribute("aria-current", "time");
     setCurrentTime.mockRestore();
   });
 
