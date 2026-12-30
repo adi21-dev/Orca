@@ -74,18 +74,24 @@ impl Timeline {
     }
 
     fn convert(&self, events: Vec<Event>) -> Vec<LaneEvent> {
-        events
-            .into_iter()
-            .map(|event| match event {
-                Event::Start { start_sample } => LaneEvent::Start {
+        // Batch the segmenter's 30 ms frames from this capture block into a
+        // single pipe write and decoder feed, preserving utterance boundaries.
+        let mut out = Vec::new();
+        for event in events {
+            match event {
+                Event::Start { start_sample } => out.push(LaneEvent::Start {
                     start_ms: self.sample_ms(start_sample),
+                }),
+                Event::Audio(samples) => match out.last_mut() {
+                    Some(LaneEvent::Audio(previous)) => previous.extend(samples),
+                    _ => out.push(LaneEvent::Audio(samples)),
                 },
-                Event::Audio(samples) => LaneEvent::Audio(samples),
-                Event::End { end_sample } => LaneEvent::End {
+                Event::End { end_sample } => out.push(LaneEvent::End {
                     end_ms: self.sample_ms(end_sample),
-                },
-            })
-            .collect()
+                }),
+            }
+        }
+        out
     }
 }
 
@@ -156,22 +162,17 @@ fn finish_stream(stream: Option<Stream<'_>>) -> Option<String> {
 /// Returns `None` when the feed closes before the utterance ends.
 fn transcribe_utterance(
     session: &mut SpeechSession,
-    streaming: bool,
     next: &mut impl FnMut() -> Result<Option<LaneEvent>>,
     on_partial: &mut dyn FnMut(&StreamText),
 ) -> anyhow::Result<Option<(u64, String)>> {
     let mut pcm = Vec::new();
     let (end_ms, streamed) = {
-        let mut stream = if streaming {
-            match session.begin_stream() {
-                Ok(stream) => Some(stream),
-                Err(error) => {
-                    tracing::warn!(error = ?error, "failed to start stream; using batch recognition");
-                    None
-                }
+        let mut stream = match session.begin_stream() {
+            Ok(stream) => Some(stream),
+            Err(error) => {
+                tracing::warn!(error = ?error, "failed to start stream; using batch recognition");
+                None
             }
-        } else {
-            None
         };
         loop {
             match next()? {
@@ -332,6 +333,37 @@ fn receive<T: serde::de::DeserializeOwned>(input: &mut impl BufRead) -> Result<O
     Ok(Some(serde_json::from_slice(&line)?))
 }
 
+// Batch-only models otherwise wait up to 15 seconds during continuous speech.
+// Reserve part of the five-second preview budget for inference and IPC.
+fn batch_utterance(
+    mut start_ms: u64,
+    mut next: impl FnMut() -> Result<Option<LaneEvent>>,
+    mut recognize: impl FnMut(u64, u64, &[f32]) -> Result<()>,
+) -> Result<()> {
+    const WINDOW: usize = 3 * SAMPLE_RATE as usize;
+    let mut pcm = Vec::with_capacity(WINDOW);
+    loop {
+        match next()? {
+            Some(LaneEvent::Audio(samples)) => {
+                pcm.extend(samples);
+                while pcm.len() >= WINDOW {
+                    let end_ms = start_ms + 3000;
+                    recognize(start_ms, end_ms, &pcm[..WINDOW])?;
+                    pcm.drain(..WINDOW);
+                    start_ms = end_ms;
+                }
+            }
+            Some(LaneEvent::End { end_ms }) => {
+                if end_ms > start_ms && !pcm.is_empty() {
+                    recognize(start_ms, end_ms, &pcm)?;
+                }
+                return Ok(());
+            }
+            _ => anyhow::bail!("unfinished batch utterance"),
+        }
+    }
+}
+
 pub(super) fn live_main() -> Result<()> {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
@@ -342,6 +374,29 @@ pub(super) fn live_main() -> Result<()> {
         let LaneEvent::Start { start_ms } = event else {
             continue;
         };
+        if !model.supports_streaming() {
+            batch_utterance(
+                start_ms,
+                || receive(&mut input),
+                |start_ms, end_ms, pcm| match super::retranscribe::transcribe_chunk(
+                    &mut session,
+                    pcm,
+                    start_ms,
+                ) {
+                    Ok(Some(chunk)) => send(
+                        &mut output,
+                        &Reply::Final {
+                            start_ms,
+                            end_ms,
+                            text: chunk.text,
+                        },
+                    ),
+                    Ok(None) => Ok(()),
+                    Err(_) => send(&mut output, &Reply::Failed),
+                },
+            )?;
+            continue;
+        }
         let mut previous = String::new();
         let mut partial = |text: &StreamText| {
             let display = text.display();
@@ -357,12 +412,7 @@ pub(super) fn live_main() -> Result<()> {
                 );
             }
         };
-        let result = transcribe_utterance(
-            &mut session,
-            model.supports_streaming(),
-            &mut || receive(&mut input),
-            &mut partial,
-        );
+        let result = transcribe_utterance(&mut session, &mut || receive(&mut input), &mut partial);
         match result {
             Ok(Some((end_ms, text))) => send(
                 &mut output,
@@ -641,6 +691,50 @@ mod tests {
 
     fn drain(feed: &mut Feed) -> Vec<LaneEvent> {
         std::iter::from_fn(|| feed.next_event()).collect()
+    }
+
+    #[test]
+    fn continuous_batch_speech_emits_before_the_end_without_losing_samples() {
+        let samples: Vec<_> = (0..104_000).map(|n| n as f32).collect();
+        let mut events = samples
+            .chunks(4000)
+            .map(|part| LaneEvent::Audio(part.to_vec()))
+            .chain([LaneEvent::End { end_ms: 7000 }]);
+        let mut actual = Vec::new();
+        let mut spans = Vec::new();
+        super::batch_utterance(
+            500,
+            || Ok(events.next()),
+            |start, end, pcm| {
+                spans.push((start, end));
+                actual.extend_from_slice(pcm);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(spans, [(500, 3500), (3500, 6500), (6500, 7000)]);
+        assert_eq!(actual, samples);
+    }
+
+    #[test]
+    fn streaming_coalesces_frames_without_merging_utterances() {
+        let timeline = Timeline::new(0);
+        let frames = timeline.convert(vec![
+            super::Event::Audio(vec![1.0]),
+            super::Event::Audio(vec![2.0]),
+            super::Event::End { end_sample: 16 },
+            super::Event::Start { start_sample: 32 },
+            super::Event::Audio(vec![3.0]),
+        ]);
+        assert_eq!(
+            frames,
+            vec![
+                LaneEvent::Audio(vec![1.0, 2.0]),
+                LaneEvent::End { end_ms: 1 },
+                LaneEvent::Start { start_ms: 2 },
+                LaneEvent::Audio(vec![3.0])
+            ]
+        );
     }
 
     #[test]
