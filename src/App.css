@@ -1210,3 +1210,6 @@ input:focus-visible {
 .orca-meetings-list.is-grid .orca-meeting-item { min-width: 0; overflow-wrap: anywhere; }
 
 .orca-library-group { grid-column: 1 / -1; margin: .6rem 0 .15rem; font-size: .85rem; }
+
+.orca-recording-details > div { display: grid; grid-template-columns: minmax(8rem, .75fr) minmax(0, 1.25fr); gap: .5rem; margin: .25rem 0; }
+.orca-recording-details dd { margin: 0; overflow-wrap: anywhere; }

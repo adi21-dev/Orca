@@ -594,6 +594,33 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn recording_details(
+        &self,
+        meeting: &str,
+    ) -> Result<crate::models::RecordingDetails> {
+        let mut details = self.connection.query_row(
+            "SELECT mic_device,sys_device,ended_at_ms,active_duration_ms,app_version FROM meetings WHERE id=?1 AND deleted_at_ms IS NULL",
+            [meeting], |r| Ok(crate::models::RecordingDetails {
+                microphone_device: r.get(0)?, system_device: r.get(1)?, ended_at_ms: r.get(2)?,
+                active_duration_ms: r.get(3)?, app_version: r.get(4)?, sources: Vec::new(),
+            }),
+        )?;
+        let mut stmt = self.connection.prepare(
+            "SELECT source,device_name,codec,size_bytes,status FROM recording_sources WHERE meeting_id=?1 ORDER BY source",
+        )?;
+        let rows = stmt.query_map([meeting], |r| {
+            Ok(crate::models::RecordingSourceDetails {
+                name: r.get(0)?,
+                device: r.get(1)?,
+                codec: r.get(2)?,
+                size_bytes: r.get(3)?,
+                status: r.get(4)?,
+            })
+        })?;
+        details.sources = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(details)
+    }
+
     pub(crate) fn meeting_participants(
         &self,
         meeting: &str,

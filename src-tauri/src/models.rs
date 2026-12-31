@@ -130,6 +130,25 @@ pub(crate) struct TranscriptVersionDto {
     pub segment_count: u64,
 }
 
+#[derive(Serialize)]
+pub(crate) struct RecordingDetails {
+    pub microphone_device: String,
+    pub system_device: String,
+    pub ended_at_ms: Option<i64>,
+    pub active_duration_ms: i64,
+    pub app_version: String,
+    pub sources: Vec<RecordingSourceDetails>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RecordingSourceDetails {
+    pub name: String,
+    pub device: String,
+    pub codec: String,
+    pub size_bytes: i64,
+    pub status: String,
+}
+
 pub(crate) type ParticipantSpeaker = (i64, String, String);
 pub(crate) type MeetingParticipant = (String, Option<ParticipantSpeaker>);
 

@@ -501,6 +501,18 @@ pub(crate) fn rebuild_search_index(
 }
 
 #[tauri::command]
+pub(crate) fn get_recording_details(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+) -> Result<crate::models::RecordingDetails, String> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.recording_details(&meeting_id)
+    })()
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
 pub(crate) fn list_meeting_participants(
     storage: tauri::State<'_, StorageManager>,
     meeting_id: String,
