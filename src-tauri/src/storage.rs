@@ -968,6 +968,20 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn edit_transcript_batch(
+        &self,
+        meeting_id: &str,
+        version_id: i64,
+        changes: &[(i64, Option<String>)],
+    ) -> Result<()> {
+        let transaction = self.connection.unchecked_transaction()?;
+        for (id, text) in changes {
+            self.edit_transcript_segment(meeting_id, version_id, *id, text.as_deref())?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn revert_transcript(&self, meeting_id: &str, version_id: i64) -> Result<()> {
         let transaction = self.connection.unchecked_transaction()?;
         let exists = transaction.query_row(

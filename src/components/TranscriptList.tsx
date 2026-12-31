@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranscriptView } from "../hooks/useTranscriptView";
-import { useMeetingsState, useRecordingState, useTranscriptState, useUiState } from "../state/AppStoresContext";
+import { useAppContext, useMeetingsState, useRecordingState, useTranscriptState, useUiState } from "../state/AppStoresContext";
 import { buildSpeakerIndex, firstIndexOfSpeaker } from "../state/speakerIndex";
 import { findSelectedMeeting } from "../state/transcriptView";
 import { IconWaveform } from "./Icons";
@@ -12,6 +12,9 @@ interface TranscriptListProps {
 }
 
 export default function TranscriptList({ onSeek, activeId }: TranscriptListProps) {
+  const { actions } = useAppContext();
+  const saving = useTranscriptState((s) => s.segmentSaving);
+  const [replacement, setReplacement] = useState("");
   const transcripts = useTranscriptState((s) => s.transcripts);
   const detail = useTranscriptState((s) => s.transcriptDetail);
   const isRecording = useRecordingState((s) => s.isRecording);
@@ -51,6 +54,18 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
     if (search.count) setCursor((current + by + search.count) % search.count);
   };
 
+  function replace(all: boolean) {
+    const changes: [number, string][] = [];
+    segments?.forEach((segment, index) => {
+      const hits = search.lines[index]?.filter((hit) => all || hit.index === current);
+      if (!hits?.length) return;
+      let text = segment.text;
+      for (const hit of [...hits].reverse()) text = text.slice(0, hit.start) + replacement + text.slice(hit.end);
+      if (text !== segment.text) changes.push([segment.id, text]);
+    });
+    void actions.replaceSegments(changes);
+  }
+
   if (!showTranscript || transcripts.length === 0) {
     return (
       <div className="orca-transcript-body">
@@ -82,6 +97,12 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
         }} />
       {query.trim() && <>
         <span role="status">{current + 1} of {search.count}</span>
+        <input className="orca-input" aria-label="Replace with" placeholder="Replace with" value={replacement}
+          onChange={(e) => setReplacement(e.target.value)} />
+        <button className="orca-btn orca-btn-sm" type="button" disabled={saving || !search.count}
+          onClick={() => replace(false)}>Replace match</button>
+        <button className="orca-btn orca-btn-sm" type="button" disabled={saving || !search.count}
+          onClick={() => replace(true)}>Replace all matches</button>
         <button className="orca-btn orca-btn-sm" type="button" disabled={!search.count} onClick={() => step(-1)}>Previous match</button>
         <button className="orca-btn orca-btn-sm" type="button" disabled={!search.count} onClick={() => step(1)}>Next match</button>
       </>}

@@ -42,7 +42,7 @@ export interface MeetingsState {
 }
 
 export type TranscriptEdit = { segmentId: number; before: string; after: string | null };
-export type EditHistory = { undo: TranscriptEdit[]; redo: TranscriptEdit[] };
+export type EditHistory = { undo: TranscriptEdit[][]; redo: TranscriptEdit[][] };
 
 export interface TranscriptState {
   editHistory: Record<string, EditHistory>;

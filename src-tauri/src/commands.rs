@@ -630,6 +630,24 @@ pub(crate) async fn save_transcript_exports(
 }
 
 #[tauri::command]
+pub(crate) fn edit_transcript_batch(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    version_id: i64,
+    changes: Vec<(i64, Option<String>)>,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.edit_transcript_batch(
+            &meeting_id,
+            version_id,
+            &changes,
+        )
+    })()
+    .map_err(|e| CommandError::from_error(ErrorCode::Storage, "edit_transcript_batch", e))
+}
+
+#[tauri::command]
 pub(crate) fn revert_transcript(
     storage: tauri::State<'_, StorageManager>,
     meeting_id: String,

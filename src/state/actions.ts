@@ -1,6 +1,7 @@
 import {
   addRecordingMarker,
   editTranscriptSegment,
+  editTranscriptBatch,
   revertTranscript,
   getAudioDevices,
   getDefaultDiarizationModel,
@@ -148,7 +149,7 @@ export function createActions({ recording, meetings, transcript, ui }: AppStores
     }
   };
 
-  async function changeSegment(segmentId: number | null, text: string | null, direction?: "undo" | "redo") {
+  async function changeSegment(changes: [number, string | null][], direction?: "undo" | "redo") {
     const meetingId = selectedMeetingId();
     const { transcriptDetail, segmentSaving, editHistory } = transcript.getState();
     const versionId = transcriptDetail?.selected_version?.id;
@@ -156,13 +157,17 @@ export function createActions({ recording, meetings, transcript, ui }: AppStores
     const key = JSON.stringify([meetingId, versionId]);
     const history = editHistory[key] ?? { undo: [], redo: [] };
     const command = direction ? history[direction][history[direction].length - 1] : undefined;
-    const segment = transcriptDetail.segments.find((line) => line.id === (command?.segmentId ?? segmentId));
-    if (!segment || (direction && !command) || (!direction && text === segment.text)) return;
-    const entry = command ?? { segmentId: segment.id, before: segment.text, after: text };
-    const nextText = direction === "undo" ? entry.before : entry.after;
+    const entry = command ?? changes.flatMap(([segmentId, text]) => {
+      const segment = transcriptDetail.segments.find((line) => line.id === segmentId);
+      return segment && text !== segment.text ? [{ segmentId, before: segment.text, after: text }] : [];
+    });
+    if (!entry.length) return;
+    const updates: [number, string | null][] = entry.map((line) =>
+      [line.segmentId, direction === "undo" ? line.before : line.after]);
     transcript.setState({ segmentSaving: true });
     try {
-      await editTranscriptSegment(meetingId, versionId, segment.id, nextText);
+      if (updates.length === 1) await editTranscriptSegment(meetingId, versionId, ...updates[0]);
+      else await editTranscriptBatch(meetingId, versionId, updates);
       const next = direction === "undo"
         ? { undo: history.undo.slice(0, -1), redo: [...history.redo, entry] }
         : { undo: [...history.undo, entry], redo: direction === "redo" ? history.redo.slice(0, -1) : [] };
@@ -179,9 +184,9 @@ export function createActions({ recording, meetings, transcript, ui }: AppStores
     }
   }
 
-  const saveSegment = (id: number, text: string | null) => changeSegment(id, text);
-  const undoSegment = () => changeSegment(null, null, "undo");
-  const redoSegment = () => changeSegment(null, null, "redo");
+  const saveSegment = (id: number, text: string | null) => changeSegment([[id, text]]);
+  const undoSegment = () => changeSegment([], "undo");
+  const redoSegment = () => changeSegment([], "redo");
 
   const revertAllSegments = async () => {
     const meetingId = selectedMeetingId();
@@ -463,6 +468,7 @@ export function createActions({ recording, meetings, transcript, ui }: AppStores
     saveTitle,
     startTitleEdit,
     saveSegment,
+    replaceSegments: changeSegment,
     undoSegment,
     redoSegment,
     revertAllSegments,
