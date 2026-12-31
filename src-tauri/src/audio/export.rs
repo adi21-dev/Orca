@@ -36,6 +36,37 @@ fn run(app: &tauri::AppHandle, meeting_id: &str, mixed: bool, folder: &Path) -> 
     let storage = app.state::<StorageManager>();
     let _guard = storage.begin_recording()?;
     let paths = storage.paths()?;
+    let inputs = inputs_for_meeting(&paths, meeting_id)?;
+    inputs.verified_native_identity(|| Ok(()))?;
+    let root = paths.recordings.canonicalize()?;
+    let output = folder
+        .canonicalize()?
+        .join(format!("Orca-audio-{}", uuid::Uuid::new_v4().simple()));
+    ensure!(
+        !output.starts_with(&root),
+        "Choose a folder outside recordings storage"
+    );
+    fs::create_dir(&output)?;
+    let result = if mixed {
+        mix(&inputs, &output)
+    } else {
+        copy_originals(&inputs, &output)
+    };
+    if let Err(error) = result {
+        // This directory was created exclusively for this export.
+        for entry in fs::read_dir(&output).into_iter().flatten().flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+        let _ = fs::remove_dir(&output);
+        return Err(error);
+    }
+    Ok(output)
+}
+
+pub(super) fn inputs_for_meeting(
+    paths: &crate::storage_settings::StoragePaths,
+    meeting_id: &str,
+) -> Result<AudioInputs> {
     let db = Database::open(&paths.data_root)?;
     ensure!(
         db.meeting_summaries()?
@@ -70,31 +101,60 @@ fn run(app: &tauri::AppHandle, meeting_id: &str, mixed: bool, folder: &Path) -> 
                 .map(|p| (source, p))
         })
         .collect();
-    let inputs = AudioInputs::discover(&root, meeting_id, &saved)?;
-    inputs.verified_native_identity(|| Ok(()))?;
+    Ok(AudioInputs::discover(&root, meeting_id, &saved)?)
+}
 
-    let output = folder
-        .canonicalize()?
-        .join(format!("Orca-audio-{}", uuid::Uuid::new_v4().simple()));
-    ensure!(
-        !output.starts_with(&root),
-        "Choose a folder outside recordings storage"
-    );
-    fs::create_dir(&output)?;
-    let result = if mixed {
-        mix(&inputs, &output)
-    } else {
-        copy_originals(&inputs, &output)
-    };
-    if let Err(error) = result {
-        // This directory was created exclusively for this export.
-        for entry in fs::read_dir(&output).into_iter().flatten().flatten() {
-            let _ = fs::remove_file(entry.path());
+#[tauri::command]
+pub(crate) async fn mixed_playback_path(
+    app: tauri::AppHandle,
+    meeting_id: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<String> {
+        use std::hash::{Hash, Hasher};
+        static RENDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _render = RENDER
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Mixed playback is unavailable"))?;
+        let storage = app.state::<StorageManager>();
+        let _guard = storage.begin_recording()?;
+        let inputs = inputs_for_meeting(&storage.paths()?, &meeting_id)?;
+        let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
+        meeting_id.hash(&mut fingerprint);
+        let saved = inputs.playback_inputs();
+        let mut sources: Vec<_> = inputs
+            .native_files()
+            .chain(
+                saved
+                    .iter()
+                    .map(|(source, path)| (source.as_str(), path.as_path())),
+            )
+            .collect();
+        sources.sort_unstable();
+        for (source, path) in sources {
+            let meta = fs::symlink_metadata(path)?;
+            ensure!(meta.is_file(), "Audio source is not a regular file");
+            (source, path, meta.len(), meta.modified()?).hash(&mut fingerprint);
         }
-        let _ = fs::remove_dir(&output);
-        return Err(error);
-    }
-    Ok(output)
+        let cache = app.path().app_cache_dir()?.join("mixed-playback-v1");
+        fs::create_dir_all(&cache)?;
+        let output = cache.join(format!("{:016x}.wav", fingerprint.finish()));
+        if !fs::symlink_metadata(&output).is_ok_and(|meta| meta.is_file()) {
+            inputs.verified_native_identity(|| Ok(()))?;
+            let staging = cache.join(uuid::Uuid::new_v4().simple().to_string());
+            fs::create_dir(&staging)?;
+            let temporary = staging.join("mixed.wav");
+            let result = mix(&inputs, &staging)
+                .and_then(|()| crate::storage_settings::atomic_install_new(&temporary, &output));
+            let _ = fs::remove_file(&temporary);
+            let _ = fs::remove_dir(&staging);
+            result?;
+        }
+        app.asset_protocol_scope().allow_file(&output)?;
+        Ok(output.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))
 }
 
 fn copy_originals(inputs: &AudioInputs, output: &Path) -> Result<()> {

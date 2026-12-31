@@ -30,7 +30,7 @@ export default function StudioView({ playerRef }: StudioViewProps) {
   const [active, setActive] = useState<number | null>(null);
   const [follow, setFollow] = useState(true);
   const onPosition = (source: string, ms: number) => {
-    const current = detail?.segments.find((line) => line.source === source && line.start_ms <= ms && ms < line.end_ms);
+    const current = detail?.segments.find((line) => (source === "mixed" || line.source === source) && line.start_ms <= ms && ms < line.end_ms);
     setActive(current?.id ?? null);
     if (current && current.id !== active && follow) {
       document.getElementById("transcript-segment-" + current.id)?.scrollIntoView?.({ block: "nearest" });

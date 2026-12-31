@@ -1,6 +1,6 @@
 import AudioExport from "./AudioExport";
 import { useEffect, useImperativeHandle, useRef, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { recordingPlaybackPath, type MeetingSummaryDto } from "./api/recorder";
 
 export interface RecordingPlayerHandle { seek: (source: "microphone" | "system", timeMs: number, play?: boolean) => void; }
@@ -13,11 +13,12 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition }: { me
     void audio.play()?.catch(() => setError("Press Play to start the recording."));
   }
   const pendingSeekRef = useRef<number | null>(null);
-  const [source, setSource] = useState<"microphone" | "system">(meeting.microphone_recording ? "microphone" : "system");
+  const [source, setSource] = useState<"microphone" | "system" | "mixed">(meeting.microphone_recording ? "microphone" : "system");
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const available = source === "microphone" ? meeting.microphone_recording : meeting.system_recording;
+  const available = source === "mixed" ? Boolean(meeting.microphone_recording && meeting.system_recording)
+    : Boolean(source === "microphone" ? meeting.microphone_recording : meeting.system_recording);
 
   useImperativeHandle(playerRef, () => ({
     seek(target, timeMs, play = false) {
@@ -25,13 +26,13 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition }: { me
       if (!path) { setError("Audio for this transcript source is unavailable."); return; }
       setError(null);
       const seconds = Math.max(0, timeMs / 1000);
-      if (target === source && audioRef.current && audioRef.current.readyState >= 1) {
+      if ((target === source || source === "mixed") && audioRef.current && audioRef.current.readyState >= 1) {
         audioRef.current.currentTime = seconds;
         if (play) start(audioRef.current);
       } else {
         pendingSeekRef.current = seconds;
         pendingPlayRef.current = play;
-        if (target !== source) { setUrl(null); setLoading(true); setSource(target); }
+        if (target !== source && source !== "mixed") { setUrl(null); setLoading(true); setSource(target); }
       }
     },
   }), [meeting.microphone_recording, meeting.system_recording, source]);
@@ -39,7 +40,10 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition }: { me
   useEffect(() => {
     if (!available) return;
     let active = true;
-    recordingPlaybackPath(meeting.meeting_id, source).then((path) => {
+    const pathRequest = source === "mixed"
+      ? invoke<string>("mixed_playback_path", { meetingId: meeting.meeting_id })
+      : recordingPlaybackPath(meeting.meeting_id, source);
+    pathRequest.then((path) => {
       if (active) { setUrl(convertFileSrc(path)); setLoading(false); }
     }).catch(() => { if (active) { setError("Unable to open this recording."); setLoading(false); } });
     return () => { active = false; };
@@ -51,10 +55,13 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition }: { me
       <label htmlFor="playback-source">Audio source</label>{" "}
       <select id="playback-source" className="orca-input" value={source} onChange={(event) => {
         pendingPlayRef.current = false; onPosition?.(source, -1);
-        pendingSeekRef.current = null; setUrl(null); setError(null); setLoading(true); setSource(event.target.value as "microphone" | "system");
+        pendingSeekRef.current = audioRef.current?.currentTime ?? null;
+        setUrl(null); setError(null); setLoading(true);
+        setSource(event.target.value as "microphone" | "system" | "mixed");
       }}>
         {meeting.microphone_recording && <option value="microphone">Microphone</option>}
         {meeting.system_recording && <option value="system">System audio</option>}
+        {meeting.microphone_recording && meeting.system_recording && <option value="mixed">Mixed audio</option>}
       </select>
       <label>Playback speed
         <select className="orca-input" value={speed} onChange={(event) => {

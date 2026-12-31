@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import RecordingPlayer, { type RecordingPlayerHandle } from "./RecordingPlayer";
 import { recordingPlaybackPath, type MeetingSummaryDto } from "./api/recorder";
 
-vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (path: string) => path }));
+vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (path: string) => path, invoke: vi.fn().mockResolvedValue("/mixed.wav") }));
 vi.mock("./api/recorder", () => ({ recordingPlaybackPath: vi.fn(async (_id: string, source: string) => `/${source}.flac`) }));
 afterEach(cleanup);
 
@@ -24,4 +24,14 @@ it("switches sources and applies the requested seek when metadata loads", async 
   fireEvent.timeUpdate(audio);
   expect(onPosition).toHaveBeenCalledWith("system", 5000);
   expect(screen.getByLabelText("Audio source")).toHaveValue("system");
+  fireEvent.change(screen.getByLabelText("Audio source"), { target: { value: "mixed" } });
+  const mixed = await screen.findByLabelText("Recording audio") as HTMLAudioElement;
+  expect(mixed).toHaveAttribute("src", "/mixed.wav");
+  fireEvent.loadedMetadata(mixed);
+  expect(mixed.currentTime).toBe(5);
+  expect(mixed.playbackRate).toBe(1.5);
+  act(() => playerRef.current?.seek("microphone", 8000));
+  fireEvent.loadedMetadata(mixed);
+  expect(mixed.currentTime).toBe(8);
+  expect(screen.getByLabelText("Audio source")).toHaveValue("mixed");
 });
