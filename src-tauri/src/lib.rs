@@ -195,6 +195,8 @@ pub fn run() {
             audio::waveform::recording_waveforms,
             list_meeting_tags,
             commands::list_library_catalog,
+            commands::list_meeting_participants,
+            commands::update_meeting_participant,
             commands::update_library_catalog,
             add_meeting_tag,
             remove_meeting_tag,

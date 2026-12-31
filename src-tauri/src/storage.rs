@@ -35,7 +35,7 @@ pub(crate) const MIB: u64 = 1024 * 1024;
 pub(crate) const DEFAULT_DISK_WARNING_MIB: u64 = 500;
 pub(crate) const DEFAULT_DISK_STOP_MIB: u64 = 100;
 pub(crate) const RECORDING_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
-const CURRENT_SCHEMA_VERSION: i64 = 13;
+const CURRENT_SCHEMA_VERSION: i64 = 14;
 
 struct ScoredSearchHit {
     hit: SearchHitDto,
@@ -294,6 +294,12 @@ impl Database {
                 "ALTER TABLE meetings ADD COLUMN automatic_diarization INTEGER NOT NULL DEFAULT 1;
                  ALTER TABLE meetings ADD COLUMN expected_remote_speakers INTEGER;",
             )?;
+        }
+        if version < 14 {
+            Self::apply_migration(&mut connection, 14,
+                "ALTER TABLE meeting_participants ADD COLUMN speaker_version INTEGER REFERENCES transcript_versions(id) ON DELETE SET NULL;
+                 ALTER TABLE meeting_participants ADD COLUMN speaker_source TEXT;
+                 ALTER TABLE meeting_participants ADD COLUMN speaker_label TEXT;")?;
         }
         // Automatic processing applies only to recordings started after this
         // setting is initialized or re-enabled, never to a pre-existing library.
@@ -585,6 +591,75 @@ impl Database {
 
     pub(crate) fn remove_meeting_tag(&self, meeting_id: &str, name: &str) -> Result<()> {
         self.connection.execute("DELETE FROM meeting_tags WHERE meeting_id=?1 AND tag_id IN (SELECT id FROM tags WHERE name=?2)", params![meeting_id, name])?;
+        Ok(())
+    }
+
+    pub(crate) fn meeting_participants(
+        &self,
+        meeting: &str,
+    ) -> Result<Vec<crate::models::MeetingParticipant>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT name,speaker_version,speaker_source,speaker_label FROM meeting_participants WHERE meeting_id=?1 ORDER BY name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([meeting], |r| {
+            let version: Option<i64> = r.get(1)?;
+            let source: Option<String> = r.get(2)?;
+            let label: Option<String> = r.get(3)?;
+            Ok((
+                r.get(0)?,
+                version.zip(source.zip(label)).map(|(v, (s, l))| (v, s, l)),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn update_participant(
+        &self,
+        meeting: &str,
+        previous: Option<&str>,
+        participant: Option<&crate::models::MeetingParticipant>,
+    ) -> Result<()> {
+        let tx = self.connection.unchecked_transaction()?;
+        let exists = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meetings WHERE id=?1 AND deleted_at_ms IS NULL)",
+            [meeting],
+            |r| r.get::<_, bool>(0),
+        )?;
+        anyhow::ensure!(exists, "Meeting unavailable");
+        if let Some((name, link)) = participant {
+            let name = name.trim();
+            anyhow::ensure!(
+                !name.is_empty()
+                    && name.chars().count() <= 100
+                    && !name.chars().any(char::is_control),
+                "Invalid participant name"
+            );
+            let duplicate = tx.query_row("SELECT EXISTS(SELECT 1 FROM meeting_participants WHERE meeting_id=?1 AND name=?2 COLLATE NOCASE AND name IS NOT ?3)",params![meeting,name,previous],|r|r.get::<_,bool>(0))?;
+            anyhow::ensure!(!duplicate, "A participant with that name already exists");
+            let (version, source, label) = if let Some((version, source, label)) = link {
+                let found = tx.query_row("SELECT EXISTS(SELECT 1 FROM segments WHERE meeting_id=?1 AND version_id=?2 AND source=?3 AND speaker_label=?4)",
+                    params![meeting,version,source,label],|r|r.get::<_,bool>(0))?;
+                anyhow::ensure!(found, "Speaker is unavailable in that transcript version");
+                (Some(*version), Some(source.as_str()), Some(label.as_str()))
+            } else {
+                (None, None, None)
+            };
+            if let Some(previous) = previous {
+                let changed = tx.execute("UPDATE meeting_participants SET name=?3,speaker_version=?4,speaker_source=?5,speaker_label=?6 WHERE meeting_id=?1 AND name=?2",
+                    params![meeting,previous,name,version,source,label])?;
+                anyhow::ensure!(changed == 1, "Participant unavailable");
+            } else {
+                tx.execute("INSERT INTO meeting_participants(meeting_id,name,speaker_version,speaker_source,speaker_label) VALUES(?1,?2,?3,?4,?5)",
+                    params![meeting,name,version,source,label])?;
+            }
+        } else {
+            let changed = tx.execute(
+                "DELETE FROM meeting_participants WHERE meeting_id=?1 AND name=?2",
+                params![meeting, previous],
+            )?;
+            anyhow::ensure!(changed == 1, "Participant unavailable");
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1142,6 +1217,8 @@ impl Database {
             params![into, meeting_id, version_id, source, from],
         )?;
         anyhow::ensure!(changed > 0, "Source or target speaker not found");
+        transaction.execute("UPDATE meeting_participants SET speaker_label=?1 WHERE meeting_id=?2 AND speaker_version=?3 AND speaker_source=?4 AND speaker_label=?5",
+            params![into,meeting_id,version_id,source,from])?;
         transaction.execute("UPDATE OR IGNORE speaker_profiles SET label=?1 WHERE meeting_id=?2 AND version_id=?3 AND source=?4 AND label=?5",
             params![into,meeting_id,version_id,source,from])?;
         transaction.execute("DELETE FROM speaker_profiles WHERE meeting_id=?1 AND version_id=?2 AND source=?3 AND label=?4",
@@ -1172,6 +1249,8 @@ impl Database {
         anyhow::ensure!(!exists, "Speaker name already used");
         let changed = tx.execute("UPDATE segments SET speaker_label=?1 WHERE meeting_id=?2 AND version_id=?3 AND source=?4 AND speaker_label=?5", params![name, meeting_id, version_id, source, old_name])?;
         anyhow::ensure!(changed > 0, "Speaker not found");
+        tx.execute("UPDATE meeting_participants SET speaker_label=?1 WHERE meeting_id=?2 AND speaker_version=?3 AND speaker_source=?4 AND speaker_label=?5",
+            params![name,meeting_id,version_id,source,old_name])?;
         tx.execute("UPDATE OR REPLACE speaker_profiles SET label=?1 WHERE meeting_id=?2 AND version_id=?3 AND source=?4 AND label=?5",
             params![name, meeting_id, version_id, source, old_name])?;
         tx.commit()?;
@@ -4407,6 +4486,30 @@ mod tests {
         ] {
             assert!(db.table_exists(table).expect("M1 table"));
         }
+    }
+
+    #[test]
+    fn participant_link_follows_speaker_rename_and_detaches_on_version_delete() -> anyhow::Result<()>
+    {
+        let mut db = Database::in_memory()?;
+        db.connection.execute_batch("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Review',0,0,'','','completed',0);
+            INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test',''),(2,'m',0,'test','');
+            UPDATE meetings SET active_version_id=2 WHERE id='m';
+            INSERT INTO segments(meeting_id,version_id,source,speaker_label,start_ms,end_ms,text)
+                VALUES ('m',1,'system','Remote 1',0,500,'hello');")?;
+        db.update_participant(
+            "m",
+            None,
+            Some(&("Alex".into(), Some((1, "system".into(), "Remote 1".into())))),
+        )?;
+        db.rename_transcript_speaker("m", 1, "system", "Remote 1", "Presenter")?;
+        assert_eq!(
+            db.meeting_participants("m")?[0].1.as_ref().unwrap().2,
+            "Presenter"
+        );
+        db.delete_previous_transcript_version("m", 1)?;
+        assert_eq!(db.meeting_participants("m")?, vec![("Alex".into(), None)]);
+        Ok(())
     }
 
     #[test]

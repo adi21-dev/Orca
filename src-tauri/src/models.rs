@@ -130,6 +130,9 @@ pub(crate) struct TranscriptVersionDto {
     pub segment_count: u64,
 }
 
+pub(crate) type ParticipantSpeaker = (i64, String, String);
+pub(crate) type MeetingParticipant = (String, Option<ParticipantSpeaker>);
+
 #[derive(Deserialize)]
 pub(crate) struct LibraryCatalogChange {
     pub kind: String,

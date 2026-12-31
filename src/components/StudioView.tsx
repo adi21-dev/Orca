@@ -1,6 +1,7 @@
 import { useCallback, useState, type RefObject } from "react";
 import LivePreview from "./LivePreview";
 import LiveCopy from "../LiveCopy";
+import MeetingParticipants from "../MeetingParticipants";
 import MeetingMarkers from "../MeetingMarkers";
 import type { RecordingPlayerHandle } from "../RecordingPlayer";
 import RecordingPlayer from "../RecordingPlayer";
@@ -60,6 +61,8 @@ export default function StudioView({ playerRef }: StudioViewProps) {
       {isSavedMeeting && <RecordingPlayer key={`player-${selectedMeeting.meeting_id}`} meeting={selectedMeeting} playerRef={playerRef} onPosition={onPosition} segments={detail?.meeting_id === selectedMeetingId ? detail?.segments : undefined}
         profiles={detail?.meeting_id === selectedMeetingId ? detail?.speaker_profiles : undefined}
         searchHit={waveformSearchHit?.meeting_id === selectedMeetingId ? waveformSearchHit : null} />}
+      {isSavedMeeting && <MeetingParticipants key={selectedMeeting.meeting_id} meetingId={selectedMeeting.meeting_id}
+        detail={detail?.meeting_id === selectedMeeting.meeting_id ? detail : null} />}
       {isSavedMeeting && <MeetingMarkers key={`markers-${selectedMeeting.meeting_id}`} meetingId={selectedMeeting.meeting_id} onSeek={(timeMs) => seek(selectedMeeting.microphone_recording ? "microphone" : "system", timeMs)} />}
       {isSavedMeeting && detail !== null && detail.meeting_id === selectedMeetingId && showTranscript && <SpeakerOverview detail={detail} segments={detail.segments} onSeek={seek}
         onProfileSaved={() => void actions.loadTranscript(detail.meeting_id, detail.selected_version?.id)} />}

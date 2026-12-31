@@ -501,6 +501,36 @@ pub(crate) fn rebuild_search_index(
 }
 
 #[tauri::command]
+pub(crate) fn list_meeting_participants(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+) -> Result<Vec<crate::models::MeetingParticipant>, String> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.meeting_participants(&meeting_id)
+    })()
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub(crate) fn update_meeting_participant(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    previous: Option<String>,
+    participant: Option<crate::models::MeetingParticipant>,
+) -> Result<(), String> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.update_participant(
+            &meeting_id,
+            previous.as_deref(),
+            participant.as_ref(),
+        )
+    })()
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
 pub(crate) fn list_library_catalog(
     storage: tauri::State<'_, StorageManager>,
     kind: String,
