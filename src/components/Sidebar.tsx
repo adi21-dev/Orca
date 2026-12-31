@@ -1,116 +1,43 @@
-import MeetingNotes from "../MeetingNotes";
-import MeetingsList from "../MeetingsList";
 import { useAppContext, useMeetingsState, useRecordingState, useUiState } from "../state/AppStoresContext";
-import { findSelectedMeeting } from "../state/transcriptView";
-import { IconFolder, IconTranscript, IconWaveform } from "./Icons";
+import { IconFolder, IconMic, IconWaveform } from "./Icons";
 
 export default function Sidebar() {
   const { stores, actions } = useAppContext();
-  const isRecording = useRecordingState((s) => s.isRecording);
-  const isPaused = useRecordingState((s) => s.isPaused);
-  const isBusy = useRecordingState((s) => s.isBusy);
-  const activeView = useUiState((s) => s.activeView);
-  const meetings = useMeetingsState((s) => s.meetings);
-  const selectedMeetingId = useMeetingsState((s) => s.selectedMeetingId);
-  const selectedMeeting = useMeetingsState(findSelectedMeeting);
-  const editingTitle = useMeetingsState((s) => s.editingTitle);
-  const titleDraft = useMeetingsState((s) => s.titleDraft);
-  const savingTitle = useMeetingsState((s) => s.savingTitle);
+  const recording = useRecordingState(s => s.isRecording);
+  const paused = useRecordingState(s => s.isPaused);
+  const busy = useRecordingState(s => s.isBusy);
+  const view = useUiState(s => s.activeView);
+  const meetings = useMeetingsState(s => s.meetings);
+  const selected = useMeetingsState(s => s.selectedMeetingId);
 
-  return (
-    <aside className="orca-sidebar">
-      <div className="orca-brand">
-        <div className="orca-brand-left">
-          <div className="orca-brand-mark">
-            <IconWaveform size={18} />
-          </div>
-          <div>
-            <h1 className="orca-brand-title">Orca</h1>
-            <div className="orca-brand-sub">Local Meeting Studio</div>
-          </div>
-        </div>
-        {isRecording && (
-          <div className={`orca-live-pill${isPaused ? " is-paused" : ""}`}>
-            <span className="orca-live-dot" />
-            <span>{isPaused ? "PAUSED" : "RECORDING"}</span>
-          </div>
-        )}
-      </div>
-
-      <nav className="orca-nav" aria-label="Primary navigation">
-        <button
-          type="button"
-          className={`orca-nav-btn${activeView === "studio" ? " is-active" : ""}`}
-          onClick={() => stores.ui.setState({ activeView: "studio" })}
-        >
-          <IconTranscript size={16} />
-          <span>Studio &amp; Transcripts</span>
-        </button>
-        <button
-          type="button"
-          className={`orca-nav-btn${activeView === "settings" ? " is-active" : ""}`}
-          onClick={() => stores.ui.setState({ activeView: "settings" })}
-        >
-          <IconFolder size={16} />
-          <span>Storage Settings</span>
-        </button>
-      </nav>
-
-      {selectedMeeting && !isRecording && (
-        <div className="orca-meeting-rename">
-          {editingTitle ? (
-            <form
-              onSubmit={(event) => {
-                event.preventDefault();
-                void actions.saveTitle();
-              }}
-            >
-              <label htmlFor="meeting-title">Meeting title</label>
-              <input
-                id="meeting-title"
-                value={titleDraft}
-                maxLength={200}
-                onChange={(event) => stores.meetings.setState({ titleDraft: event.target.value })}
-                autoFocus
-                disabled={savingTitle}
-              />
-              <button type="submit" disabled={savingTitle || !titleDraft.trim()}>
-                Save
-              </button>
-              <button
-                type="button"
-                disabled={savingTitle}
-                onClick={() => stores.meetings.setState({ editingTitle: false })}
-              >
-                Cancel
-              </button>
-            </form>
-          ) : (
-            <button
-              type="button"
-              className="orca-btn orca-btn-sm"
-              onClick={() => actions.startTitleEdit()}
-            >
-              Rename meeting
-            </button>
-          )}
-        </div>
-      )}
-      {selectedMeeting && !isRecording && (
-        <MeetingNotes key={selectedMeeting.meeting_id} meetingId={selectedMeeting.meeting_id} />
-      )}
-      <MeetingsList
-        meetings={meetings}
-        selectedMeetingId={selectedMeetingId}
-        onSelect={(meetingId) => actions.selectMeeting(meetingId)}
-        onOpenHit={(hit) => actions.selectMeeting(hit.meeting_id, hit)}
-        onRefresh={() => actions.refreshMeetings()}
-        onTrashed={() => {
-          stores.meetings.setState({ selectedMeetingId: null, pendingSearchHit: null, isRetranscribeOpen: false });
-          stores.transcript.setState({ transcripts: [], transcriptDetail: null, editingSegment: null });
-        }}
-        disabled={isBusy || isRecording}
-      />
-    </aside>
-  );
+  return <aside className="rail">
+    <div className="brand"><IconWaveform size={30} />Orca</div>
+    <nav aria-label="Primary navigation">
+      <button aria-current={view === "studio" ? "page" : undefined}
+        onClick={() => stores.ui.setState({ activeView: "studio" })}>
+        <IconMic /> Studio {recording && <small>{paused ? "PAUSED" : "RECORDING"}</small>}
+      </button>
+      <button aria-current={view === "library" ? "page" : undefined}
+        onClick={() => stores.ui.setState({ activeView: "library" })}>
+        <IconFolder /> Library <small>{meetings.length}</small>
+      </button>
+    </nav>
+    <section aria-label="Recent meetings">
+      <h2>Recent meetings</h2>
+      {meetings.length === 0 && <p>Your latest recordings will appear here.</p>}
+      {meetings.slice(0, 8).map(m => <button key={m.meeting_id}
+        disabled={busy || recording} title={m.title}
+        aria-pressed={selected === m.meeting_id && view === "studio"}
+        onClick={() => actions.selectMeeting(m.meeting_id)}>
+        <span>{m.title}</span>
+        <time>{new Date(m.start_time_ms).toLocaleDateString(undefined, {month:"short", day:"numeric"})}</time>
+      </button>)}
+    </section>
+    <button aria-current={view === "settings" ? "page" : undefined}
+      onClick={() => stores.ui.setState({ activeView: "settings" })}>
+      <svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6">
+        <path d="M2 6h5m4 0h7M2 14h9m4 0h3"/><circle cx="9" cy="6" r="2"/><circle cx="13" cy="14" r="2"/>
+      </svg> Settings
+    </button>
+  </aside>;
 }

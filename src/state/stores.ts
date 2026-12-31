@@ -8,7 +8,7 @@ import type {
   TranscriptEvent,
 } from "../api/recorder";
 
-export type ActiveView = "studio" | "settings";
+export type ActiveView = "studio" | "library" | "settings";
 export type TranscriptTab = "live" | "final";
 export type SpeakerEdit = { source: string; name: string };
 

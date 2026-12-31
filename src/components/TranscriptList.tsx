@@ -101,7 +101,7 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
           <p className="orca-empty-desc">
             {isRecording
               ? "Listening for speech on your microphone and system audio..."
-              : "Start a recording to see live transcription, or pick a saved meeting from the sidebar."}
+              : "Start a recording to see live transcription, or pick a saved meeting from the library."}
           </p>
         </div>
       </div>

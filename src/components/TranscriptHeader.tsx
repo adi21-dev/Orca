@@ -19,7 +19,7 @@ export default function TranscriptHeader() {
     ? s.editHistory[JSON.stringify([selectedMeetingId, activeVersion.id])] : undefined);
   const hasEdits = useTranscriptState((s) => s.transcriptDetail?.segments.some((line) => line.is_edited));
   const segmentSaving = useTranscriptState((s) => s.segmentSaving);
-  const activeTitle = !isRecording && selectedMeeting ? selectedMeeting.title : "Live Transcript";
+  const activeTitle = !isRecording && selectedMeeting ? "Transcript" : "Live Transcript";
   const canExportSubtitles =
     detail !== null && detail.meeting_id === selectedMeetingId && Boolean(detail.selected_version);
 

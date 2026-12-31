@@ -1,3 +1,4 @@
+import LibraryView from "./components/LibraryView";
 import { useEffect, useRef } from "react";
 import RetranscribeModal from "./RetranscribeModal";
 import type { RecordingPlayerHandle } from "./RecordingPlayer";
@@ -11,11 +12,16 @@ import { AppStoresProvider, useAppContext, useMeetingsState, useUiState } from "
 
 function AppShell() {
   const { stores, actions } = useAppContext();
+  const mainRef = useRef<HTMLElement>(null);
   const playerRef = useRef<RecordingPlayerHandle | null>(null);
   const activeView = useUiState((s) => s.activeView);
   const isRetranscribeOpen = useMeetingsState((s) => s.isRetranscribeOpen);
   const retranscribeProgress = useMeetingsState((s) => s.retranscribeProgress);
   const selectedMeetingId = useMeetingsState((s) => s.selectedMeetingId);
+
+  useEffect(() => {
+    if (mainRef.current) mainRef.current.scrollTop = 0;
+  }, [activeView, selectedMeetingId]);
 
   useRecorderEvents();
   useRecordingControls();
@@ -33,8 +39,10 @@ function AppShell() {
     <div className="orca-shell">
       <Sidebar />
 
-      <main className="orca-main">
-        {activeView === "settings" ? <SettingsView /> : <StudioView playerRef={playerRef} />}
+      <main ref={mainRef} className="orca-main">
+        <div hidden={activeView !== "library"}><LibraryView /></div>
+        {activeView === "settings" && <SettingsView />}
+        <div hidden={activeView !== "studio"}><StudioView playerRef={playerRef} /></div>
       </main>
 
       {selectedMeetingId && (

@@ -202,7 +202,7 @@ export default function MeetingsList({
   return (
     <section className="orca-meetings" aria-label="Saved Meetings">
       <div className="orca-meetings-header">
-        <h2 className="orca-meetings-title">Saved Meetings</h2>
+        <h1>Library</h1>
         <button
           type="button"
           className="orca-btn orca-btn-sm orca-btn-icon"
@@ -215,6 +215,7 @@ export default function MeetingsList({
         </button>
       </div>
 
+      <div className="library-search">
       <input
         type="search"
         className="orca-input orca-meetings-search"
@@ -229,6 +230,7 @@ export default function MeetingsList({
         <option value="">All tags</option>
         {tagNames.map((name) => <option value={name} key={name}>{name}</option>)}
       </select>
+      </div>
       {controls}
       <details className="orca-organize">
         <summary>Organize meetings</summary>

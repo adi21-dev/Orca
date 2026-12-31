@@ -480,10 +480,23 @@ describe("App", () => {
     await waitFor(() => expect(screen.getByText("PAUSED")).toBeInTheDocument());
   });
 
-  it("shows an empty transcript before live events arrive", async () => {
+  it("preserves the library search while switching workspaces", async () => {
     render(<App />);
     await readyToRecord();
-    expect(screen.getByText("No transcript yet.")).toBeInTheDocument();
+    const library = screen.getByRole("button", { name: /^Library/ });
+    fireEvent.click(library);
+    const search = screen.getByRole("searchbox", { name: /search meetings/i });
+    fireEvent.change(search, { target: { value: "planning" } });
+    fireEvent.click(screen.getByRole("button", { name: "Studio" }));
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    fireEvent.click(library);
+    expect(screen.getByRole("searchbox")).toHaveValue("planning");
+  });
+
+  it("shows the studio before live events arrive", async () => {
+    render(<App />);
+    await readyToRecord();
+    expect(screen.getByRole("heading", { name: "Recording studio" })).toBeInTheDocument();
     expect(screen.queryByText(transcript.text)).not.toBeInTheDocument();
   });
 
@@ -619,6 +632,7 @@ describe("App", () => {
 
     render(<App />);
     await readyToRecord();
+    fireEvent.click(screen.getByRole("button", { name: /^Library/ }));
     fireEvent.change(screen.getByRole("searchbox", { name: /search meetings/i }), { target: { value: "roadmap" } });
     fireEvent.click(await screen.findByRole("button", { name: "Open Transcript match at 2:05" }));
     await waitFor(() => expect(screen.getByText("Discuss the roadmap")).toBeInTheDocument());
@@ -684,7 +698,7 @@ describe("App", () => {
     render(<App />);
     await readyToRecord();
 
-    fireEvent.click(await screen.findByText("Standup"));
+    fireEvent.click(await within(screen.getByRole("region", { name: "Recent meetings" })).findByText("Standup"));
     expect(await screen.findByText("Speakers auto-detected: 3")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Identify speakers" }));
     await waitFor(() =>
@@ -737,7 +751,7 @@ describe("App", () => {
     render(<App />);
     await readyToRecord();
 
-    fireEvent.click(await screen.findByText("Review"));
+    fireEvent.click(await within(screen.getByRole("region", { name: "Recent meetings" })).findByText("Review"));
     fireEvent.click(await screen.findByRole("button", { name: "Identify speakers" }));
     expect(await screen.findByText(/Choose one in Settings/)).toBeInTheDocument();
     expect(recorder.startDiarization).not.toHaveBeenCalled();
@@ -806,7 +820,7 @@ describe("App", () => {
     render(<App />);
     await readyToRecord();
 
-    fireEvent.click(await screen.findByText("Standup"));
+    fireEvent.click(await within(screen.getByRole("region", { name: "Recent meetings" })).findByText("Standup"));
     expect(await screen.findByText("Saved segment text")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Final" }));
     expect(screen.getByText("No final transcript yet.")).toBeInTheDocument();
