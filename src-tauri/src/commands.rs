@@ -1206,6 +1206,18 @@ pub(crate) fn set_active_transcript_version(
 }
 
 #[tauri::command]
+pub(crate) async fn start_library_retranscription(
+    app: tauri::AppHandle,
+    ids: Vec<String>,
+    model: String,
+) -> Result<(usize, usize), String> {
+    tauri::async_runtime::spawn_blocking(move || retranscribe::start_library_batch(app, ids, model))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
 pub(crate) async fn start_retranscription(
     app: tauri::AppHandle,
     manager: tauri::State<'_, RetranscriptionManager>,

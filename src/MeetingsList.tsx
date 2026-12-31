@@ -2,6 +2,7 @@ import { Fragment, useEffect, useState } from "react";
 import { addMeetingTag, listMeetingTags, removeMeetingTag, searchMeetingContent, type MeetingSummaryDto, type SearchHitDto } from "./api/recorder";
 import { listTrash, organizeMeetings, type MeetingAction } from "./api/recorder";
 import { useLibraryFilters } from "./LibraryFilters";
+import BulkRetranscribe from "./BulkRetranscribe";
 import ExportOptions from "./ExportOptions";
 import { IconRefresh } from "./components/Icons";
 
@@ -228,6 +229,7 @@ export default function MeetingsList({
         }}>{trash ? "Close Trash" : "Open Trash"}</button>
         {trash?.length === 0 && <p>Trash is empty.</p>}
         {trash?.map(([id, title]) => <div key={id}>{title} <button type="button" disabled={busy || disabled} onClick={() => void apply([id], "restore")}>Restore</button></div>)}
+        {bulk && <BulkRetranscribe ids={checked} disabled={disabled || busy} />}
         <ExportOptions meetings={bulk && checked.length
           ? meetings.filter((meeting) => checked.includes(meeting.meeting_id))
           : filteredMeetings} />

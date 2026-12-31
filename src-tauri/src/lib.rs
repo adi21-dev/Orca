@@ -209,6 +209,7 @@ pub fn run() {
             get_meeting_transcript,
             set_active_transcript_version,
             start_retranscription,
+            commands::start_library_retranscription,
             retry_retranscription,
             commands::pause_processing_job,
             commands::resume_processing_job,

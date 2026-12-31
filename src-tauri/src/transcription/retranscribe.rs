@@ -167,6 +167,50 @@ fn pin_request(app: &tauri::AppHandle, selection: RetranscribeRequestDto) -> Res
     })?)
 }
 
+pub(crate) fn start_library_batch(
+    app: tauri::AppHandle,
+    ids: Vec<String>,
+    model: String,
+) -> Result<(usize, usize)> {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<_> = ids
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    anyhow::ensure!(!ids.is_empty(), "Select at least one meeting");
+    let storage = app.state::<StorageManager>();
+    let _guard = storage.begin_recording()?;
+    let paths = storage.paths()?;
+    let db = Database::open(&paths.data_root)?;
+    let pinned = pin_request(
+        &app,
+        RetranscribeRequestDto {
+            meeting_id: ids[0].clone(),
+            asr_model_id: model,
+            diarization_model_id: None,
+            vad_model_id: db.default_vad_model()?,
+            num_speakers: None,
+        },
+    )?;
+    let mut request: QueuedRequest = serde_json::from_str(&pinned)?;
+    let mut requests = Vec::new();
+    for id in &ids {
+        let sources = db.get_recording_source_paths(id)?;
+        if !sources.values().any(|path| path.is_file())
+            && !super::audio_inputs::inventory_exists(&paths.recordings, id).unwrap_or(false)
+        {
+            continue;
+        }
+        request.selection.meeting_id.clone_from(id);
+        requests.push((id.clone(), serde_json::to_string(&request)?));
+    }
+    let queued = db.enqueue_library_batch(&requests)?;
+    for (meeting, id) in &queued {
+        emit_progress(&app, *id, meeting, "queued", 0.0, None, None, None);
+    }
+    Ok((queued.len(), ids.len() - queued.len()))
+}
+
 pub(crate) fn start(
     app: tauri::AppHandle,
     _manager: RetranscriptionManager,

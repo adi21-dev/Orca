@@ -1855,6 +1855,30 @@ impl Database {
             })?)
     }
 
+    pub(crate) fn enqueue_library_batch(
+        &self,
+        requests: &[(String, String)],
+    ) -> Result<Vec<(String, i64)>> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let mut queued = Vec::new();
+        let now = current_time_ms()?;
+        for (meeting, request) in requests {
+            let inserted = transaction.execute(
+                "INSERT INTO jobs(meeting_id,type,status,progress,attempts,created_at_ms,request_json,has_process_lease,queue_managed)
+                 SELECT id,'retranscribe','queued',0.0,0,?2,?3,1,1 FROM meetings
+                 WHERE id=?1 AND deleted_at_ms IS NULL AND status!='recording'
+                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE meeting_id=?1 AND type='retranscribe'
+                    AND status IN ('queued','running','paused','pausing','cancelling','interrupted'))",
+                params![meeting,now,request],
+            )?;
+            if inserted == 1 {
+                queued.push((meeting.clone(), transaction.last_insert_rowid()));
+            }
+        }
+        transaction.commit()?;
+        Ok(queued)
+    }
+
     pub(crate) fn enqueue_job(&self, meeting_id: &str, request_json: &str) -> Result<i64> {
         self.connection.execute(
             "INSERT INTO jobs(meeting_id,type,status,progress,attempts,created_at_ms,request_json,has_process_lease,queue_managed) VALUES (?1,'retranscribe','queued',0.0,0,?2,?3,1,1)",
