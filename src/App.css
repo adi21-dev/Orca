@@ -1181,3 +1181,13 @@ input:focus-visible {
 .orca-segment[aria-current="time"] { background:var(--accent-soft); outline:2px solid var(--accent); }
 .orca-transcript-body { max-height:70vh; }
 @media (max-width:760px) { .orca-recording-player { grid-template-columns:minmax(0,1fr); } }
+
+.orca-find { padding: 6px 18px; }
+.orca-find .orca-input { width: min(100%, 16rem); }
+.orca-segment-text mark[aria-current] { background: var(--accent); color: var(--text-on-accent); }
+.orca-transcript-body.is-flow { display:block; line-height:1.7; }
+.is-flow .orca-segment { display:inline; background:transparent; padding:0; border:0; }
+.is-flow .orca-segment-content, .is-flow .orca-segment-text { display:inline; }
+.is-flow .orca-segment-text::after { content:" "; }
+.is-flow .orca-avatar, .is-flow [data-continuation] .orca-segment-meta { display:none; }
+.is-flow .orca-segment-meta { margin-top:12px; }

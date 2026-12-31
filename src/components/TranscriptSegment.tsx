@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { Fragment, memo } from "react";
 import type { TranscriptEvent, TranscriptSegmentDto } from "../api/recorder";
 import { useAppContext, useTranscriptState } from "../state/AppStoresContext";
 import { formatTime } from "../transcriptExport";
@@ -6,6 +6,10 @@ import { speakerInitials } from "../speakerInitials";
 import SpeakerControls from "./SpeakerControls";
 
 interface TranscriptSegmentProps {
+  hits?: { start: number; end: number; index: number }[];
+  current: number;
+  flow: boolean;
+  continuation: boolean;
   active: boolean;
   transcript: TranscriptEvent;
   segment: TranscriptSegmentDto | undefined;
@@ -16,6 +20,7 @@ interface TranscriptSegmentProps {
 }
 
 function TranscriptSegmentRow({
+  hits, current, flow, continuation,
   active,
   transcript,
   segment,
@@ -34,6 +39,7 @@ function TranscriptSegmentRow({
 
   return (
     <article
+      data-continuation={flow && continuation ? "yes" : undefined}
       aria-current={active ? "time" : undefined}
       id={segment ? `transcript-segment-${segment.id}` : undefined}
       className={`orca-segment ${isMic ? "is-mic" : "is-sys"}`}
@@ -56,11 +62,17 @@ function TranscriptSegmentRow({
             <button type="submit" disabled={segmentSaving || !segmentDraft.trim()}>Save</button>
             <button type="button" disabled={segmentSaving} onClick={() => stores.transcript.setState({ editingSegment: null })}>Cancel</button>
           </form>
-        ) : <p className="orca-segment-text">{transcript.text}</p>}
-        {segment && (
+        ) : <p className="orca-segment-text">{hits?.length ? <>
+          {hits.map((hit, i) => <Fragment key={hit.start}>
+            {transcript.text.slice(i ? hits[i - 1].end : 0, hit.start)}
+            <mark aria-current={current === hit.index ? "true" : undefined}>{transcript.text.slice(hit.start, hit.end)}</mark>
+          </Fragment>)}
+          {transcript.text.slice(hits[hits.length - 1].end)}
+        </> : transcript.text}</p>}
+        {segment && !flow && (
           <SpeakerControls segment={segment} sourceSpeakers={sourceSpeakers} isFirst={isFirst} />
         )}
-        {segment && !isEditing && <div>
+        {segment && !flow && !isEditing && <div>
           <button type="button" className="orca-btn orca-btn-sm" disabled={segmentSaving} onClick={() => stores.transcript.setState({ editingSegment: segment.id, segmentDraft: segment.text })}>Edit</button>
           {segment.is_edited && <button type="button" className="orca-btn orca-btn-sm" disabled={segmentSaving} onClick={() => void actions.saveSegment(segment.id, null)}>Restore original</button>}
         </div>}

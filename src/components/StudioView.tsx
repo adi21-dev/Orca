@@ -63,7 +63,7 @@ export default function StudioView({ playerRef }: StudioViewProps) {
         <TranscriptHeader />
         {isRecording && <LiveCopy lines={lines} />}
         {isSavedMeeting && showTranscript && <label className="orca-follow"><input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} /> Follow playback</label>}
-        <TranscriptList onSeek={seek} activeId={active} />
+        <TranscriptList key={selectedMeetingId ?? "live"} onSeek={seek} activeId={active} />
         {isRecording && <LivePreview />}
       </section>
     </>

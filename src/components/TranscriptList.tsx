@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranscriptView } from "../hooks/useTranscriptView";
 import { useMeetingsState, useRecordingState, useTranscriptState, useUiState } from "../state/AppStoresContext";
 import { buildSpeakerIndex, firstIndexOfSpeaker } from "../state/speakerIndex";
@@ -26,6 +26,31 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
       : undefined;
   const speakerIndex = useMemo(() => (segments ? buildSpeakerIndex(segments) : null), [segments]);
 
+  const [query, setQuery] = useState("");
+  const [cursor, setCursor] = useState(0);
+  const [flow, setFlow] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const search = useMemo(() => {
+    let count = 0;
+    const needle = query.trim();
+    const lines = needle && segments ? segments.map((line) => {
+      const parts: { start: number; end: number; index: number }[] = [];
+      const escaped = Array.from(needle, (c) => "\\\\^$.*+?()[]{}|".includes(c) ? "\\" + c : c).join("");
+      for (const match of line.text.matchAll(new RegExp(escaped, "giu"))) {
+        parts.push({ start: match.index!, end: match.index! + match[0].length, index: count++ });
+      }
+      return parts;
+    }) : [];
+    return { count, lines };
+  }, [query, segments]);
+  const current = search.count ? cursor % search.count : -1;
+  useEffect(() => {
+    if (current >= 0) bodyRef.current?.querySelector("mark[aria-current]")?.scrollIntoView?.({block:"center"});
+  }, [current, search, flow]);
+  const step = (by: number) => {
+    if (search.count) setCursor((current + by + search.count) % search.count);
+  };
+
   if (!showTranscript || transcripts.length === 0) {
     return (
       <div className="orca-transcript-body">
@@ -47,7 +72,22 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
   }
 
   return (
-    <div className="orca-transcript-body">
+    <>
+    {segments && <div className="orca-card-controls orca-find">
+      <input type="search" className="orca-input" aria-label="Find in transcript" placeholder="Find in transcript" value={query}
+        onChange={(e) => { setQuery(e.target.value); setCursor(0); }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") step(e.shiftKey ? -1 : 1);
+          if (e.key === "Escape") setQuery("");
+        }} />
+      {query.trim() && <>
+        <span role="status">{current + 1} of {search.count}</span>
+        <button className="orca-btn orca-btn-sm" type="button" disabled={!search.count} onClick={() => step(-1)}>Previous match</button>
+        <button className="orca-btn orca-btn-sm" type="button" disabled={!search.count} onClick={() => step(1)}>Next match</button>
+      </>}
+      <button className="orca-btn orca-btn-sm" type="button" aria-pressed={flow} onClick={() => setFlow(!flow)}>Paragraph view</button>
+    </div>}
+    <div ref={bodyRef} className={"orca-transcript-body" + (segments && flow ? " is-flow" : "")}>
       {transcripts.map((event, index) => {
         const segment = segments?.[index];
         const sourceSpeakers = segment && speakerIndex ? speakerIndex.speakersBySource.get(segment.source) ?? [] : [];
@@ -58,6 +98,10 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
         return (
           <TranscriptSegment
             key={`${event.time_ms}-${event.source}-${event.speaker}-${event.text.slice(0, 24)}`}
+            hits={search.lines[index]}
+            current={current}
+            flow={Boolean(segments && flow)}
+            continuation={index > 0 && event.source === transcripts[index-1].source && event.speaker === transcripts[index-1].speaker && event.time_ms - transcripts[index-1].end_ms < 2000}
             active={segment?.id === activeId}
             transcript={event}
             segment={segment}
@@ -69,5 +113,6 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
         );
       })}
     </div>
+    </>
   );
 }

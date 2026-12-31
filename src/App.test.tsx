@@ -629,6 +629,17 @@ describe("App", () => {
     fireEvent.timeUpdate(audio);
     expect(screen.getByText("Discuss the roadmap").closest("article")).toHaveAttribute("aria-current", "time");
     setCurrentTime.mockRestore();
+    const find = screen.getByLabelText("Find in transcript");
+    fireEvent.change(find, {target:{value:"s"}});
+    expect(screen.getByText("1 of 3")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Previous match"));
+    expect(screen.getByText("3 of 3")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Paragraph view"));
+    expect(document.querySelectorAll(".is-flow mark")).toHaveLength(3);
+    fireEvent.keyDown(find, {key:"Enter"});
+    expect(screen.getByText("1 of 3")).toBeInTheDocument();
+    fireEvent.change(find, {target:{value:"["}});
+    expect(screen.getByText("0 of 0")).toBeInTheDocument();
   });
 
   it("identifies speakers with the default diarizer and shows the detected count", async () => {
