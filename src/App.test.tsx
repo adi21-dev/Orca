@@ -821,6 +821,14 @@ describe("App", () => {
     fireEvent.change(screen.getByLabelText("Edit transcript segment"), { target: { value: "Corrected text" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(recorder.editTranscriptSegment).toHaveBeenCalledWith("m-1", 1, 10, "Corrected text"));
+    const undo = screen.getByRole("button", { name: "Undo edit" });
+    await waitFor(() => expect(undo).toBeEnabled());
+    fireEvent.click(undo);
+    await waitFor(() => expect(recorder.editTranscriptSegment).toHaveBeenLastCalledWith("m-1", 1, 10, "Saved segment text"));
+    const redo = screen.getByRole("button", { name: "Redo edit" });
+    await waitFor(() => expect(redo).toBeEnabled());
+    fireEvent.click(redo);
+    await waitFor(() => expect(recorder.editTranscriptSegment).toHaveBeenLastCalledWith("m-1", 1, 10, "Corrected text"));
 
 
     screen.getByRole("button", { name: "Re-transcribe" }).focus();

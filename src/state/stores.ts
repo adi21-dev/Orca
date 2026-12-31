@@ -41,7 +41,11 @@ export interface MeetingsState {
   retranscribeProgress: RetranscriptionProgressDto | null;
 }
 
+export type TranscriptEdit = { segmentId: number; before: string; after: string | null };
+export type EditHistory = { undo: TranscriptEdit[]; redo: TranscriptEdit[] };
+
 export interface TranscriptState {
+  editHistory: Record<string, EditHistory>;
   transcripts: TranscriptEvent[];
   transcriptDetail: TranscriptDetailDto | null;
   transcriptTab: TranscriptTab | null;
@@ -98,6 +102,7 @@ export function createAppStores(): AppStores {
       retranscribeProgress: null,
     })),
     transcript: createStore<TranscriptState>()(() => ({
+      editHistory: {},
       transcripts: [],
       transcriptDetail: null,
       transcriptTab: null,
