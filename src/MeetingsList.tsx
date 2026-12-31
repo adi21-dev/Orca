@@ -136,9 +136,26 @@ export default function MeetingsList({
   }, [query, meetings, tags]);
   const results = meetings.filter((meeting) => (!tagFilter || tags.some((tag) => tag[0] === meeting.meeting_id && tag[1] === tagFilter)) && ((!scopedMatch && meeting.title.toLocaleLowerCase().includes(query)) || (!!query && matches.some((hit) => hit.meeting_id === meeting.meeting_id)) ));
 
-  const { items: filteredMeetings, controls, compact, grid, columns } = useLibraryFilters(meetings, results, () => {
+  const { items: filteredMeetings, controls, compact, grid, columns, group } = useLibraryFilters(meetings, results, () => {
     setSearch(""); setTagFilter(""); setMatches([]); setLoading(false); setSearchError(false);
   });
+  const grouped = new Map<string | null, MeetingSummaryDto[]>();
+  const tagsByMeeting = new Map<string, string[]>();
+  for (const [id, tag] of tags) {
+    const labels = tagsByMeeting.get(id);
+    if (labels) labels.push(tag);
+    else tagsByMeeting.set(id, [tag]);
+  }
+  for (const meeting of filteredMeetings) {
+    const keys = group === "date" ? [new Date(meeting.start_time_ms).toLocaleDateString()]
+      : group === "project" ? [meeting.project]
+      : group === "tag" ? tagsByMeeting.get(meeting.meeting_id) ?? [null] : [null];
+    for (const key of keys) {
+      const members = grouped.get(key);
+      if (members) members.push(meeting);
+      else grouped.set(key, [meeting]);
+    }
+  }
   const targets = bulk ? checked : selectedMeetingId ? [selectedMeetingId] : [];
   async function apply(ids: string[], kind: MeetingAction, name = "") {
     if (busy || disabled || !ids.length) return;
@@ -238,7 +255,9 @@ export default function MeetingsList({
         <div className="orca-meetings-empty" role="status">No meetings match your search or filters.</div>
       ) : (
         <div className={"orca-meetings-list" + (compact ? " is-compact" : "") + (grid ? " is-grid grid-" + columns : "")}>
-          {filteredMeetings.map((meeting) => {
+          {[...grouped].map(([name, members]) => <Fragment key={JSON.stringify(name)}>
+          {group !== "none" && <h3 className="orca-library-group">{name ?? (group === "tag" ? "Untagged" : "No project")} <small>({members.length})</small></h3>}
+          {members.map((meeting) => {
             const isSelected = meeting.meeting_id === selectedMeetingId;
             const codecLabel = meeting.audio_codec ? meeting.audio_codec.toUpperCase() : "RAW";
             return (
@@ -289,6 +308,7 @@ export default function MeetingsList({
               </article>
             );
           })}
+          </Fragment>)}
         </div>
       )}
     </section>

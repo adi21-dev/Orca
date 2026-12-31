@@ -11,6 +11,7 @@ const sorts = {
   Status: (a: Meeting, b: Meeting) => a.status.localeCompare(b.status),
 };
 type Sort = keyof typeof sorts;
+export type LibraryGroup = "none" | "date" | "project" | "tag";
 const empty = { from: "", through: "", minutes: "", maximum: "", speaker: "", project: "", language: "", status: "", source: "", starred: false, notes: false };
 const choices = (values: (string | null)[]) => [...new Set(values.filter((v): v is string => Boolean(v)))].sort();
 
@@ -23,6 +24,10 @@ export function useLibraryFilters(all: Meeting[], results: Meeting[], clearSearc
   const [descending, setDescending] = useState(() => localStorage.getItem("orca.order") !== "asc");
   const [grid, setGrid] = useState(() => localStorage.getItem("orca.libraryLayout") === "grid");
   const [columns, setColumns] = useState(() => localStorage.getItem("orca.libraryColumns") === "1" ? 1 : 2);
+  const [group, setGroup] = useState<LibraryGroup>(() => {
+    const saved = localStorage.getItem("orca.libraryGroup");
+    return saved === "date" || saved === "project" || saved === "tag" ? saved : "none";
+  });
   const [compact, setCompact] = useState(() => localStorage.getItem("orca.compact") === "true");
   const from = filters.from ? new Date(filters.from + "T00:00:00").getTime() : -Infinity;
   const through = filters.through ? new Date(filters.through + "T23:59:59.999").getTime() : Infinity;
@@ -58,6 +63,11 @@ export function useLibraryFilters(all: Meeting[], results: Meeting[], clearSearc
         localStorage.setItem("orca.libraryColumns", e.target.value);
         setColumns(Number(e.target.value));
       }}><option value="1">One</option><option value="2">Two</option></select></label>}
+      <label>Group by<select className="orca-input" value={group} onChange={(e) => {
+        localStorage.setItem("orca.libraryGroup", e.target.value);
+        setGroup(e.target.value as LibraryGroup);
+      }}><option value="none">None</option><option value="date">Date</option>
+        <option value="project">Project</option><option value="tag">Tag</option></select></label>
       <label>Sort by<select className="orca-input" value={sort} onChange={(e) => {
         localStorage.setItem("orca.sort", e.target.value);
         setSort(e.target.value as Sort);
@@ -85,5 +95,5 @@ export function useLibraryFilters(all: Meeting[], results: Meeting[], clearSearc
     </div>
     <button type="button" className="orca-btn orca-btn-sm" onClick={() => { setFilters(empty); clearSearch(); }}>Clear filters and search</button>
   </details>;
-  return { items, controls, compact, grid, columns };
+  return { items, controls, compact, grid, columns, group };
 }
