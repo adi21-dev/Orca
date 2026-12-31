@@ -2,4 +2,4 @@
 import type { TranscriptSegmentDto } from "./TranscriptSegmentDto";
 import type { TranscriptVersionDto } from "./TranscriptVersionDto";
 
-export type TranscriptDetailDto = { meeting_id: string, active_version_id: number | null, selected_version: TranscriptVersionDto | null, versions: Array<TranscriptVersionDto>, segments: Array<TranscriptSegmentDto>, };
+export type TranscriptDetailDto = { speaker_profiles?: Array<[string, string, string, string]>, meeting_id: string, active_version_id: number | null, selected_version: TranscriptVersionDto | null, versions: Array<TranscriptVersionDto>, segments: Array<TranscriptSegmentDto>, };

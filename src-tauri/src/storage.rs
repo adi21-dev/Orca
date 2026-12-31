@@ -35,7 +35,7 @@ pub(crate) const MIB: u64 = 1024 * 1024;
 pub(crate) const DEFAULT_DISK_WARNING_MIB: u64 = 500;
 pub(crate) const DEFAULT_DISK_STOP_MIB: u64 = 100;
 pub(crate) const RECORDING_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
-const CURRENT_SCHEMA_VERSION: i64 = 11;
+const CURRENT_SCHEMA_VERSION: i64 = 12;
 
 struct ScoredSearchHit {
     hit: SearchHitDto,
@@ -274,6 +274,18 @@ impl Database {
                 crate::snapshots::meeting_outbox_triggers("meeting_participants")
             );
             Self::apply_migration(&mut connection, 11, &migration)?;
+        }
+        if version < 12 {
+            let migration = format!(
+                "CREATE TABLE speaker_profiles (
+                    meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                    version_id INTEGER NOT NULL REFERENCES transcript_versions(id) ON DELETE CASCADE,
+                    source TEXT NOT NULL, label TEXT NOT NULL, color TEXT NOT NULL, notes TEXT NOT NULL,
+                    PRIMARY KEY(version_id, source, label)
+                );\n{}",
+                crate::snapshots::meeting_outbox_triggers("speaker_profiles")
+            );
+            Self::apply_migration(&mut connection, 12, &migration)?;
         }
         // Automatic processing applies only to recordings started after this
         // setting is initialized or re-enabled, never to a pre-existing library.
@@ -813,6 +825,9 @@ impl Database {
         tx.execute("INSERT INTO segments(meeting_id, version_id, source, speaker_id, speaker_label, start_ms, end_ms, text, original_text, confidence, is_edited, words_json)
                     SELECT meeting_id, ?3, source, speaker_id, speaker_label, start_ms, end_ms, text, original_text, confidence, is_edited, words_json
                     FROM segments WHERE meeting_id=?1 AND version_id=?2 ORDER BY id", params![meeting, source, id])?;
+        tx.execute("INSERT INTO speaker_profiles(meeting_id,version_id,source,label,color,notes)
+            SELECT meeting_id,?3,source,label,color,notes FROM speaker_profiles WHERE meeting_id=?1 AND version_id=?2",
+            params![meeting, source, id])?;
         tx.execute(
             "UPDATE meetings SET active_version_id=?2 WHERE id=?1",
             params![meeting, id],
@@ -930,6 +945,36 @@ impl Database {
         Ok(rows)
     }
 
+    pub(crate) fn save_speaker_profile(
+        &self,
+        meeting: &str,
+        version: i64,
+        source: &str,
+        label: &str,
+        color: &str,
+        notes: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            color.len() == 7
+                && color.starts_with('#')
+                && color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit),
+            "Invalid speaker color"
+        );
+        anyhow::ensure!(
+            notes.chars().count() <= 4000,
+            "Speaker notes must be at most 4,000 characters"
+        );
+        let changed = self.connection.execute(
+            "INSERT INTO speaker_profiles(meeting_id,version_id,source,label,color,notes)
+             SELECT ?1,?2,?3,?4,?5,?6 WHERE EXISTS(SELECT 1 FROM segments s JOIN meetings m ON m.id=s.meeting_id
+                WHERE s.meeting_id=?1 AND s.version_id=?2 AND s.source=?3 AND s.speaker_label=?4 AND m.deleted_at_ms IS NULL)
+             ON CONFLICT(version_id,source,label) DO UPDATE SET color=excluded.color,notes=excluded.notes",
+             params![meeting,version,source,label,color,notes],
+        )?;
+        anyhow::ensure!(changed == 1, "Speaker is no longer in this version");
+        Ok(())
+    }
+
     pub(crate) fn reassign_segment_speaker(
         &self,
         meeting_id: &str,
@@ -957,11 +1002,17 @@ impl Database {
             !from.is_empty() && !into.is_empty() && from != into,
             "Invalid speaker merge"
         );
-        let changed = self.connection.execute(
+        let transaction = self.connection.unchecked_transaction()?;
+        let changed = transaction.execute(
             "UPDATE segments SET speaker_label=?1 WHERE meeting_id=?2 AND version_id=?3 AND source=?4 AND speaker_label=?5 AND EXISTS (SELECT 1 FROM segments target WHERE target.meeting_id=?2 AND target.version_id=?3 AND target.source=?4 AND target.speaker_label=?1)",
             params![into, meeting_id, version_id, source, from],
         )?;
         anyhow::ensure!(changed > 0, "Source or target speaker not found");
+        transaction.execute("UPDATE OR IGNORE speaker_profiles SET label=?1 WHERE meeting_id=?2 AND version_id=?3 AND source=?4 AND label=?5",
+            params![into,meeting_id,version_id,source,from])?;
+        transaction.execute("DELETE FROM speaker_profiles WHERE meeting_id=?1 AND version_id=?2 AND source=?3 AND label=?4",
+            params![meeting_id,version_id,source,from])?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -987,6 +1038,8 @@ impl Database {
         anyhow::ensure!(!exists, "Speaker name already used");
         let changed = tx.execute("UPDATE segments SET speaker_label=?1 WHERE meeting_id=?2 AND version_id=?3 AND source=?4 AND speaker_label=?5", params![name, meeting_id, version_id, source, old_name])?;
         anyhow::ensure!(changed > 0, "Speaker not found");
+        tx.execute("UPDATE OR REPLACE speaker_profiles SET label=?1 WHERE meeting_id=?2 AND version_id=?3 AND source=?4 AND label=?5",
+            params![name, meeting_id, version_id, source, old_name])?;
         tx.commit()?;
         Ok(())
     }
@@ -1091,7 +1144,17 @@ impl Database {
             Vec::new()
         };
 
+        let speaker_profiles = if let Some(version) = &selected_version {
+            let mut statement = self.connection.prepare("SELECT source,label,color,notes FROM speaker_profiles WHERE meeting_id=?1 AND version_id=?2 ORDER BY source,label")?;
+            let rows = statement.query_map(params![meeting_id, version.id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            Some(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        } else {
+            None
+        };
         Ok(TranscriptDetailDto {
+            speaker_profiles,
             meeting_id: meeting_id.to_string(),
             active_version_id,
             selected_version,
@@ -2051,6 +2114,7 @@ pub(crate) fn downgrade_to_schema_10(connection: &Connection) {
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
              DROP INDEX speakers_meeting_name;
+             DROP TABLE IF EXISTS speaker_profiles;
              DROP TABLE meeting_participants;
              ALTER TABLE speakers DROP COLUMN color;
              ALTER TABLE speakers DROP COLUMN note;
@@ -2058,7 +2122,7 @@ pub(crate) fn downgrade_to_schema_10(connection: &Connection) {
              ALTER TABLE transcript_versions DROP COLUMN language;
              ALTER TABLE segments DROP COLUMN words_json;
              ALTER TABLE job_checkpoints DROP COLUMN words_json;
-             DELETE FROM schema_migrations WHERE version=11;
+             DELETE FROM schema_migrations WHERE version>=11;
              PRAGMA foreign_keys=ON;",
         )
         .expect("downgrade to schema 10");
@@ -3518,7 +3582,18 @@ mod tests {
         db.connection.execute_batch("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0);
             INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test','');
             INSERT INTO segments(id,meeting_id,version_id,start_ms,end_ms,text,original_text,is_edited) VALUES (1,'m',1,0,1,'edited','original',1);").unwrap();
+        db.save_speaker_profile("m", 1, "system", "", "#112233", "Facilitator")
+            .unwrap();
         let saved = db.save_edit_version("m", 1, "Review").unwrap();
+        assert_eq!(
+            db.get_meeting_transcript("m", Some(saved))
+                .unwrap()
+                .speaker_profiles
+                .unwrap()[0]
+                .3,
+            "Facilitator"
+        );
+
         assert!(db.delete_previous_transcript_version("m", saved).is_err());
         db.revert_transcript("m", saved).unwrap();
         assert_eq!(
@@ -3567,7 +3642,10 @@ mod tests {
     #[test]
     fn sqlite_migrations_create_schema_and_indexes() {
         let db = Database::in_memory().expect("database");
-        assert_eq!(db.schema_version().expect("version"), 11);
+        assert_eq!(
+            db.schema_version().expect("version"),
+            super::CURRENT_SCHEMA_VERSION
+        );
         assert!(db.table_exists("meetings").expect("table"));
         assert!(db.table_exists("segments_fts").expect("FTS table"));
         assert!(db.table_exists("meta_fts").expect("metadata FTS table"));
@@ -3605,7 +3683,10 @@ mod tests {
             .expect("reset to v9");
 
         let db = Database::from_connection(db.connection).expect("migrate v9");
-        assert_eq!(db.schema_version().expect("version"), 11);
+        assert_eq!(
+            db.schema_version().expect("version"),
+            super::CURRENT_SCHEMA_VERSION
+        );
         assert!(
             !db.search_meeting_content("title:v9")
                 .expect("title")
@@ -3631,7 +3712,10 @@ mod tests {
 
         let db = Database::from_connection(db.connection).expect("upgrade to schema 11");
 
-        assert_eq!(db.schema_version().expect("version"), 11);
+        assert_eq!(
+            db.schema_version().expect("version"),
+            super::CURRENT_SCHEMA_VERSION
+        );
         assert!(db.table_exists("meeting_participants").expect("table"));
         assert!(db.index_exists("speakers_meeting_name").expect("index"));
         let (name, note, color): (String, String, Option<String>) = db
@@ -3911,7 +3995,10 @@ mod tests {
 
         let db = Database::from_connection(connection).expect("migrate v2 database");
 
-        assert_eq!(db.schema_version().expect("version"), 11);
+        assert_eq!(
+            db.schema_version().expect("version"),
+            super::CURRENT_SCHEMA_VERSION
+        );
         assert!(
             !db.search_meeting_content("legacy")
                 .expect("legacy FTS backfill")

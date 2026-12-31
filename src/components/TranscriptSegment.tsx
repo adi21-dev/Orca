@@ -35,11 +35,14 @@ function TranscriptSegmentRow({
   const segmentDraft = useTranscriptState((s) => (isEditing ? s.segmentDraft : ""));
   const segmentSaving = useTranscriptState((s) => s.segmentSaving);
 
+  const color = useTranscriptState((s) => segment && s.transcriptDetail?.speaker_profiles?.find(([source, speaker]) =>
+    source === segment.source && speaker === segment.speaker)?.[2]);
   const isMic = transcript.source === "microphone";
   const seekSource = transcript.source === "microphone" || transcript.source === "system" ? transcript.source : null;
 
   return (
     <article
+      style={color ? { borderInlineStartColor: color } : undefined}
       data-continuation={flow && continuation ? "yes" : undefined}
       aria-current={active ? "time" : undefined}
       id={segment ? `transcript-segment-${segment.id}` : undefined}

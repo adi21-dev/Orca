@@ -20,6 +20,7 @@ const MEETING_TABLES: &[&str] = &[
     "markers",
     "segments",
     "meeting_participants",
+    "speaker_profiles",
 ];
 
 /// Frozen schema 9 trigger set. Tables added later get their triggers from
@@ -478,7 +479,10 @@ fn rebuild_inner(paths: &crate::storage_settings::StoragePaths) -> Result<Rebuil
         for payload in &records {
             let Some(rows) = payload.tables.get(*table) else {
                 // Schema 10 records predate meeting_participants.
-                anyhow::ensure!(*table == "meeting_participants", "missing meeting table");
+                anyhow::ensure!(
+                    matches!(*table, "meeting_participants" | "speaker_profiles"),
+                    "missing meeting table"
+                );
                 continue;
             };
             for row in rows {

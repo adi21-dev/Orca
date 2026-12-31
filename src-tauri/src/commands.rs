@@ -715,6 +715,28 @@ pub(crate) fn edit_transcript_segment(
 }
 
 #[tauri::command]
+pub(crate) fn save_speaker_profile(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    version_id: i64,
+    profile: (String, String, String, String),
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        let (source, label, color, notes) = profile;
+        Database::open(&storage.paths()?.data_root)?.save_speaker_profile(
+            &meeting_id,
+            version_id,
+            &source,
+            &label,
+            &color,
+            &notes,
+        )
+    })()
+    .map_err(|e| CommandError::from_error(ErrorCode::Storage, "save_speaker_profile", e))
+}
+
+#[tauri::command]
 pub(crate) fn reassign_segment_speaker(
     storage: tauri::State<'_, StorageManager>,
     meeting_id: String,

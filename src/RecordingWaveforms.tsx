@@ -8,10 +8,11 @@ type Peaks = { duration_ms: number; bucket_ms: number; values: number[] };
 type Waveforms = Partial<Record<Source, Peaks>>;
 const sources = ["microphone", "system"] as const;
 
-export default function RecordingWaveforms({ meetingId, position, segments, hit, seek }: {
+export default function RecordingWaveforms({ meetingId, position, segments, profiles, hit, seek }: {
   meetingId: string;
   position: number;
   segments: TranscriptSegmentDto[];
+  profiles?: [string, string, string, string][];
   hit: SearchHitDto | null;
   seek: (source: Source, ms: number) => void;
 }) {
@@ -67,7 +68,7 @@ export default function RecordingWaveforms({ meetingId, position, segments, hit,
           {[...bins].map(([bin, speaker]) => {
             let hue = 0;
             for (const char of speaker) hue = (hue * 31 + char.charCodeAt(0)) % 360;
-            return <rect key={bin} x={bin * 2} y="47" width="2" height="5" fill={"hsl(" + hue + " 70% 48%)"}><title>{speaker}</title></rect>;
+            return <rect key={bin} x={bin * 2} y="47" width="2" height="5" fill={profiles?.find(([key, label]) => key === source && label === speaker)?.[2] ?? "hsl(" + hue + " 70% 48%)"}><title>{speaker}</title></rect>;
           })}
           {markers.map(([id, time, note]) => <line key={id} x1={x(time)} x2={x(time)} y1="0" y2="47" className="orca-wave-marker"><title>{note || "Marker"} · {formatTime(time)}</title></line>)}
           {searchTime != null && <line x1={x(searchTime)} x2={x(searchTime)} y1="0" y2="52" className="orca-wave-hit"><title>Search match</title></line>}

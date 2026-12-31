@@ -6,7 +6,7 @@ import type { RecordingPlayerHandle } from "../RecordingPlayer";
 import RecordingPlayer from "../RecordingPlayer";
 import SpeakerOverview from "../SpeakerOverview";
 import { useTranscriptView } from "../hooks/useTranscriptView";
-import { useMeetingsState, useRecordingState, useTranscriptState, useUiState } from "../state/AppStoresContext";
+import { useAppContext, useMeetingsState, useRecordingState, useTranscriptState, useUiState } from "../state/AppStoresContext";
 import { findSelectedMeeting } from "../state/transcriptView";
 import FirstRunModels from "./FirstRunModels";
 import StatusBanners from "./StatusBanners";
@@ -19,6 +19,7 @@ interface StudioViewProps {
 }
 
 export default function StudioView({ playerRef }: StudioViewProps) {
+  const { actions } = useAppContext();
   const isRecording = useRecordingState((s) => s.isRecording);
   const waveformSearchHit = useMeetingsState((s) => s.waveformSearchHit);
   const selectedMeetingId = useMeetingsState((s) => s.selectedMeetingId);
@@ -57,9 +58,11 @@ export default function StudioView({ playerRef }: StudioViewProps) {
         </div>
       )}
       {isSavedMeeting && <RecordingPlayer key={`player-${selectedMeeting.meeting_id}`} meeting={selectedMeeting} playerRef={playerRef} onPosition={onPosition} segments={detail?.meeting_id === selectedMeetingId ? detail?.segments : undefined}
+        profiles={detail?.meeting_id === selectedMeetingId ? detail?.speaker_profiles : undefined}
         searchHit={waveformSearchHit?.meeting_id === selectedMeetingId ? waveformSearchHit : null} />}
       {isSavedMeeting && <MeetingMarkers key={`markers-${selectedMeeting.meeting_id}`} meetingId={selectedMeeting.meeting_id} onSeek={(timeMs) => seek(selectedMeeting.microphone_recording ? "microphone" : "system", timeMs)} />}
-      {isSavedMeeting && detail !== null && detail.meeting_id === selectedMeetingId && showTranscript && <SpeakerOverview segments={detail.segments} onSeek={seek} />}
+      {isSavedMeeting && detail !== null && detail.meeting_id === selectedMeetingId && showTranscript && <SpeakerOverview detail={detail} segments={detail.segments} onSeek={seek}
+        onProfileSaved={() => void actions.loadTranscript(detail.meeting_id, detail.selected_version?.id)} />}
 
       <section className="orca-card" aria-label="Transcript workspace">
         <TranscriptHeader />

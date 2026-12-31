@@ -7,7 +7,7 @@ import { recordingPlaybackPath, type MeetingSummaryDto } from "./api/recorder";
 
 export interface RecordingPlayerHandle { seek: (source: "microphone" | "system", timeMs: number, play?: boolean) => void; }
 
-export default function RecordingPlayer({ meeting, playerRef, onPosition, segments = [], searchHit = null }: { meeting: MeetingSummaryDto; segments?: TranscriptSegmentDto[]; searchHit?: SearchHitDto | null; onPosition?: (source: string, ms: number) => void; playerRef: React.Ref<RecordingPlayerHandle> }) {
+export default function RecordingPlayer({ meeting, playerRef, onPosition, segments = [], profiles, searchHit = null }: { meeting: MeetingSummaryDto; segments?: TranscriptSegmentDto[]; profiles?: [string, string, string, string][]; searchHit?: SearchHitDto | null; onPosition?: (source: string, ms: number) => void; playerRef: React.Ref<RecordingPlayerHandle> }) {
   const [position, setPosition] = useState(0);
   const audioRef = useRef<HTMLAudioElement>(null);
   const [speed, setSpeed] = useState(1);
@@ -91,7 +91,7 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition, segmen
           }
         }} onError={() => setError("Unable to play this audio file.")} />}
       {error && <p role="alert">{error}</p>}
-      <RecordingWaveforms meetingId={meeting.meeting_id} position={position} segments={segments} hit={searchHit} seek={seek} />
+      <RecordingWaveforms meetingId={meeting.meeting_id} position={position} segments={segments} profiles={profiles} hit={searchHit} seek={seek} />
       <AudioExport meetingId={meeting.meeting_id} />
     </>}
   </section>;

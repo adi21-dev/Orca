@@ -1,7 +1,8 @@
-import type { TranscriptSegmentDto } from "./api/recorder";
+import SpeakerProfile from "./components/SpeakerProfile";
+import type { TranscriptDetailDto, TranscriptSegmentDto } from "./api/recorder";
 
 type Source = "microphone" | "system";
-type Props = { segments: TranscriptSegmentDto[]; onSeek: (source: Source, timeMs: number) => void };
+type Props = { detail?: TranscriptDetailDto; onProfileSaved?: () => void; segments: TranscriptSegmentDto[]; onSeek: (source: Source, timeMs: number) => void };
 
 export function speakerSummaries(segments: TranscriptSegmentDto[]) {
   const groups = new Map<string, { source: Source; speaker: string; intervals: [number, number][] }>();
@@ -24,7 +25,7 @@ export function speakerSummaries(segments: TranscriptSegmentDto[]) {
   });
 }
 
-export default function SpeakerOverview({ segments, onSeek }: Props) {
+export default function SpeakerOverview({ segments, onSeek, detail, onProfileSaved }: Props) {
   const speakers = speakerSummaries(segments);
   if (!speakers.length) return null;
   return <section className="orca-card" aria-label="Speakers">
@@ -32,6 +33,10 @@ export default function SpeakerOverview({ segments, onSeek }: Props) {
     <p>Talk time is estimated from transcript segment durations.</p>
     <ul>{speakers.map(({ source, speaker, intervals, totalMs, sampleMs }) => <li key={JSON.stringify([source, speaker])}>
       {speaker} ({source}) — {Math.floor(totalMs / 60000)}m {String(Math.floor(totalMs / 1000) % 60).padStart(2, "0")}s · {intervals.length} segments{" "}
+      {detail?.selected_version && onProfileSaved && <SpeakerProfile
+        key={detail.selected_version.id} meetingId={detail.meeting_id} version={detail.selected_version.id}
+        source={source} name={speaker} initial={detail.speaker_profiles?.find(([key, label]) => key === source && label === speaker)}
+        onSaved={onProfileSaved} />}
       {sampleMs !== null && <button type="button" onClick={() => onSeek(source, sampleMs)}>Seek to sample</button>}
     </li>)}</ul>
   </section>;

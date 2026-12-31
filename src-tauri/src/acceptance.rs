@@ -276,7 +276,8 @@ fn p1_upgrade_backup_migration_repair_and_queue_smoke() -> Result<()> {
         "DROP TABLE snapshot_outbox;
          DROP TABLE segments_fts;
          DROP TABLE meta_fts;
-         DELETE FROM schema_migrations WHERE version IN (9, 10);",
+         DROP TABLE IF EXISTS speaker_profiles;
+         DELETE FROM schema_migrations WHERE version IN (9, 10, 12);",
     )?;
     drop(db);
     let upgraded = Database::open(&paths.data_root)?;

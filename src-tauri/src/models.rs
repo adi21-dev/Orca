@@ -150,6 +150,8 @@ pub(crate) struct TranscriptSegmentDto {
 #[derive(Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../src/api/bindings/TranscriptDetailDto.ts")]
 pub(crate) struct TranscriptDetailDto {
+    #[ts(optional)]
+    pub speaker_profiles: Option<Vec<(String, String, String, String)>>,
     pub meeting_id: String,
     #[ts(type = "number | null")]
     pub active_version_id: Option<i64>,
