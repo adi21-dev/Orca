@@ -1,3 +1,4 @@
+import SpeakerRange from "./SpeakerRange";
 import { useAppContext, useTranscriptState } from "../state/AppStoresContext";
 import { formatTime } from "../transcriptExport";
 import type { TranscriptSegmentDto } from "../api/recorder";
@@ -25,6 +26,7 @@ export default function SpeakerControls({ segment, sourceSpeakers, isFirst }: Sp
 
   return (
     <>
+      {isFirst && <SpeakerRange segment={segment} sourceSpeakers={sourceSpeakers} />}
       {hasMultipleSpeakers && (
         <label>Assign speaker
           <select aria-label={`Assign speaker for segment at ${formatTime(segment.start_ms)}`} value={segment.speaker} disabled={speakerSaving} onChange={(event) => void actions.reassignSpeaker(segment.id, event.target.value)}>

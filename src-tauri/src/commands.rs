@@ -737,6 +737,28 @@ pub(crate) fn save_speaker_profile(
 }
 
 #[tauri::command]
+pub(crate) fn reassign_speaker_range(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    version_id: i64,
+    range: (String, i64, i64, String),
+) -> Result<usize, CommandError> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        let (source, start, end, speaker) = range;
+        Database::open(&storage.paths()?.data_root)?.reassign_speaker_range(
+            &meeting_id,
+            version_id,
+            &source,
+            start,
+            end,
+            &speaker,
+        )
+    })()
+    .map_err(|e| CommandError::from_error(ErrorCode::Storage, "reassign_speaker_range", e))
+}
+
+#[tauri::command]
 pub(crate) fn reassign_segment_speaker(
     storage: tauri::State<'_, StorageManager>,
     meeting_id: String,

@@ -975,6 +975,35 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn reassign_speaker_range(
+        &self,
+        meeting: &str,
+        version: i64,
+        source: &str,
+        start: i64,
+        end: i64,
+        speaker: &str,
+    ) -> Result<usize> {
+        let speaker = speaker.trim();
+        anyhow::ensure!(
+            start >= 0 && end > start && matches!(source, "microphone" | "system"),
+            "Invalid time range or audio source"
+        );
+        anyhow::ensure!(
+            !speaker.is_empty()
+                && speaker.chars().count() <= 100
+                && !speaker.chars().any(char::is_control),
+            "Invalid speaker name"
+        );
+        let count = self.connection.execute(
+            "UPDATE segments SET speaker_label=?6, speaker_id=NULL
+             WHERE meeting_id=?1 AND version_id=?2 AND source=?3 AND start_ms<?5 AND end_ms>?4
+               AND speaker_label<>?6 AND EXISTS(SELECT 1 FROM meetings m WHERE m.id=?1 AND m.deleted_at_ms IS NULL)",
+            params![meeting, version, source, start, end, speaker],
+        )?;
+        Ok(count)
+    }
+
     pub(crate) fn reassign_segment_speaker(
         &self,
         meeting_id: &str,
@@ -3574,6 +3603,28 @@ mod tests {
             )
             .expect("read");
         assert_eq!(name, "Alice");
+    }
+
+    #[test]
+    fn speaker_range_changes_only_overlapping_segments_on_the_requested_source() {
+        let db = Database::in_memory().unwrap();
+        db.connection.execute_batch("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0);
+          INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test','');
+          INSERT INTO segments(id,meeting_id,version_id,source,start_ms,end_ms,text,speaker_label) VALUES
+          (1,'m',1,'system',0,100,'first','Remote'), (2,'m',1,'system',100,200,'next','Remote'),
+          (3,'m',1,'microphone',0,200,'local','You');").unwrap();
+        assert_eq!(
+            db.reassign_speaker_range("m", 1, "system", 80, 100, "Alex")
+                .unwrap(),
+            1
+        );
+        let detail = db.get_meeting_transcript("m", Some(1)).unwrap();
+        let labels: Vec<_> = detail
+            .segments
+            .iter()
+            .map(|line| line.speaker.as_str())
+            .collect();
+        assert_eq!(labels, ["Alex", "You", "Remote"]);
     }
 
     #[test]

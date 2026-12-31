@@ -185,6 +185,7 @@ pub fn run() {
             merge_transcript_speakers,
             reassign_segment_speaker,
             commands::save_speaker_profile,
+            commands::reassign_speaker_range,
             recording_playback_path,
             audio::export::export_meeting_audio,
             audio::export::mixed_playback_path,
