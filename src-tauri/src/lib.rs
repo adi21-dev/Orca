@@ -194,6 +194,8 @@ pub fn run() {
             audio::export::mixed_playback_path,
             audio::waveform::recording_waveforms,
             list_meeting_tags,
+            commands::list_library_catalog,
+            commands::update_library_catalog,
             add_meeting_tag,
             remove_meeting_tag,
             search_meeting_content,

@@ -501,6 +501,30 @@ pub(crate) fn rebuild_search_index(
 }
 
 #[tauri::command]
+pub(crate) fn list_library_catalog(
+    storage: tauri::State<'_, StorageManager>,
+    kind: String,
+) -> Result<Vec<(i64, String, String, i64)>, String> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.library_catalog(&kind)
+    })()
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub(crate) fn update_library_catalog(
+    storage: tauri::State<'_, StorageManager>,
+    request: crate::models::LibraryCatalogChange,
+) -> Result<(), String> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.update_library_catalog(request)
+    })()
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
 pub(crate) fn list_meeting_tags(
     storage: tauri::State<'_, StorageManager>,
 ) -> Result<Vec<(String, String)>, CommandError> {

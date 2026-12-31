@@ -131,6 +131,16 @@ pub(crate) struct TranscriptVersionDto {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct LibraryCatalogChange {
+    pub kind: String,
+    pub action: String,
+    pub id: Option<i64>,
+    pub target: Option<i64>,
+    pub name: String,
+    pub color: String,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct SegmentSplit {
     pub at_ms: i64,
     pub text_offset: usize,

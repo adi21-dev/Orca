@@ -3,6 +3,7 @@ import { addMeetingTag, listMeetingTags, removeMeetingTag, searchMeetingContent,
 import { listTrash, organizeMeetings, type MeetingAction } from "./api/recorder";
 import { useLibraryFilters } from "./LibraryFilters";
 import BulkRetranscribe from "./BulkRetranscribe";
+import LibraryCatalog, { loadCatalog, type CatalogItem } from "./LibraryCatalog";
 import ExportOptions from "./ExportOptions";
 import { IconRefresh } from "./components/Icons";
 
@@ -94,6 +95,15 @@ export default function MeetingsList({
   const [trash, setTrash] = useState<[string, string][] | null>(null);
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState("");
+  const [projectCatalog, setProjectCatalog] = useState<CatalogItem[]>([]);
+  const [tagCatalog, setTagCatalog] = useState<CatalogItem[]>([]);
+  useEffect(() => {
+    let active = true;
+    void Promise.all([loadCatalog("project"), loadCatalog("tag")]).then(([projects, labels]) => {
+      if (active) { setProjectCatalog(projects); setTagCatalog(labels); }
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [meetings]);
   const [tags, setTags] = useState<[string, string][]>([]);
   const [tagFilter, setTagFilter] = useState("");
   const [tagDraft, setTagDraft] = useState("");
@@ -219,7 +229,7 @@ export default function MeetingsList({
           {(action === "project" || action === "tag") && <input className="orca-input" aria-label={action === "tag" ? "Tag name" : "Project name"}
             list={action === "tag" ? "existing-tags" : "existing-projects"} value={value} maxLength={action === "tag" ? 50 : 100}
             placeholder={action === "tag" ? "Tag" : "Leave empty to clear project"} onChange={(e) => setValue(e.target.value)} />}
-          <datalist id="existing-projects">{[...new Set(meetings.map((m) => m.project))].map((name) => name && <option key={name} value={name} />)}</datalist>
+          <datalist id="existing-projects">{[...new Set([...projectCatalog.map((item) => item[1]),...meetings.map((m) => m.project)])].map((name) => name && <option key={name} value={name} />)}</datalist>
           <button className="orca-btn orca-btn-sm" disabled={busy || disabled || !targets.length || (action === "tag" && !value.trim())}>Apply to {targets.length}</button>
         </form>
         <button type="button" className="orca-btn orca-btn-sm" disabled={busy || disabled} onClick={() => {
@@ -229,6 +239,7 @@ export default function MeetingsList({
         }}>{trash ? "Close Trash" : "Open Trash"}</button>
         {trash?.length === 0 && <p>Trash is empty.</p>}
         {trash?.map(([id, title]) => <div key={id}>{title} <button type="button" disabled={busy || disabled} onClick={() => void apply([id], "restore")}>Restore</button></div>)}
+        <LibraryCatalog disabled={disabled || busy} onChanged={onRefresh} />
         {bulk && <BulkRetranscribe ids={checked} disabled={disabled || busy} />}
         <ExportOptions meetings={bulk && checked.length
           ? meetings.filter((meeting) => checked.includes(meeting.meeting_id))
@@ -240,7 +251,7 @@ export default function MeetingsList({
         {selectedTags.map((tag) => <button type="button" className="orca-badge" key={tag[1]} disabled={tagBusy || disabled} onClick={() => void changeTag("remove", tag[1])} aria-label={`Remove tag ${tag[1]}`}>{tag[1]} ×</button>)}
         <form onSubmit={(event) => { event.preventDefault(); if (tagDraft.trim()) void changeTag("add", tagDraft.trim()); }}>
           <input className="orca-input" aria-label="New tag" placeholder="Add a tag" list="existing-tags" maxLength={50} value={tagDraft} onChange={(event) => setTagDraft(event.target.value)} disabled={tagBusy || disabled} />
-          <datalist id="existing-tags">{tagNames.map((name) => <option key={name} value={name} />)}</datalist>
+          <datalist id="existing-tags">{[...new Set([...tagNames,...tagCatalog.map((item) => item[1])])].map((name) => <option key={name} value={name} />)}</datalist>
           <button className="orca-btn orca-btn-sm" disabled={tagBusy || disabled || !tagDraft.trim()}>Add</button>
         </form>
       </div>}
@@ -299,8 +310,10 @@ export default function MeetingsList({
                   );
                 })}
                 <div className="orca-meeting-badges">
-                  {meeting.project && <span className="orca-badge">{meeting.project}</span>}
+                  {meeting.project && <span className="orca-badge" style={{borderColor: projectCatalog.find((item) => item[1] === meeting.project)?.[2] || undefined}}>{meeting.project}</span>}
                   {(meeting.status === "interrupted" || meeting.status === "failed") && <span className="orca-badge is-warning">{meeting.status === "interrupted" ? "Interrupted" : "Failed"}</span>}
+                  {tagsByMeeting.get(meeting.meeting_id)?.map((tag) => <span className="orca-badge" key={tag}
+                    style={{borderColor: tagCatalog.find((item) => item[1] === tag)?.[2] || undefined}}>{tag}</span>)}
                   <span className="orca-badge is-codec">{codecLabel}</span>
                   <span className="orca-badge" title="Playback audio size; native originals are not included">{formatBytes(meeting.total_size_bytes)} playback</span>
                   <span className="orca-badge">

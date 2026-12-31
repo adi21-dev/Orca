@@ -588,6 +588,103 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn library_catalog(&self, kind: &str) -> Result<Vec<(i64, String, String, i64)>> {
+        let sql = match kind {
+            "project" => "SELECT p.id,p.name,p.color,
+                (SELECT COUNT(*) FROM meetings m WHERE m.project_id=p.id AND m.deleted_at_ms IS NULL)
+                FROM projects p ORDER BY p.name COLLATE NOCASE,p.id",
+            "tag" => "SELECT t.id,t.name,t.color,
+                (SELECT COUNT(*) FROM meeting_tags mt JOIN meetings m ON m.id=mt.meeting_id WHERE mt.tag_id=t.id AND m.deleted_at_ms IS NULL)
+                FROM tags t ORDER BY t.name COLLATE NOCASE,t.id",
+            _ => anyhow::bail!("Invalid catalog"),
+        };
+        let mut statement = self.connection.prepare(sql)?;
+        let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn update_library_catalog(
+        &self,
+        request: crate::models::LibraryCatalogChange,
+    ) -> Result<()> {
+        let (table, max) = match request.kind.as_str() {
+            "project" => ("projects", 100),
+            "tag" => ("tags", 50),
+            _ => anyhow::bail!("Invalid catalog"),
+        };
+        let tx = self.connection.unchecked_transaction()?;
+        let exists = |id: i64| {
+            tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)"),
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+        };
+        if request.action == "save" {
+            let name = request.name.trim();
+            let color = &request.color;
+            anyhow::ensure!(
+                !name.is_empty()
+                    && name.chars().count() <= max
+                    && !name.chars().any(char::is_control),
+                "Invalid name"
+            );
+            anyhow::ensure!(
+                color.is_empty()
+                    || (color.len() == 7
+                        && color.starts_with('#')
+                        && color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)),
+                "Invalid color"
+            );
+            let duplicate = tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE name=?1 COLLATE NOCASE AND id IS NOT ?2)"),params![name,request.id],|r|r.get::<_,bool>(0))?;
+            anyhow::ensure!(!duplicate, "That name already exists");
+            if let Some(id) = request.id {
+                anyhow::ensure!(exists(id)?, "Item unavailable");
+                tx.execute(
+                    &format!("UPDATE {table} SET name=?1,color=?2 WHERE id=?3"),
+                    params![name, color, id],
+                )?;
+            } else {
+                tx.execute(
+                    &format!("INSERT INTO {table}(name,color) VALUES (?1,?2)"),
+                    params![name, color],
+                )?;
+            }
+        } else {
+            let id = request.id.context("Select an item")?;
+            anyhow::ensure!(exists(id)?, "Item unavailable");
+            match (request.kind.as_str(), request.action.as_str()) {
+                ("project", "delete") => {
+                    tx.execute(
+                        "UPDATE meetings SET project_id=NULL WHERE project_id=?1",
+                        [id],
+                    )?;
+                }
+                ("tag", "delete") => {}
+                (kind, "merge") => {
+                    let target = request.target.context("Select a merge destination")?;
+                    anyhow::ensure!(id != target && exists(target)?, "Invalid merge destination");
+                    if kind == "project" {
+                        tx.execute(
+                            "UPDATE meetings SET project_id=?2 WHERE project_id=?1",
+                            params![id, target],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO meeting_tags(meeting_id,tag_id)
+                            SELECT meeting_id,?2 FROM meeting_tags WHERE tag_id=?1",
+                            params![id, target],
+                        )?;
+                    }
+                }
+                _ => anyhow::bail!("Invalid catalog action"),
+            }
+            tx.execute(&format!("DELETE FROM {table} WHERE id=?1"), [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn organize(&mut self, ids: &[String], action: &str, value: &str) -> Result<()> {
         anyhow::ensure!(!ids.is_empty() && ids.len() <= 10_000, "Invalid selection");
         let value = value.trim();
@@ -4310,6 +4407,30 @@ mod tests {
         ] {
             assert!(db.table_exists(table).expect("M1 table"));
         }
+    }
+
+    #[test]
+    fn catalog_merge_preserves_existing_tag_links() -> anyhow::Result<()> {
+        let db = Database::in_memory()?;
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Review',0,0,'','','completed',0)", [])?;
+        db.connection.execute_batch(
+            "INSERT INTO tags(id,name) VALUES (1,'Old'),(2,'Destination');
+            INSERT INTO meeting_tags(meeting_id,tag_id) VALUES ('m',1),('m',2);",
+        )?;
+        db.update_library_catalog(crate::models::LibraryCatalogChange {
+            kind: "tag".into(),
+            action: "merge".into(),
+            id: Some(1),
+            target: Some(2),
+            name: String::new(),
+            color: String::new(),
+        })?;
+        assert_eq!(
+            db.list_meeting_tags()?,
+            vec![("m".into(), "Destination".into())]
+        );
+        assert_eq!(db.library_catalog("tag")?[0].3, 1);
+        Ok(())
     }
 
     #[test]
