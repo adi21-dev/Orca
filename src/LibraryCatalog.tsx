@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type CatalogKind = "project" | "tag";
 export type CatalogItem = [id: number, name: string, color: string, count: number];
-export const loadCatalog = (kind: CatalogKind) => invoke<CatalogItem[]>("list_library_catalog", {kind});
+export const loadCatalog = async (kind: CatalogKind) => invoke<CatalogItem[]>("list_library_catalog", {kind});
 
 export default function LibraryCatalog({ disabled, onChanged }: { disabled: boolean; onChanged: () => void }) {
   const [open, setOpen] = useState(false);

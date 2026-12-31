@@ -85,6 +85,7 @@ vi.mock("./api/recorder", () => ({
 }));
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: vi.fn((path: string) => path),
+  invoke: vi.fn().mockResolvedValue([]),
 }));
 
 const devices: recorder.AudioDevices = {
