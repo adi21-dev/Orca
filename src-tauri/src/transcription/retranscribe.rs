@@ -804,6 +804,7 @@ pub(super) fn run_job(
         "diarization_model_id": diarizer_model_resolved.map(|m| m.info.id.as_str()),
         "requested_speakers": num_speakers,
         "detected_speakers": detected_speakers,
+        "speaker_analysis": { "expected_speakers": num_speakers, "turns": speaker_turns.iter().map(|turn| (turn.speaker_id,turn.t0_ms,turn.t1_ms)).collect::<Vec<_>>() },
     })
     .to_string();
 
@@ -907,41 +908,92 @@ fn run_diarize_job(
     num_speakers: Option<u32>,
     cancel_token: &CancelToken,
 ) -> Result<(i64, Option<String>)> {
-    let mut warnings: Vec<String> = Vec::new();
     let mut db = Database::open(data_root)?;
-
-    check_cancelled(cancel_token)?;
-    db.update_job_phase(job_id, "decoding_audio", 0.05)?;
+    let check = || check_cancelled(cancel_token);
+    check()?;
     let audio =
         super::audio_inputs::AudioInputs::discover(recordings_root, meeting_id, source_paths)?;
-    let check = || check_cancelled(cancel_token);
-    let mut sys_pcm = audio
-        .prepare("system", &data_root.join("database"), check)?
-        .context("System audio is unavailable. Reconnect its storage drive or restore the audio, then retry.")?;
-
-    let (turns, detected_speakers) = if num_speakers == Some(1) {
-        let end_ms = (sys_pcm.len() * 1000 / SAMPLE_RATE) as i64;
-        let single = SpeakerSegment {
-            speaker_id: 1,
-            t0_ms: 0,
-            t1_ms: end_ms,
-            p: 1.0,
-        };
-        (vec![single], 1)
-    } else {
-        diarize_remote(
-            &db,
-            job_id,
-            &mut sys_pcm,
-            diarizer,
-            num_speakers,
-            cancel_token,
-            &mut warnings,
-        )?
-        .context(
-            "The selected model does not support speaker diarization. Choose a diarization model.",
-        )?
+    let inventory = audio.verified_native_identity(check)?;
+    let saved = audio.playback_inputs();
+    let system_digest = saved
+        .get("system")
+        .filter(|path| path.is_file())
+        .map(|path| codec::sha256_file_with_check(path, check))
+        .transpose()?;
+    let identity = serde_json::json!({
+        "standalone_diarization": 1,
+        "system": system_digest,
+        "native_system": inventory.get("system"),
+        "model": crate::model_download::model_sha256(&diarizer.path)?,
+        "expected": num_speakers,
+    })
+    .to_string();
+    let checkpoint = match db.checkpoint_metadata(job_id)? {
+        Some((key, data)) if key == identity => {
+            Some(serde_json::from_str::<DiarizationCheckpoint>(&data)?)
+        }
+        Some((key, _)) => {
+            db.discard_stale_checkpoints(job_id, &key)?;
+            None
+        }
+        None => None,
     };
+    let summary = if let Some(summary) = checkpoint {
+        summary
+    } else {
+        let mut warnings = Vec::new();
+        db.update_job_phase(job_id, "decoding_audio", 0.05)?;
+        let mut sys_pcm = audio.prepare("system", &data_root.join("database"), check)?
+            .context("System audio is unavailable. Reconnect its storage drive or restore the audio, then retry.")?;
+        let (turns, detected) = if num_speakers == Some(1) {
+            (
+                vec![SpeakerSegment {
+                    speaker_id: 1,
+                    t0_ms: 0,
+                    t1_ms: (sys_pcm.len() * 1000 / SAMPLE_RATE) as i64,
+                    p: 1.0,
+                }],
+                1,
+            )
+        } else {
+            diarize_remote(
+                &db,
+                job_id,
+                &mut sys_pcm,
+                diarizer,
+                num_speakers,
+                cancel_token,
+                &mut warnings,
+            )?
+            .context("The selected model does not support speaker diarization.")?
+        };
+        anyhow::ensure!(
+            !turns.is_empty(),
+            "No remote speech was detected to identify speakers in."
+        );
+        check()?;
+        let summary = DiarizationCheckpoint {
+            speech_regions: None,
+            turns: turns
+                .iter()
+                .map(|turn| (turn.speaker_id, turn.t0_ms, turn.t1_ms))
+                .collect(),
+            detected_speakers: Some(detected),
+            warnings,
+        };
+        db.save_checkpoint_metadata(job_id, &identity, &serde_json::to_string(&summary)?)?;
+        summary
+    };
+    let turns: Vec<_> = summary
+        .turns
+        .iter()
+        .map(|&(speaker_id, t0_ms, t1_ms)| SpeakerSegment {
+            speaker_id,
+            t0_ms,
+            t1_ms,
+            p: 1.0,
+        })
+        .collect();
     anyhow::ensure!(
         !turns.is_empty(),
         "No remote speech was detected to identify speakers in."
@@ -964,11 +1016,12 @@ fn run_diarize_job(
         meeting_id,
         job_id,
         &diarizer.info.id,
-        Some(detected_speakers),
+        summary.detected_speakers,
+        &serde_json::json!({ "expected_speakers": num_speakers, "turns": summary.turns }),
         &relabeled,
     )?;
 
-    let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+    let warning = (!summary.warnings.is_empty()).then(|| summary.warnings.join(" "));
     Ok((version_id, warning))
 }
 

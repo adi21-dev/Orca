@@ -1346,6 +1346,7 @@ impl Database {
         job_id: i64,
         diarization_model_id: &str,
         detected_speakers: Option<u32>,
+        analysis: &serde_json::Value,
         segments: &[NewSegment],
     ) -> Result<i64> {
         let created_at_ms = current_time_ms()?;
@@ -1364,7 +1365,8 @@ impl Database {
                 requested_speakers, detected_speakers, settings_json, language
              )
              SELECT v.meeting_id, ?2, 'diarize', ?3, 'diarize',
-                v.model_id, v.model_name, ?4, v.requested_speakers, ?5, v.settings_json, v.language
+                v.model_id, v.model_name, ?4, json_extract(?6,'$.expected_speakers'), ?5,
+                json_set(CASE WHEN json_valid(v.settings_json) THEN v.settings_json ELSE '{}' END, '$.speaker_analysis', json(?6)), v.language
              FROM transcript_versions v JOIN meetings m ON m.active_version_id=v.id
              WHERE m.id=?1",
             params![
@@ -1372,12 +1374,34 @@ impl Database {
                 created_at_ms,
                 snapshot,
                 diarization_model_id,
-                detected_speakers.map(i64::from)
+                detected_speakers.map(i64::from),
+                analysis.to_string()
             ],
         )?;
         anyhow::ensure!(inserted == 1, "meeting has no transcript to relabel");
         let version_id = tx.last_insert_rowid();
         insert_version_segments(&tx, meeting_id, version_id, segments)?;
+        // Relabeling leaves edited segments intact. Preserve their original wording
+        // in the new version so Revert still works after speaker identification.
+        tx.execute(
+            "UPDATE segments AS target SET (original_text,is_edited) = (
+                SELECT old.original_text,old.is_edited FROM segments old JOIN meetings m ON m.active_version_id=old.version_id
+                WHERE m.id=?1 AND old.source=target.source AND old.start_ms=target.start_ms
+                AND old.end_ms=target.end_ms AND old.text=target.text AND old.speaker_label=target.speaker_label
+                AND old.is_edited=1 ORDER BY old.id LIMIT 1
+             ) WHERE target.meeting_id=?1 AND target.version_id=?2 AND EXISTS (
+                SELECT 1 FROM segments old JOIN meetings m ON m.active_version_id=old.version_id
+                WHERE m.id=?1 AND old.source=target.source AND old.start_ms=target.start_ms
+                AND old.end_ms=target.end_ms AND old.text=target.text AND old.speaker_label=target.speaker_label AND old.is_edited=1
+             )", params![meeting_id,version_id],
+        )?;
+        tx.execute(
+            "INSERT INTO speaker_profiles (meeting_id,version_id,source,label,color,notes)
+             SELECT p.meeting_id,?2,p.source,p.label,p.color,p.notes
+             FROM speaker_profiles p JOIN meetings m ON m.active_version_id=p.version_id
+             WHERE m.id=?1 AND p.source='microphone'",
+            params![meeting_id, version_id],
+        )?;
         tx.execute(
             "UPDATE meetings SET active_version_id=?2 WHERE id=?1",
             params![meeting_id, version_id],
@@ -3108,7 +3132,14 @@ mod tests {
             words_json: None,
         };
         let version = db
-            .save_diarization_result("m", diarize, "sortformer", Some(2), &[relabeled])
+            .save_diarization_result(
+                "m",
+                diarize,
+                "sortformer",
+                Some(2),
+                &serde_json::json!({"expected_speakers":2,"turns":[[1,0,100]]}),
+                &[relabeled],
+            )
             .expect("publish");
         let active = db.active_version_segments("m").expect("segments");
         assert_eq!(active.len(), 1);
