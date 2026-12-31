@@ -1,6 +1,7 @@
 mod capture;
 pub(crate) mod codec;
 mod events;
+pub(crate) mod export;
 mod finalize;
 mod native;
 mod source;

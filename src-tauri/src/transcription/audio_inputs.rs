@@ -21,7 +21,7 @@ struct Part {
     sha256: String,
 }
 
-pub(super) struct AudioInputs {
+pub(crate) struct AudioInputs {
     native: BTreeMap<String, Vec<(PathBuf, Part)>>,
     saved: HashMap<String, PathBuf>,
 }
@@ -34,7 +34,7 @@ pub(super) fn inventory_exists(root: &Path, id: &str) -> Result<bool> {
 }
 
 impl AudioInputs {
-    pub(super) fn playback_inputs(&self) -> HashMap<String, PathBuf> {
+    pub(crate) fn playback_inputs(&self) -> HashMap<String, PathBuf> {
         self.saved
             .iter()
             .filter(|(source, _)| !self.native.contains_key(*source))
@@ -60,7 +60,7 @@ impl AudioInputs {
         result.into()
     }
 
-    pub(super) fn discover(
+    pub(crate) fn discover(
         root: &Path,
         id: &str,
         saved: &HashMap<String, PathBuf>,
@@ -115,7 +115,7 @@ impl AudioInputs {
         })
     }
 
-    pub(super) fn verified_native_identity(
+    pub(crate) fn verified_native_identity(
         &self,
         check_cancelled: impl Fn() -> Result<()>,
     ) -> Result<BTreeMap<&str, Vec<&str>>> {
@@ -142,7 +142,13 @@ impl AudioInputs {
         Ok(digests)
     }
 
-    pub(super) fn prepare(
+    pub(crate) fn native_files(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.native.iter().flat_map(|(source, parts)| {
+            parts.iter().map(move |(path, _)| (source.as_str(), path.as_path()))
+        })
+    }
+
+    pub(crate) fn prepare(
         &self,
         source: &str,
         scratch: &Path,
@@ -196,17 +202,17 @@ impl AudioInputs {
     }
 }
 
-pub(super) struct PreparedAudio {
+pub(crate) struct PreparedAudio {
     file: File,
     frames: usize,
 }
 
 impl PreparedAudio {
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.frames
     }
 
-    pub(super) fn read(&mut self, start: usize, end: usize) -> Result<Vec<f32>> {
+    pub(crate) fn read(&mut self, start: usize, end: usize) -> Result<Vec<f32>> {
         anyhow::ensure!(
             start <= end && end <= self.frames,
             "speech range is outside prepared audio"

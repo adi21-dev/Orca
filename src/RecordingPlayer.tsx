@@ -1,3 +1,4 @@
+import AudioExport from "./AudioExport";
 import { useEffect, useImperativeHandle, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { recordingPlaybackPath, type MeetingSummaryDto } from "./api/recorder";
@@ -79,6 +80,7 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition }: { me
           }
         }} onError={() => setError("Unable to play this audio file.")} />}
       {error && <p role="alert">{error}</p>}
+      <AudioExport meetingId={meeting.meeting_id} />
     </>}
   </section>;
 }

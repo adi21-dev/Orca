@@ -1,5 +1,5 @@
 mod align;
-mod audio_inputs;
+pub(crate) mod audio_inputs;
 mod benchmark;
 mod engine;
 mod segmenter;

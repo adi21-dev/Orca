@@ -182,6 +182,7 @@ pub fn run() {
             merge_transcript_speakers,
             reassign_segment_speaker,
             recording_playback_path,
+            audio::export::export_meeting_audio,
             list_meeting_tags,
             add_meeting_tag,
             remove_meeting_tag,
