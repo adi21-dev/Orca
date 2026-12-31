@@ -136,7 +136,7 @@ export default function MeetingsList({
   }, [query, meetings, tags]);
   const results = meetings.filter((meeting) => (!tagFilter || tags.some((tag) => tag[0] === meeting.meeting_id && tag[1] === tagFilter)) && ((!scopedMatch && meeting.title.toLocaleLowerCase().includes(query)) || (!!query && matches.some((hit) => hit.meeting_id === meeting.meeting_id)) ));
 
-  const { items: filteredMeetings, controls, compact } = useLibraryFilters(meetings, results, () => {
+  const { items: filteredMeetings, controls, compact, grid, columns } = useLibraryFilters(meetings, results, () => {
     setSearch(""); setTagFilter(""); setMatches([]); setLoading(false); setSearchError(false);
   });
   const targets = bulk ? checked : selectedMeetingId ? [selectedMeetingId] : [];
@@ -237,7 +237,7 @@ export default function MeetingsList({
       ) : filteredMeetings.length === 0 && !loading ? (
         <div className="orca-meetings-empty" role="status">No meetings match your search or filters.</div>
       ) : (
-        <div className={compact ? "orca-meetings-list is-compact" : "orca-meetings-list"}>
+        <div className={"orca-meetings-list" + (compact ? " is-compact" : "") + (grid ? " is-grid grid-" + columns : "")}>
           {filteredMeetings.map((meeting) => {
             const isSelected = meeting.meeting_id === selectedMeetingId;
             const codecLabel = meeting.audio_codec ? meeting.audio_codec.toUpperCase() : "RAW";

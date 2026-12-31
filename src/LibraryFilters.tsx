@@ -21,6 +21,8 @@ export function useLibraryFilters(all: Meeting[], results: Meeting[], clearSearc
     return stored && Object.keys(sorts).includes(stored) ? stored as Sort : "Date";
   });
   const [descending, setDescending] = useState(() => localStorage.getItem("orca.order") !== "asc");
+  const [grid, setGrid] = useState(() => localStorage.getItem("orca.libraryLayout") === "grid");
+  const [columns, setColumns] = useState(() => localStorage.getItem("orca.libraryColumns") === "1" ? 1 : 2);
   const [compact, setCompact] = useState(() => localStorage.getItem("orca.compact") === "true");
   const from = filters.from ? new Date(filters.from + "T00:00:00").getTime() : -Infinity;
   const through = filters.through ? new Date(filters.through + "T23:59:59.999").getTime() : Infinity;
@@ -48,6 +50,14 @@ export function useLibraryFilters(all: Meeting[], results: Meeting[], clearSearc
   const controls = <details className="orca-organize">
     <summary>Filter and sort{active > 0 ? " (" + active + ")" : ""}</summary>
     <div className="orca-filter-grid">
+      <label>Library layout <select className="orca-input" value={grid ? "grid" : "list"} onChange={(e) => {
+        localStorage.setItem("orca.libraryLayout", e.target.value);
+        setGrid(e.target.value === "grid");
+      }}><option value="list">List</option><option value="grid">Grid</option></select></label>
+      {grid && <label>Grid columns <select className="orca-input" value={columns} onChange={(e) => {
+        localStorage.setItem("orca.libraryColumns", e.target.value);
+        setColumns(Number(e.target.value));
+      }}><option value="1">One</option><option value="2">Two</option></select></label>}
       <label>Sort by<select className="orca-input" value={sort} onChange={(e) => {
         localStorage.setItem("orca.sort", e.target.value);
         setSort(e.target.value as Sort);
@@ -75,5 +85,5 @@ export function useLibraryFilters(all: Meeting[], results: Meeting[], clearSearc
     </div>
     <button type="button" className="orca-btn orca-btn-sm" onClick={() => { setFilters(empty); clearSearch(); }}>Clear filters and search</button>
   </details>;
-  return { items, controls, compact };
+  return { items, controls, compact, grid, columns };
 }

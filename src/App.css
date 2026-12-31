@@ -1203,3 +1203,8 @@ input:focus-visible {
 .orca-wave-hit { stroke: #f59e0b; stroke-width: 4; }
 .orca-wave-playhead { stroke: var(--text-primary); stroke-width: 2; }
 .orca-recording-waveforms input { width: min(75%, 40rem); }
+
+.orca-meetings-list.is-grid { display: grid; align-content: start; grid-template-columns: minmax(0, 1fr); }
+.orca-meetings-list.grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.orca-meetings-list.is-grid .orca-meeting-row { flex-wrap: wrap; }
+.orca-meetings-list.is-grid .orca-meeting-item { min-width: 0; overflow-wrap: anywhere; }
