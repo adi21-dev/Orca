@@ -14,6 +14,7 @@ export default function TranscriptHeader() {
 
   const history = useTranscriptState((s) => activeVersion && selectedMeetingId
     ? s.editHistory[JSON.stringify([selectedMeetingId, activeVersion.id])] : undefined);
+  const hasEdits = useTranscriptState((s) => s.transcriptDetail?.segments.some((line) => line.is_edited));
   const segmentSaving = useTranscriptState((s) => s.segmentSaving);
   const activeTitle = !isRecording && selectedMeeting ? selectedMeeting.title : "Live Transcript";
   const canExportSubtitles =
@@ -86,6 +87,8 @@ export default function TranscriptHeader() {
             onClick={() => void actions.undoSegment()}>Undo edit</button>
           <button className="orca-btn orca-btn-sm" type="button" disabled={segmentSaving || !history?.redo.length}
             onClick={() => void actions.redoSegment()}>Redo edit</button>
+          <button className="orca-btn orca-btn-sm" type="button" disabled={segmentSaving || !hasEdits}
+            onClick={() => void actions.revertAllSegments()}>Revert all text edits</button>
         </>}
 
         {showTranscript && transcriptCount > 0 && !isRecording && (

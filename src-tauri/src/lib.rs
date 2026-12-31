@@ -176,6 +176,7 @@ pub fn run() {
             commands::processing_queue,
             commands::automatic_model_blocked_count,
             edit_transcript_segment,
+            commands::revert_transcript,
             rename_transcript_speaker,
             merge_transcript_speakers,
             reassign_segment_speaker,

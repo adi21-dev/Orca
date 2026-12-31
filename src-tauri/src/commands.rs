@@ -575,6 +575,19 @@ pub(crate) fn recording_playback_path(
 }
 
 #[tauri::command]
+pub(crate) fn revert_transcript(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    version_id: i64,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.revert_transcript(&meeting_id, version_id)
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "revert_transcript", error))
+}
+
+#[tauri::command]
 pub(crate) fn edit_transcript_segment(
     storage: tauri::State<'_, StorageManager>,
     meeting_id: String,

@@ -968,6 +968,21 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn revert_transcript(&self, meeting_id: &str, version_id: i64) -> Result<()> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let exists = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transcript_versions v JOIN meetings m ON m.id=v.meeting_id WHERE v.id=?1 AND m.id=?2 AND m.deleted_at_ms IS NULL)",
+            params![version_id, meeting_id], |row| row.get::<_, bool>(0),
+        )?;
+        anyhow::ensure!(exists, "Transcript version not found");
+        transaction.execute(
+            "UPDATE segments SET text=original_text, is_edited=0 WHERE meeting_id=?1 AND version_id=?2 AND is_edited=1 AND original_text IS NOT NULL",
+            params![meeting_id, version_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn get_meeting_transcript(
         &self,
         meeting_id: &str,
@@ -3451,8 +3466,8 @@ mod tests {
             db.edit_transcript_segment("m", 2, 1, Some("wrong version"))
                 .is_err()
         );
-        db.edit_transcript_segment("m", 1, 1, None)
-            .expect("restore");
+        assert!(db.revert_transcript("m", 2).is_err());
+        db.revert_transcript("m", 1).expect("restore");
         let result: (String, bool) = db
             .connection
             .query_row("SELECT text, is_edited FROM segments WHERE id=1", [], |r| {

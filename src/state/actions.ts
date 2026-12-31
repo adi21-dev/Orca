@@ -1,6 +1,7 @@
 import {
   addRecordingMarker,
   editTranscriptSegment,
+  revertTranscript,
   getAudioDevices,
   getDefaultDiarizationModel,
   getMeetingTranscript,
@@ -181,6 +182,33 @@ export function createActions({ recording, meetings, transcript, ui }: AppStores
   const saveSegment = (id: number, text: string | null) => changeSegment(id, text);
   const undoSegment = () => changeSegment(null, null, "undo");
   const redoSegment = () => changeSegment(null, null, "redo");
+
+  const revertAllSegments = async () => {
+    const meetingId = selectedMeetingId();
+    const versionId = selectedVersionId();
+    const state = transcript.getState();
+    if (!meetingId || versionId == null || state.transcriptDetail?.meeting_id !== meetingId ||
+        state.segmentSaving || !state.transcriptDetail.segments.some((line) => line.is_edited)) return;
+    if (!window.confirm("Restore the original wording of every edited segment in this version? This clears its undo history.")) return;
+    transcript.setState({ segmentSaving: true });
+    try {
+      await revertTranscript(meetingId, versionId);
+      transcript.setState(({ editHistory }) => {
+        const next = { ...editHistory };
+        delete next[JSON.stringify([meetingId, versionId])];
+        return { editHistory: next };
+      });
+      if (selectedMeetingId() === meetingId && selectedVersionId() === versionId) {
+        transcript.setState({ editingSegment: null });
+        await loadTranscript(meetingId, versionId);
+      }
+      refreshMeetings();
+    } catch (err) {
+      setError(`Failed to restore transcript: ${String(err)}`);
+    } finally {
+      transcript.setState({ segmentSaving: false });
+    }
+  };
 
   const reassignSpeaker = async (segmentId: number, speaker: string) => {
     const meetingId = selectedMeetingId();
@@ -432,6 +460,7 @@ export function createActions({ recording, meetings, transcript, ui }: AppStores
     saveSegment,
     undoSegment,
     redoSegment,
+    revertAllSegments,
     reassignSpeaker,
     mergeSpeaker,
     saveSpeaker,

@@ -311,6 +311,11 @@ export async function recordingPlaybackPath(meetingId: string, source: "micropho
   } catch (error) { return rethrow(error); }
 }
 
+export async function revertTranscript(meetingId: string, versionId: number): Promise<void> {
+  try { await invoke("revert_transcript", { meetingId, versionId }); }
+  catch (error) { return rethrow(error); }
+}
+
 export async function editTranscriptSegment(meetingId: string, versionId: number, segmentId: number, text: string | null): Promise<void> {
   try { await invoke("edit_transcript_segment", { meetingId, versionId, segmentId, text }); }
   catch (error) { return rethrow(error); }
