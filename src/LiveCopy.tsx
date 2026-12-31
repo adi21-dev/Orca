@@ -3,23 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 
 type Line = { time_ms: number; end_ms: number; speaker: string; text: string };
 
-function selectedSpeech(card: HTMLElement | null) {
-  const selection = window.getSelection();
-  if (!selection?.rangeCount || selection.isCollapsed) return "";
-  const range = selection.getRangeAt(0);
-  const body = card?.querySelector(".orca-transcript-body");
-  if (!body?.contains(range.commonAncestorContainer)) return "";
-  const parts: string[] = [];
-  body.querySelectorAll(".orca-segment-text").forEach((line) => {
-    if (!range.intersectsNode(line)) return;
-    const part = document.createRange();
-    part.selectNodeContents(line);
-    if (line.contains(range.startContainer)) part.setStart(range.startContainer, range.startOffset);
-    if (line.contains(range.endContainer)) part.setEnd(range.endContainer, range.endOffset);
-    if (part.toString().trim()) parts.push(part.toString());
-  });
-  return parts.join("\n");
-}
+import { selectedSpeech } from "./transcriptCopy";
 
 export default function LiveCopy({ lines }: { lines: readonly Line[] }) {
   const [minutes, setMinutes] = useState("5");

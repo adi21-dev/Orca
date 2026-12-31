@@ -6,6 +6,7 @@ import { speakerInitials } from "../speakerInitials";
 import SpeakerControls from "./SpeakerControls";
 
 interface TranscriptSegmentProps {
+  onCopy?: () => void;
   hits?: { start: number; end: number; index: number }[];
   current: number;
   flow: boolean;
@@ -20,7 +21,7 @@ interface TranscriptSegmentProps {
 }
 
 function TranscriptSegmentRow({
-  hits, current, flow, continuation,
+  onCopy, hits, current, flow, continuation,
   active,
   transcript,
   segment,
@@ -73,6 +74,7 @@ function TranscriptSegmentRow({
           <SpeakerControls segment={segment} sourceSpeakers={sourceSpeakers} isFirst={isFirst} />
         )}
         {segment && !flow && !isEditing && <div>
+          {onCopy && <button type="button" className="orca-btn orca-btn-sm" onClick={onCopy}>Copy segment</button>}
           <button type="button" className="orca-btn orca-btn-sm" disabled={segmentSaving} onClick={() => stores.transcript.setState({ editingSegment: segment.id, segmentDraft: segment.text })}>Edit</button>
           {segment.is_edited && <button type="button" className="orca-btn orca-btn-sm" disabled={segmentSaving} onClick={() => void actions.saveSegment(segment.id, null)}>Restore original</button>}
         </div>}

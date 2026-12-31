@@ -1,3 +1,5 @@
+import { selectedSpeech } from "../transcriptCopy";
+import { formatTime } from "../transcriptExport";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranscriptView } from "../hooks/useTranscriptView";
 import { useAppContext, useMeetingsState, useRecordingState, useTranscriptState, useUiState } from "../state/AppStoresContext";
@@ -29,6 +31,20 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
       : undefined;
   const speakerIndex = useMemo(() => (segments ? buildSpeakerIndex(segments) : null), [segments]);
 
+  const [copyTimes, setCopyTimes] = useState(false);
+  const [copySpeakers, setCopySpeakers] = useState(true);
+  const [copyStatus, setCopyStatus] = useState("");
+  function formatCopy(text: string, index: number) {
+    const line = transcripts[index];
+    if (!line) return text;
+    return (copyTimes ? "[" + formatTime(line.time_ms) + "] " : "") +
+      (copySpeakers ? line.speaker + ": " : "") + text;
+  }
+  async function copy(text: string) {
+    if (!text.trim()) { setCopyStatus("Select transcript text first."); return; }
+    try { await navigator.clipboard.writeText(text); setCopyStatus("Copied to clipboard."); }
+    catch { setCopyStatus("Clipboard unavailable. Select text and press Ctrl+C."); }
+  }
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
   const [flow, setFlow] = useState(false);
@@ -108,6 +124,14 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
       </>}
       <button className="orca-btn orca-btn-sm" type="button" aria-pressed={flow} onClick={() => setFlow(!flow)}>Paragraph view</button>
     </div>}
+    {segments && <div className="orca-card-controls orca-find" role="group" aria-label="Copy saved transcript">
+      <label><input type="checkbox" checked={copyTimes} onChange={(e) => setCopyTimes(e.target.checked)} /> Timestamps</label>
+      <label><input type="checkbox" checked={copySpeakers} onChange={(e) => setCopySpeakers(e.target.checked)} /> Speakers</label>
+      <button className="orca-btn orca-btn-sm" type="button" onClick={() => void copy(transcripts.map((line, index) => formatCopy(line.text, index)).join("\n"))}>Copy transcript</button>
+      <button className="orca-btn orca-btn-sm" type="button" onMouseDown={(e) => e.preventDefault()}
+        onClick={() => void copy(selectedSpeech(bodyRef.current?.parentElement ?? null, formatCopy))}>Copy text selection</button>
+      <span role="status">{copyStatus}</span>
+    </div>}
     <div ref={bodyRef} className={"orca-transcript-body" + (segments && flow ? " is-flow" : "")}>
       {transcripts.map((event, index) => {
         const segment = segments?.[index];
@@ -119,6 +143,7 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
         return (
           <TranscriptSegment
             key={`${event.time_ms}-${event.source}-${event.speaker}-${event.text.slice(0, 24)}`}
+            onCopy={segments ? () => void copy(formatCopy(event.text, index)) : undefined}
             hits={search.lines[index]}
             current={current}
             flow={Boolean(segments && flow)}
