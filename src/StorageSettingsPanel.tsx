@@ -1,3 +1,4 @@
+import MeetingStorageCleanup from "./MeetingStorageCleanup";
 import { useEffect, useState } from "react";
 import {
   checkStorageLocation,
@@ -296,6 +297,7 @@ export default function StorageSettingsPanel({ disabled }: Props) {
 
           <div className="orca-settings-group">
             <h3>Storage usage</h3>
+            <MeetingStorageCleanup disabled={disabled || isBusy} />
             <button type="button" className="orca-btn" onClick={() => void handleUsage()} disabled={disabled || isBusy}>Measure storage</button>
             {usage && <><p>Data usage includes recordings and models when those folders are inside the data folder.</p><ul>{usage.map((item) => <li key={item.name}>{item.name} ({item.path}): {item.error ? `Unavailable: ${item.error}` : `${(Number(item.used_bytes) / 1073741824).toFixed(2)} GiB used, ${(Number(item.available_bytes) / 1073741824).toFixed(2)} GiB free`}</li>)}</ul></>}
           </div>

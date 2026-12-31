@@ -1984,12 +1984,12 @@ impl Database {
 
     pub(crate) fn pending_automatic_meeting(&self) -> Result<Option<String>> {
         Ok(self.connection.query_row(
-            "SELECT m.id FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' WHERE CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND m.status='completed' AND m.deleted_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='retranscribe') AND NOT EXISTS(SELECT 1 FROM transcript_versions v WHERE v.meeting_id=m.id AND v.kind='retranscribe') ORDER BY m.start_time_ms,m.id LIMIT 1", [], |row| row.get(0),
+            "SELECT m.id FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' WHERE CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND m.status='completed' AND m.deleted_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM capture_events c WHERE c.meeting_id=m.id AND c.type='audio_removed') AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='retranscribe') AND NOT EXISTS(SELECT 1 FROM transcript_versions v WHERE v.meeting_id=m.id AND v.kind='retranscribe') ORDER BY m.start_time_ms,m.id LIMIT 1", [], |row| row.get(0),
         ).optional()?)
     }
 
     pub(crate) fn pending_automatic_count(&self) -> Result<i64> {
-        Ok(self.connection.query_row("SELECT COUNT(*) FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' WHERE CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND m.status='completed' AND m.deleted_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='retranscribe') AND NOT EXISTS(SELECT 1 FROM transcript_versions v WHERE v.meeting_id=m.id AND v.kind='retranscribe')", [], |row| row.get(0))?)
+        Ok(self.connection.query_row("SELECT COUNT(*) FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' WHERE CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND m.status='completed' AND m.deleted_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM capture_events c WHERE c.meeting_id=m.id AND c.type='audio_removed') AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='retranscribe') AND NOT EXISTS(SELECT 1 FROM transcript_versions v WHERE v.meeting_id=m.id AND v.kind='retranscribe')", [], |row| row.get(0))?)
     }
 
     pub(crate) fn enqueue_automatic_job(
@@ -1998,7 +1998,7 @@ impl Database {
         request_json: &str,
     ) -> Result<Option<i64>> {
         let changed = self.connection.execute(
-            "INSERT INTO jobs(meeting_id,type,status,progress,attempts,created_at_ms,request_json,has_process_lease,queue_managed) SELECT m.id,'retranscribe','queued',0.0,0,?2,?3,1,1 FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' WHERE m.id=?1 AND m.status='completed' AND m.deleted_at_ms IS NULL AND CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='retranscribe') AND NOT EXISTS(SELECT 1 FROM transcript_versions v WHERE v.meeting_id=m.id AND v.kind='retranscribe')",
+            "INSERT INTO jobs(meeting_id,type,status,progress,attempts,created_at_ms,request_json,has_process_lease,queue_managed) SELECT m.id,'retranscribe','queued',0.0,0,?2,?3,1,1 FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' WHERE m.id=?1 AND m.status='completed' AND m.deleted_at_ms IS NULL AND CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND NOT EXISTS(SELECT 1 FROM capture_events c WHERE c.meeting_id=m.id AND c.type='audio_removed') AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='retranscribe') AND NOT EXISTS(SELECT 1 FROM transcript_versions v WHERE v.meeting_id=m.id AND v.kind='retranscribe')",
             params![meeting_id, current_time_ms()?, request_json],
         )?;
         Ok((changed == 1).then(|| self.connection.last_insert_rowid()))
@@ -2032,7 +2032,7 @@ impl Database {
 
     pub(crate) fn pending_automatic_diarization(&self) -> Result<Option<String>> {
         Ok(self.connection.query_row(
-            "SELECT m.id FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' JOIN transcript_versions v ON v.id=m.active_version_id WHERE CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND m.status='completed' AND m.deleted_at_ms IS NULL AND v.kind='retranscribe' AND m.automatic_diarization=1 AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='diarize') ORDER BY m.start_time_ms,m.id LIMIT 1", [], |row| row.get(0),
+            "SELECT m.id FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' JOIN transcript_versions v ON v.id=m.active_version_id WHERE CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND m.status='completed' AND m.deleted_at_ms IS NULL AND v.kind='retranscribe' AND m.automatic_diarization=1 AND NOT EXISTS(SELECT 1 FROM capture_events c WHERE c.meeting_id=m.id AND c.type='audio_removed') AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='diarize') ORDER BY m.start_time_ms,m.id LIMIT 1", [], |row| row.get(0),
         ).optional()?)
     }
 

@@ -256,6 +256,85 @@ pub(crate) async fn permanently_delete_meeting(
     .map_err(|e| format!("{e:#}"))
 }
 
+fn is_audio_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".wav")
+        || lower.ends_with(".flac")
+        || (lower.ends_with(".tmp") && (lower.contains(".wav.") || lower.contains(".flac.")))
+}
+
+fn audio_only_plan(paths: &StoragePaths, db: &Database, id: &str) -> Result<Files> {
+    let (root, directory) = meeting_dir(paths, id)?;
+    let mut files = Files::default();
+    registered_audio(db, id, &root, &directory, &mut files)?;
+    if directory.is_dir() {
+        for entry in fs::read_dir(&directory)? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| {
+                    is_audio_filename(name)
+                        || matches!(
+                            name,
+                            "native_inventory.json" | "native_inventory.tmp" | "native_audio.json"
+                        )
+                })
+            {
+                if let Some(meta) = validate(&path, &root)? {
+                    ensure!(meta.is_file(), "Invalid recording file");
+                    files.files.insert(path);
+                }
+            }
+        }
+    }
+    ensure_unshared(db, id, &files)?;
+    Ok(files)
+}
+
+fn remove_audio(paths: &StoragePaths, db: &Database, id: &str) -> Result<()> {
+    ensure_idle(db, id, false)?;
+    audio_only_plan(paths, db, id)?.remove().context(
+        "Some audio files may already have been removed. Retry cleanup for this meeting",
+    )?;
+    let tx = db.connection.unchecked_transaction()?;
+    tx.execute("DELETE FROM recording_sources WHERE meeting_id=?1", [id])?;
+    tx.execute("DELETE FROM audio_files WHERE meeting_id=?1", [id])?;
+    tx.execute("UPDATE jobs SET status='cancelled',phase='cancelled',error='Recording audio was removed' WHERE meeting_id=?1 AND status='interrupted'",[id])?;
+    tx.execute("INSERT INTO capture_events(meeting_id,time_ms,type,detail)
+         SELECT ?1,0,'audio_removed','Audio files were deleted from storage'
+         WHERE NOT EXISTS(SELECT 1 FROM capture_events WHERE meeting_id=?1 AND type='audio_removed')",[id])?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn delete_meeting_audio(
+    app: tauri::AppHandle,
+    meeting_id: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+        let cache = app.path().app_cache_dir()?;
+        app.state::<StorageManager>()
+            .with_exclusive_cleanup(|paths| {
+                let db = Database::open(&paths.data_root)?;
+                ensure_idle(&db, &meeting_id, false)?;
+                clear_mixed_cache(&cache)?;
+                remove_audio(paths, &db, &meeting_id)?;
+                if let Err(error) = crate::snapshots::publish_pending(&db, paths) {
+                    tracing::warn!(%error,"Audio deletion snapshot will be retried");
+                }
+                Ok(())
+            })?;
+        use tauri::Emitter;
+        let _ = app.emit("recording-audio-removed", ());
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))
+}
+
 fn retention_days(db: &Database) -> Result<u32> {
     use rusqlite::OptionalExtension;
     let days = db
@@ -384,6 +463,45 @@ mod tests {
             INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test','');
             INSERT INTO segments(meeting_id,version_id,source,start_ms,end_ms,text) VALUES ('m',1,'system',0,500,'hello');")?;
         Ok((root, paths, db))
+    }
+
+    #[test]
+    fn audio_only_cleanup_preserves_transcript_and_non_audio_metadata() -> Result<()> {
+        let (root, paths, db) = fixture()?;
+        db.connection.execute(
+            "UPDATE meetings SET deleted_at_ms=NULL,active_version_id=1 WHERE id='m'",
+            [],
+        )?;
+        let directory = paths.recordings.join("m");
+        fs::create_dir(&directory)?;
+        for name in [
+            "system-m.wav",
+            "system-m-native-part-0001.wav",
+            "native_inventory.json",
+            "capture-events.jsonl",
+        ] {
+            fs::write(directory.join(name), b"fixture")?;
+        }
+        remove_audio(&paths, &db, "m")?;
+        remove_audio(&paths, &db, "m")?;
+        assert!(directory.join("capture-events.jsonl").is_file());
+        assert!(!directory.join("system-m-native-part-0001.wav").exists());
+        assert!(!directory.join("native_inventory.json").exists());
+        assert_eq!(
+            db.get_meeting_transcript("m", None)?.segments[0].text,
+            "hello"
+        );
+        assert_eq!(
+            db.connection.query_row(
+                "SELECT COUNT(*) FROM capture_events WHERE type='audio_removed'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )?,
+            1
+        );
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import { useEffect } from "react";
 import {
   subscribeToDeviceNotice,
@@ -34,6 +35,7 @@ export function useRecorderEvents() {
 
   useEffect(() => {
     const listeners = [
+      listenWhileMounted(() => listen("recording-audio-removed", actions.refreshMeetings)),
       listenWhileMounted(
         () => subscribeToRecordingFailure(() => actions.reportRecordingStopped(FAILURE_MESSAGE)),
         () => actions.setError(MONITOR_STATUS_ERROR),

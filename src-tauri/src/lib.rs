@@ -179,6 +179,7 @@ pub fn run() {
             cleanup::permanently_delete_meeting,
             cleanup::get_trash_retention,
             cleanup::set_trash_retention,
+            cleanup::delete_meeting_audio,
             meeting_jobs,
             commands::processing_queue,
             commands::automatic_model_blocked_count,
