@@ -1,3 +1,4 @@
+import VersionHistory, { versionLabel } from "./VersionHistory";
 import ExportOptions from "../ExportOptions";
 import { useTranscriptView } from "../hooks/useTranscriptView";
 import { useAppContext, useMeetingsState, useRecordingState, useTranscriptState } from "../state/AppStoresContext";
@@ -50,7 +51,7 @@ export default function TranscriptHeader() {
             >
               {displayedVersions.map((v) => (
                 <option key={v.id} value={v.id}>
-                  [{v.kind}] {v.model_name ?? "unknown"}
+                  {versionLabel(v)}
                   {v.detected_speakers ? ` · ${v.detected_speakers} spk` : ""}
                   {` · ${v.segment_count} segs`}
                 </option>
@@ -83,6 +84,8 @@ export default function TranscriptHeader() {
           </button>
         )}
 
+        {!isRecording && detail && detail.meeting_id === selectedMeetingId && activeVersion &&
+          <VersionHistory key={activeVersion.id} detail={detail} />}
         {!isRecording && showTranscript && activeVersion && <>
           <button className="orca-btn orca-btn-sm" type="button" disabled={segmentSaving || !history?.undo.length}
             onClick={() => void actions.undoSegment()}>Undo edit</button>

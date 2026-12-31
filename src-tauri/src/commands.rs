@@ -630,6 +630,40 @@ pub(crate) async fn save_transcript_exports(
 }
 
 #[tauri::command]
+pub(crate) fn save_edit_version(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    version_id: i64,
+    label: String,
+) -> Result<i64, CommandError> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.save_edit_version(
+            &meeting_id,
+            version_id,
+            &label,
+        )
+    })()
+    .map_err(|e| CommandError::from_error(ErrorCode::Storage, "save_edit_version", e))
+}
+
+#[tauri::command]
+pub(crate) fn delete_previous_transcript_version(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    version_id: i64,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?
+            .delete_previous_transcript_version(&meeting_id, version_id)
+    })()
+    .map_err(|e| {
+        CommandError::from_error(ErrorCode::Storage, "delete_previous_transcript_version", e)
+    })
+}
+
+#[tauri::command]
 pub(crate) fn edit_transcript_batch(
     storage: tauri::State<'_, StorageManager>,
     meeting_id: String,

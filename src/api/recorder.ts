@@ -321,6 +321,16 @@ export async function revertTranscript(meetingId: string, versionId: number): Pr
   catch (error) { return rethrow(error); }
 }
 
+export async function saveEditVersion(meetingId: string, versionId: number, label: string): Promise<number> {
+  try { return await invoke<number>("save_edit_version", { meetingId, versionId, label }); }
+  catch (error) { return rethrow(error); }
+}
+
+export async function deletePreviousTranscriptVersion(meetingId: string, versionId: number): Promise<void> {
+  try { await invoke("delete_previous_transcript_version", { meetingId, versionId }); }
+  catch (error) { return rethrow(error); }
+}
+
 export async function editTranscriptBatch(meetingId: string, versionId: number, changes: [number, string | null][]): Promise<void> {
   try { await invoke("edit_transcript_batch", { meetingId, versionId, changes }); }
   catch (error) { return rethrow(error); }

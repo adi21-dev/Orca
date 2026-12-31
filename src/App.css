@@ -1191,3 +1191,6 @@ input:focus-visible {
 .is-flow .orca-segment-text::after { content:" "; }
 .is-flow .orca-avatar, .is-flow [data-continuation] .orca-segment-meta { display:none; }
 .is-flow .orca-segment-meta { margin-top:12px; }
+
+.orca-version-comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; max-height: 24rem; overflow: auto; }
+.orca-version-comparison section { overflow-wrap: anywhere; }

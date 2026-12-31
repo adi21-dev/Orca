@@ -794,6 +794,50 @@ impl Database {
         Ok(self.connection.last_insert_rowid())
     }
 
+    pub(crate) fn save_edit_version(&self, meeting: &str, source: i64, label: &str) -> Result<i64> {
+        let label = label.trim();
+        anyhow::ensure!(
+            !label.is_empty() && label.chars().count() <= 100,
+            "Enter a version name of up to 100 characters"
+        );
+        let tx = self.connection.unchecked_transaction()?;
+        let added = tx.execute(
+            "INSERT INTO transcript_versions(meeting_id, created_at_ms, reason, snapshot, kind, model_id, model_name, diarization_model_id, requested_speakers, detected_speakers, settings_json)
+             SELECT v.meeting_id, ?3, ?4, v.snapshot, 'edit', v.model_id, v.model_name, v.diarization_model_id, v.requested_speakers, v.detected_speakers, v.settings_json
+             FROM transcript_versions v JOIN meetings m ON m.id=v.meeting_id
+             WHERE v.meeting_id=?1 AND v.id=?2 AND m.deleted_at_ms IS NULL AND m.status!='recording'",
+            params![meeting, source, current_time_ms()?, label],
+        )?;
+        anyhow::ensure!(added == 1, "Transcript version unavailable");
+        let id = tx.last_insert_rowid();
+        tx.execute("INSERT INTO segments(meeting_id, version_id, source, speaker_id, speaker_label, start_ms, end_ms, text, original_text, confidence, is_edited, words_json)
+                    SELECT meeting_id, ?3, source, speaker_id, speaker_label, start_ms, end_ms, text, original_text, confidence, is_edited, words_json
+                    FROM segments WHERE meeting_id=?1 AND version_id=?2 ORDER BY id", params![meeting, source, id])?;
+        tx.execute(
+            "UPDATE meetings SET active_version_id=?2 WHERE id=?1",
+            params![meeting, id],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub(crate) fn delete_previous_transcript_version(
+        &self,
+        meeting: &str,
+        version: i64,
+    ) -> Result<()> {
+        let removed = self.connection.execute(
+            "DELETE FROM transcript_versions WHERE meeting_id=?1 AND id=?2
+             AND EXISTS(SELECT 1 FROM meetings WHERE id=?1 AND active_version_id<>?2 AND deleted_at_ms IS NULL AND status!='recording')",
+            params![meeting, version],
+        )?;
+        anyhow::ensure!(
+            removed == 1,
+            "Only an inactive transcript version can be deleted"
+        );
+        Ok(())
+    }
+
     pub(crate) fn insert_segment(
         &self,
         meeting_id: &str,
@@ -3466,6 +3510,33 @@ mod tests {
             )
             .expect("read");
         assert_eq!(name, "Alice");
+    }
+
+    #[test]
+    fn edit_snapshot_is_independent_and_active_version_cannot_be_deleted() {
+        let db = Database::in_memory().unwrap();
+        db.connection.execute_batch("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0);
+            INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test','');
+            INSERT INTO segments(id,meeting_id,version_id,start_ms,end_ms,text,original_text,is_edited) VALUES (1,'m',1,0,1,'edited','original',1);").unwrap();
+        let saved = db.save_edit_version("m", 1, "Review").unwrap();
+        assert!(db.delete_previous_transcript_version("m", saved).is_err());
+        db.revert_transcript("m", saved).unwrap();
+        assert_eq!(
+            db.get_meeting_transcript("m", Some(1)).unwrap().segments[0].text,
+            "edited"
+        );
+        assert_eq!(
+            db.get_meeting_transcript("m", Some(saved))
+                .unwrap()
+                .segments[0]
+                .text,
+            "original"
+        );
+        db.delete_previous_transcript_version("m", 1).unwrap();
+        assert_eq!(
+            db.get_meeting_transcript("m", None).unwrap().versions.len(),
+            1
+        );
     }
 
     #[test]
