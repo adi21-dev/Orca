@@ -1,5 +1,5 @@
 use crate::models::ModelInfoDto;
-use crate::storage::validate_model_path;
+use crate::storage::{Database, validate_model_path};
 use crate::storage_settings::StorageManager;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -264,6 +264,36 @@ pub(crate) fn import_model(app: &tauri::AppHandle, source: &Path) -> Result<()> 
         }
     }
     result
+}
+
+/// Deletes a model file from the models folder. Refuses while a recording or a job that
+/// uses the model is active, and clears default roles that point at it.
+pub(crate) fn delete_model(app: &tauri::AppHandle, model_id: &str) -> Result<()> {
+    let storage = app.state::<StorageManager>();
+    let _lease = storage.begin_recording()?;
+    let paths = storage.paths()?;
+    let database = Database::open(&paths.data_root)?;
+    anyhow::ensure!(
+        !database.has_active_recording()?,
+        "Stop the active recording before deleting a model"
+    );
+    let resolved = resolve_model_by_id(app, model_id)?;
+    anyhow::ensure!(
+        !database.model_referenced_by_active_jobs(model_id)?,
+        "Model is used by a queued or running job"
+    );
+    let models_dir = paths
+        .models
+        .canonicalize()
+        .context("models folder unavailable")?;
+    let target = resolved.path.canonicalize()?;
+    anyhow::ensure!(
+        target.parent() == Some(models_dir.as_path()) && is_model_file_name(&target),
+        "model is outside the models folder"
+    );
+    fs::remove_file(&target)?;
+    database.clear_default_models_for(model_id)?;
+    Ok(())
 }
 
 pub(crate) fn is_model_file_name(path: &Path) -> bool {

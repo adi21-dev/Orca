@@ -32,3 +32,15 @@ it("preserves original, edited text and word timings in JSON without local audio
   expect(document.notes).toBe("Follow up");
   expect(result.content).not.toContain("C:/private");
 });
+
+it("includes the speaker list and honours original wording in JSON", () => {
+  const speakerMeeting = { ...meeting, speakers: ["Alex", "Sam"] } as MeetingSummaryDto;
+  const document = JSON.parse(buildMeetingExport("json", speakerMeeting, detail,
+    { ...defaultExportOptions, original: true }).content);
+  expect(document.speakers).toEqual(["Alex", "Sam"]);
+  expect(document.segments[0]).toMatchObject({ text: "Original", edited_text: "Edited", speaker: "Alex" });
+  const hidden = JSON.parse(buildMeetingExport("json", speakerMeeting, detail,
+    { ...defaultExportOptions, speakers: false }).content);
+  expect(hidden.speakers).toBeUndefined();
+  expect(hidden.segments[0].speaker).toBeUndefined();
+});

@@ -95,18 +95,22 @@ export function buildMeetingExport(
       active_version_id: detail.active_version_id,
       version: detail.selected_version,
       versions: detail.versions,
+      ...(options.speakers && { speakers: meeting.speakers }),
       ...(options.metadata && { meeting: metadata, audio_sources: audioSources }),
       ...(options.notes && { notes: extras.notes ?? "" }),
       ...(options.markers && { markers: extras.markers ?? [] }),
-      segments: segments.map((line, i) => ({
-        id: line.id, text: line.text, original_text: line.original_text ?? line.text,
-        edited_text: detail.segments[i].text, is_edited: line.is_edited,
+      segments: detail.segments.map((raw) => ({
+        id: raw.id,
+        text: options.original ? raw.original_text ?? raw.text : raw.text,
+        original_text: raw.original_text ?? raw.text,
+        edited_text: raw.text,
+        is_edited: raw.is_edited,
         ...(options.timestamps && {
-          start_ms: line.start_ms, end_ms: line.end_ms,
-          words: decodeWordTimings(line.words_json),
+          start_ms: raw.start_ms, end_ms: raw.end_ms,
+          words: decodeWordTimings(raw.words_json),
         }),
-        ...(options.sources && { source: line.source }),
-        ...(options.speakers && { speaker: line.speaker }),
+        ...(options.sources && { source: raw.source }),
+        ...(options.speakers && { speaker: raw.speaker }),
       })),
     };
     return { content: JSON.stringify(content, null, 2), extension: "json", mimeType: "application/json" };

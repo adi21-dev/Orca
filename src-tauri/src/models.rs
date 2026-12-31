@@ -168,6 +168,15 @@ pub(crate) struct RecordingSourceDetails {
     pub codec: String,
     pub size_bytes: i64,
     pub status: String,
+    pub sample_rate: i64,
+    pub channels: i64,
+    pub original_size_bytes: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RecordingFileEntry {
+    pub name: String,
+    pub size_bytes: u64,
 }
 
 pub(crate) type ParticipantSpeaker = (i64, String, String);

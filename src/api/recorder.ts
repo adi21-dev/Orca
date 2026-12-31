@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { CommandError } from "./bindings/BackendError";
+import type { AppDiagnosticsDto } from "./bindings/AppDiagnosticsDto";
 import type { AudioDevice } from "./bindings/AudioDevice";
 import type { DiarizeRequestDto } from "./bindings/DiarizeRequestDto";
 import type { MeetingSummaryDto } from "./bindings/MeetingSummaryDto";
@@ -138,6 +139,17 @@ const requireDeviceId = (id: string, name: string): string => {
   return id;
 };
 
+export async function getAppDiagnostics(): Promise<AppDiagnosticsDto> {
+  try {
+    const result: unknown = await invoke("get_app_diagnostics");
+    return result as AppDiagnosticsDto;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function openAppFolder(folder: "logs" | "data"): Promise<void> {
+  try { await invoke("open_app_folder", { folder }); } catch (error) { return rethrow(error); }
+}
+
 export async function getAudioDevices(): Promise<AudioDevices> {
   try {
     const result: unknown = await invoke("get_audio_devices");
@@ -168,6 +180,35 @@ export async function listMeetingMarkers(meetingId: string): Promise<MeetingMark
     if (!Array.isArray(result) || !result.every((item) => Array.isArray(item) && item.length === 3 && Number.isSafeInteger(item[0]) && Number.isSafeInteger(item[1]) && item[1] >= 0 && typeof item[2] === "string")) throw new Error("Invalid marker response.");
     return result as MeetingMarker[];
   } catch (error) { return rethrow(error); }
+}
+
+export async function addMeetingMarker(meetingId: string, timeMs: number, note: string): Promise<void> {
+  try { await invoke("add_meeting_marker", { meetingId, timeMs, note }); } catch (error) { return rethrow(error); }
+}
+
+export async function renameMeetingMarker(meetingId: string, markerId: number, note: string): Promise<void> {
+  try { await invoke("rename_meeting_marker", { meetingId, markerId, note }); } catch (error) { return rethrow(error); }
+}
+
+export async function deleteMeetingMarker(meetingId: string, markerId: number): Promise<void> {
+  try { await invoke("delete_meeting_marker", { meetingId, markerId }); } catch (error) { return rethrow(error); }
+}
+
+export interface RecordingFile {
+  name: string;
+  size_bytes: number;
+}
+
+export async function listMeetingFiles(meetingId: string): Promise<RecordingFile[]> {
+  try {
+    const result: unknown = await invoke("list_meeting_files", { meetingId });
+    if (!Array.isArray(result) || !result.every((item) => typeof item?.name === "string" && Number.isSafeInteger(item?.size_bytes) && item.size_bytes >= 0)) throw new Error("Invalid file response.");
+    return result as RecordingFile[];
+  } catch (error) { return rethrow(error); }
+}
+
+export async function openMeetingFolder(meetingId: string): Promise<void> {
+  try { await invoke("open_meeting_folder", { meetingId }); } catch (error) { return rethrow(error); }
 }
 
 export async function startRecording(micId: string, sysId: string): Promise<string> {
@@ -394,6 +435,8 @@ export type DownloadableModel = {
   license: string;
   license_url: string;
   languages: string[];
+  family: string;
+  description: string;
   streaming: boolean;
   max_speakers: number | null;
   size: number;
@@ -536,6 +579,10 @@ export async function listModels(): Promise<ModelInfoDto[]> {
     if (!Array.isArray(result) || !result.every(isModelInfo)) throw new Error("Invalid model list response.");
     return result;
   } catch (error) { return rethrow(error); }
+}
+
+export function deleteModel(modelId: string): Promise<void> {
+  return invoke("delete_model", { modelId });
 }
 
 export async function getMeetingTranscript(

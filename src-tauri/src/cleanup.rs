@@ -575,6 +575,7 @@ pub(crate) fn spawn_retention(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         loop {
             prune_expired(&app);
+            prune_expired_audio(&app);
             std::thread::sleep(std::time::Duration::from_secs(300));
         }
     });
@@ -617,6 +618,148 @@ fn prune_expired(app: &tauri::AppHandle) {
     {
         use tauri::Emitter;
         let _ = app.emit("trash-expired", deleted);
+    }
+}
+
+/// Audio retention is opt-in: a stored `0` or a missing key keeps all audio.
+/// Transcripts and metadata are never removed by this policy.
+const MIN_AUDIO_RETENTION_DAYS: u32 = 1;
+const MAX_AUDIO_RETENTION_DAYS: u32 = 3650;
+
+fn audio_retention_days(db: &Database) -> Result<u32> {
+    use rusqlite::OptionalExtension;
+    let stored = db
+        .connection
+        .query_row(
+            "SELECT value FROM settings WHERE key='audio_retention_days'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(0);
+    };
+    let days = stored.parse::<u32>()?;
+    ensure!(
+        days <= MAX_AUDIO_RETENTION_DAYS,
+        "Invalid stored audio retention period"
+    );
+    Ok(days)
+}
+
+/// Completed meetings older than the cutoff that still have audio. Meetings with an unfinished
+/// or interrupted job are skipped so queued work never loses its source audio.
+fn expired_audio(db: &Database, now: i64, days: u32) -> Result<Vec<String>> {
+    if days == 0 {
+        return Ok(Vec::new());
+    }
+    let cutoff = now.saturating_sub(i64::from(days) * 86_400_000);
+    let mut statement = db.connection.prepare(
+        "SELECT m.id FROM meetings m
+         WHERE m.status='completed' AND m.deleted_at_ms IS NULL AND m.created_at_ms<=?1
+           AND EXISTS(SELECT 1 FROM segments s WHERE s.version_id=m.active_version_id AND s.meeting_id=m.id
+             AND TRIM(s.text)<>'')
+           AND COALESCE((SELECT status FROM jobs WHERE meeting_id=m.id ORDER BY id DESC LIMIT 1),'')<>'failed'
+           AND (EXISTS(SELECT 1 FROM recording_sources r WHERE r.meeting_id=m.id)
+             OR EXISTS(SELECT 1 FROM audio_files a WHERE a.meeting_id=m.id))
+           AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id
+             AND j.status IN ('running','queued','paused','pausing','cancelling','interrupted'))
+         ORDER BY m.created_at_ms,m.id",
+    )?;
+    let rows = statement.query_map([cutoff], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[tauri::command]
+pub(crate) fn get_audio_retention_days(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<u32, String> {
+    (|| -> Result<_> {
+        let _guard = storage.begin_recording()?;
+        audio_retention_days(&Database::open(&storage.paths()?.data_root)?)
+    })()
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub(crate) fn set_audio_retention_days(
+    storage: tauri::State<'_, StorageManager>,
+    days: u32,
+) -> Result<(), String> {
+    (|| -> Result<_> {
+        ensure!(
+            days == 0 || (MIN_AUDIO_RETENTION_DAYS..=MAX_AUDIO_RETENTION_DAYS).contains(&days),
+            "Enter 1 to 3650 days, or turn audio cleanup off"
+        );
+        let _guard = storage.begin_recording()?;
+        let db = Database::open(&storage.paths()?.data_root)?;
+        db.connection.execute(
+            "INSERT INTO settings(key,value) VALUES ('audio_retention_days',?1)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [days.to_string()],
+        )?;
+        Ok(())
+    })()
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// Counts meetings whose audio would be removed right now if `days` were saved.
+#[tauri::command]
+pub(crate) fn preview_audio_retention(
+    storage: tauri::State<'_, StorageManager>,
+    days: u32,
+) -> Result<usize, String> {
+    (|| -> Result<_> {
+        let _guard = storage.begin_recording()?;
+        let db = Database::open(&storage.paths()?.data_root)?;
+        Ok(expired_audio(&db, crate::current_time_ms(), days)?.len())
+    })()
+    .map_err(|e| format!("{e:#}"))
+}
+
+fn prune_expired_audio(app: &tauri::AppHandle) {
+    let result = (|| -> Result<usize> {
+        let storage = app.state::<StorageManager>();
+        {
+            let _guard = storage.begin_recording()?;
+            let db = Database::open(&storage.paths()?.data_root)?;
+            if expired_audio(&db, crate::current_time_ms(), audio_retention_days(&db)?)?.is_empty()
+            {
+                return Ok(0);
+            }
+        }
+        let cache = app.path().app_cache_dir()?;
+        storage.with_exclusive_cleanup(|paths| {
+            let db = Database::open(&paths.data_root)?;
+            let expired = expired_audio(&db, crate::current_time_ms(), audio_retention_days(&db)?)?;
+            if expired.is_empty() {
+                return Ok(0);
+            }
+            clear_mixed_cache(&cache)?;
+            let mut removed = 0;
+            for id in expired {
+                match remove_audio(paths, &db, &id) {
+                    Ok(()) => removed += 1,
+                    Err(error) => {
+                        tracing::warn!(%error, meeting_id=%id, "Audio cleanup will retry later")
+                    }
+                }
+            }
+            if removed > 0
+                && let Err(error) = crate::snapshots::publish_pending(&db, paths)
+            {
+                tracing::warn!(%error, "Audio cleanup snapshot will be retried");
+            }
+            Ok(removed)
+        })
+    })();
+    match result {
+        Ok(removed) if removed > 0 => {
+            use tauri::Emitter;
+            let _ = app.emit("recording-audio-removed", ());
+        }
+        Ok(_) => {}
+        Err(error) => tracing::debug!(%error, "Automatic audio cleanup deferred"),
     }
 }
 
@@ -765,6 +908,44 @@ mod tests {
         assert!(expired_trash(&db, 86_400_001, 0)?.is_empty());
         assert!(expired_trash(&db, 86_400_000, 1)?.is_empty());
         assert_eq!(expired_trash(&db, 86_400_001, 1)?, vec!["m"]);
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn audio_retention_is_opt_in_and_skips_meetings_with_queued_jobs() -> Result<()> {
+        let (root, paths, db) = fixture()?;
+        db.connection.execute(
+            "UPDATE meetings SET deleted_at_ms=NULL,active_version_id=1 WHERE id='m'",
+            [],
+        )?;
+        let dir = paths.recordings.join("m");
+        fs::create_dir(&dir)?;
+        let audio = dir.join("system-m.wav");
+        fs::write(&audio, b"fixture")?;
+        db.connection.execute(
+            "INSERT INTO recording_sources(meeting_id,source,file_path) VALUES('m','system',?1)",
+            [audio.to_string_lossy().as_ref()],
+        )?;
+        let day = 86_400_000_i64;
+        assert!(expired_audio(&db, 10 * day, 0)?.is_empty());
+        assert_eq!(expired_audio(&db, 10 * day, 1)?, vec!["m".to_string()]);
+        db.connection.execute(
+            "INSERT INTO jobs(meeting_id,type,status,progress,attempts,created_at_ms,request_json,has_process_lease,queue_managed)
+             VALUES ('m','diarize','queued',0.0,0,0,'{}',1,1)",
+            [],
+        )?;
+        assert!(expired_audio(&db, 10 * day, 1)?.is_empty());
+        db.connection
+            .execute("DELETE FROM jobs WHERE meeting_id='m'", [])?;
+        remove_audio(&paths, &db, "m")?;
+        assert!(!audio.exists());
+        assert!(expired_audio(&db, 10 * day, 1)?.is_empty());
+        assert_eq!(
+            db.get_meeting_transcript("m", None)?.segments[0].text,
+            "hello"
+        );
         drop(db);
         fs::remove_dir_all(root)?;
         Ok(())

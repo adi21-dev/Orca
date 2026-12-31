@@ -8,8 +8,11 @@ pub fn benchmark_final_cpu(manifest: &std::path::Path) -> anyhow::Result<String>
 }
 mod cleanup;
 mod commands;
+mod diagnostics;
 mod errors;
 mod hotkeys;
+mod library_backup;
+mod logging;
 mod meetings;
 mod model_download;
 mod models;
@@ -24,15 +27,16 @@ mod transcription;
 mod tray;
 
 use commands::{
-    add_meeting_tag, add_recording_marker, cancel_retranscription, check_storage_location,
-    confirm_storage_move_cleanup, edit_transcript_segment, get_audio_devices,
-    get_automatic_transcription, get_default_final_model, get_default_live_model, get_disk_guard,
-    get_meeting_notes, get_meeting_transcript, get_storage_migration_state, get_storage_settings,
-    import_model, list_meeting_markers, list_meeting_tags, list_meetings, list_models,
-    meeting_jobs, merge_transcript_speakers, migrate_storage, pause_recording,
+    add_meeting_marker, add_meeting_tag, add_recording_marker, cancel_retranscription,
+    check_storage_location, confirm_storage_move_cleanup, delete_meeting_marker, delete_model,
+    edit_transcript_segment, get_audio_devices, get_automatic_transcription,
+    get_default_final_model, get_default_live_model, get_disk_guard, get_meeting_notes,
+    get_meeting_transcript, get_storage_migration_state, get_storage_settings, import_model,
+    list_meeting_files, list_meeting_markers, list_meeting_tags, list_meetings, list_models,
+    meeting_jobs, merge_transcript_speakers, migrate_storage, open_meeting_folder, pause_recording,
     reassign_segment_speaker, rebuild_search_index, recording_playback_path, remove_meeting_tag,
-    rename_meeting, rename_transcript_speaker, resume_recording, retry_retranscription,
-    save_meeting_notes, save_storage_settings, search_meeting_content,
+    rename_meeting, rename_meeting_marker, rename_transcript_speaker, resume_recording,
+    retry_retranscription, save_meeting_notes, save_storage_settings, search_meeting_content,
     set_active_transcript_version, set_automatic_transcription, set_default_final_model,
     set_default_live_model, set_disk_guard, start_recording, start_retranscription, stop_recording,
 };
@@ -67,14 +71,13 @@ pub fn run_transcription_worker_if_requested() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = tracing_subscriber::fmt().with_target(true).try_init();
-
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(model_download::Downloads::default())
         .manage(RecorderState::new())
         .manage(RetranscriptionManager::new())
         .setup(|app| {
+            logging::init(app.path().app_log_dir().ok().as_deref());
             if let Err(error) = tray::install(app.handle()) {
                 tracing::warn!(%error, "unable to install tray controls");
             }
@@ -180,10 +183,17 @@ pub fn run() {
             add_recording_marker,
             commands::update_active_recording,
             list_meeting_markers,
+            add_meeting_marker,
+            rename_meeting_marker,
+            delete_meeting_marker,
+            list_meeting_files,
+            open_meeting_folder,
             stop_recording,
             pause_recording,
             resume_recording,
             get_storage_settings,
+            diagnostics::get_app_diagnostics,
+            diagnostics::open_app_folder,
             commands::check_database_integrity,
             commands::get_storage_usage,
             commands::rebuild_meeting_records,
@@ -196,6 +206,11 @@ pub fn run() {
             cleanup::permanently_delete_meeting,
             cleanup::get_trash_retention,
             cleanup::set_trash_retention,
+            cleanup::get_audio_retention_days,
+            cleanup::set_audio_retention_days,
+            cleanup::preview_audio_retention,
+            library_backup::export_library_backup,
+            library_backup::import_library_backup,
             cleanup::delete_meeting_audio,
             cleanup::get_meeting_storage_usage,
             cleanup::check_recording_playback_files,
@@ -232,7 +247,7 @@ pub fn run() {
             save_meeting_notes,
             rename_meeting,
             list_models,
-            import_model,
+            delete_model,            import_model,
             model_download::downloadable_models,
             model_download::download_model,
             model_download::pause_model_download,

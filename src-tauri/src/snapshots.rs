@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, fs::OpenOptions, io::Write, path::Path};
 
 /// Meeting tables that participate in publish and rebuild. Records written
 /// before schema 11 have no `meeting_participants` key.
-const MEETING_TABLES: &[&str] = &[
+pub(crate) const MEETING_TABLES: &[&str] = &[
     "speakers",
     "audio_files",
     "transcript_segments",
@@ -67,13 +67,13 @@ pub(crate) fn outbox_schema() -> String {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Payload {
+pub(crate) struct Payload {
     schema: u32,
-    meeting_id: String,
+    pub(crate) meeting_id: String,
     generation: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native_inventory_sha256: Option<String>,
-    tables: BTreeMap<String, Vec<Map<String, Value>>>,
+    pub(crate) tables: BTreeMap<String, Vec<Map<String, Value>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,7 +92,7 @@ pub(crate) struct RebuildReport {
     pub(crate) inventories: BTreeMap<String, String>,
 }
 
-fn read_record(entry: &std::fs::DirEntry) -> Result<Payload> {
+pub(crate) fn read_record(entry: &std::fs::DirEntry) -> Result<Payload> {
     anyhow::ensure!(
         entry.file_type()?.is_file() && entry.metadata()?.len() <= 100 * 1024 * 1024,
         "record is not a regular file or exceeds the size limit"
@@ -136,7 +136,11 @@ fn sql_value(value: &Value) -> Result<rusqlite::types::Value> {
     })
 }
 
-fn insert_record(connection: &Connection, table: &str, row: &Map<String, Value>) -> Result<()> {
+pub(crate) fn insert_record(
+    connection: &Connection,
+    table: &str,
+    row: &Map<String, Value>,
+) -> Result<()> {
     let mut stmt = connection.prepare(&format!("PRAGMA table_info({table})"))?;
     let columns = stmt
         .query_map([], |row| row.get::<_, String>(1))?
@@ -171,7 +175,7 @@ fn insert_record(connection: &Connection, table: &str, row: &Map<String, Value>)
     Ok(())
 }
 
-fn restore_path(
+pub(crate) fn restore_path(
     value: &str,
     paths: &crate::storage_settings::StoragePaths,
 ) -> Result<std::path::PathBuf> {

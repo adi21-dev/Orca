@@ -8,9 +8,15 @@ import * as recorder from "./api/recorder";
 
 vi.mock("./api/recorder", () => ({
   updateActiveRecording: vi.fn().mockResolvedValue(undefined),
+  getAppDiagnostics: vi.fn().mockResolvedValue({
+    app_version: "0.0.0", os: "windows", arch: "x86_64",
+    data_folder: "~\\Orca", log_folder: "~\\Orca\\logs", log_file_bytes: 0,
+  }),
+  openAppFolder: vi.fn().mockResolvedValue(undefined),
   getAudioDevices: vi.fn(),
   addRecordingMarker: vi.fn().mockResolvedValue(undefined),
   listMeetingMarkers: vi.fn().mockResolvedValue([]),
+  listMeetingFiles: vi.fn().mockResolvedValue([]),
   startRecording: vi.fn(),
   stopRecording: vi.fn(),
   pauseRecording: vi.fn(),
@@ -271,6 +277,8 @@ describe("App", () => {
         license: "MIT",
         license_url: "https://example.com/license",
         languages: ["en"],
+        family: "whisper",
+        description: "Fast English transcription",
         streaming: false,
         max_speakers: null,
         size: 58_000_000,

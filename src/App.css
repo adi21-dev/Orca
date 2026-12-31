@@ -122,7 +122,7 @@ details[open] > summary { margin-bottom: 10px; color: var(--accent); }
 .orca-filter-grid input:not([type=checkbox]), .orca-filter-grid select { width: 100%; }
 .orca-organize form, .orca-meeting-tags form { margin-block: 10px; }
 .orca-meetings-list { display: grid; gap: 10px; }
-.orca-meeting-item { padding: 16px 20px; }
+.orca-meeting-item { padding: 16px 20px; content-visibility: auto; contain-intrinsic-size: auto 96px; }
 .orca-meeting-item.is-selected { border-color: var(--accent); box-shadow: inset 4px 0 var(--accent); }
 .orca-meeting-title-button, .orca-meeting-hit, .orca-segment-seek { background: none; border: none; text-align: left; padding: 3px; }
 .orca-meeting-title-button { font-size: 1.08rem; margin-right: auto; }
@@ -146,7 +146,7 @@ details[open] > summary { margin-bottom: 10px; color: var(--accent); }
 .orca-card-controls [role=group] { display: flex; flex-wrap: wrap; gap: 3px; }
 .orca-follow { font-size: .9rem; }
 .orca-transcript-body { max-height: 70vh; overflow: auto; padding: 4px; }
-.orca-segment { display: flex; gap: 14px; padding: 20px 10px; border-top: 1px solid var(--line); }
+.orca-segment { display: flex; gap: 14px; padding: 20px 10px; border-top: 1px solid var(--line); content-visibility: auto; contain-intrinsic-size: auto 160px; }
 .orca-segment[aria-current=time] { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }
 .orca-avatar { flex: 0 0 38px; height: 38px; display: grid; place-items: center; border-radius: 50%; font-weight: 700; background: #c5ede4; color: #144e43; }
 .is-sys .orca-avatar { background: #ffe1c6; color: #753916; }
@@ -155,6 +155,11 @@ details[open] > summary { margin-bottom: 10px; color: var(--accent); }
 .orca-segment-text { margin-block: 6px 12px; line-height: 1.75; white-space: pre-wrap; font-size: 1.06rem; }
 .orca-segment button { margin: 2px; }
 .orca-segment-seek { text-decoration: underline; }
+.orca-overlay { position: fixed; inset: 0; display: grid; place-items: center; background: rgb(0 0 0 / 35%); z-index: 50; }
+.orca-overlay > section { max-width: 480px; width: calc(100% - 32px); }
+.orca-overlay dl > div { display: flex; gap: 12px; align-items: baseline; padding: 6px 0; }
+.orca-overlay dt { min-width: 180px; }
+.orca-onboarding { position: fixed; right: 16px; bottom: 16px; max-width: 360px; z-index: 40; }
 .orca-live-preview { padding: 12px; max-height: 7em; overflow: auto; background: var(--bg); }
 
 /* Settings and shared feedback */
@@ -178,7 +183,7 @@ details[open] > summary { margin-bottom: 10px; color: var(--accent); }
 .orca-find .orca-input { width: min(100%, 16rem); }
 .orca-segment-text mark[aria-current] { background: var(--accent); color: var(--text-on-accent); }
 .orca-transcript-body.is-flow { display:block; line-height:1.7; }
-.is-flow .orca-segment { display:inline; background:transparent; padding:0; border:0; }
+.is-flow .orca-segment { display:inline; background:transparent; padding:0; border:0; content-visibility: visible; }
 .is-flow .orca-segment-content, .is-flow .orca-segment-text { display:inline; }
 .is-flow .orca-segment-text::after { content:" "; }
 .is-flow .orca-avatar, .is-flow [data-continuation] .orca-segment-meta { display:none; }

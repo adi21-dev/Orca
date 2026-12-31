@@ -1,4 +1,6 @@
 import LibraryView from "./components/LibraryView";
+import KeyboardShortcuts from "./components/KeyboardShortcuts";
+import OnboardingCard from "./components/OnboardingCard";
 import { useEffect, useRef } from "react";
 import RetranscribeModal from "./RetranscribeModal";
 import type { RecordingPlayerHandle } from "./RecordingPlayer";
@@ -11,6 +13,7 @@ import { useRecordingControls } from "./hooks/useRecordingControls";
 import { useSearchHitNavigation } from "./hooks/useSearchHitNavigation";
 import { AppStoresProvider, useAppContext, useMeetingsState, useUiState } from "./state/AppStoresContext";
 import { applyThemePreference, readThemePreference } from "./theme";
+import { applyAppearance, readDensity, readFontSize } from "./preferences";
 
 function AppShell() {
   const { stores, actions } = useAppContext();
@@ -27,6 +30,7 @@ function AppShell() {
 
   useEffect(() => {
     applyThemePreference(readThemePreference());
+    applyAppearance(readDensity(), readFontSize());
   }, []);
 
   useRecorderEvents();
@@ -51,6 +55,9 @@ function AppShell() {
         {activeView === "settings" && <SettingsView />}
         <div hidden={activeView !== "studio"}><StudioView playerRef={playerRef} /></div>
       </main>
+
+      <OnboardingCard />
+      <KeyboardShortcuts />
 
       {selectedMeetingId && (
         <RetranscribeModal

@@ -18,13 +18,13 @@ import {
   startDiarization,
   startRecording,
   stopRecording,
-  type AudioDevice,
   type RetranscriptionProgressDto,
   type SearchHitDto,
 } from "../api/recorder";
 import { buildMeetingExport, defaultExportOptions, downloadExport, downloadTranscript, type ExportFormat } from "../transcriptExport";
 import type { AppStores, TranscriptTab } from "./stores";
 import { deriveTranscriptView, findSelectedMeeting } from "./transcriptView";
+import { readDefaultDevice, resolveDeviceSelection } from "../preferences";
 
 type SignalWarning = "system_quiet" | "microphone_high" | "system_high";
 
@@ -49,10 +49,6 @@ export function isSeekableHit(hit: SearchHitDto | undefined): hit is SearchHitDt
   );
 }
 
-function defaultDeviceId(devices: AudioDevice[]): string {
-  return devices.find((d) => d.is_default)?.id || devices[0].id;
-}
-
 export function signalWarningMessage(warning: SignalWarning): string {
   return SIGNAL_WARNING_MESSAGES[warning];
 }
@@ -72,8 +68,8 @@ export function createActions({ recording, meetings, transcript, ui }: AppStores
         recording.setState({
           micDevices: mics,
           sysDevices: systems,
-          selectedMic: mics.length > 0 ? defaultDeviceId(mics) : current.selectedMic,
-          selectedSys: systems.length > 0 ? defaultDeviceId(systems) : current.selectedSys,
+          selectedMic: resolveDeviceSelection(mics, readDefaultDevice("mic")) ?? current.selectedMic,
+          selectedSys: resolveDeviceSelection(systems, readDefaultDevice("system")) ?? current.selectedSys,
         });
       })
       .catch((err) => recording.setState({ deviceError: `Failed to load devices: ${String(err)}` }))

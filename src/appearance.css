@@ -1,0 +1,12 @@
+:root[data-font-size="large"] {
+  font-size: 112.5%;
+}
+
+:root[data-density="compact"] .preferences section,
+:root[data-density="compact"] .preferences label {
+  margin-block: 0.25rem;
+}
+
+:root[data-density="compact"] .orca-btn {
+  padding-block: 0.2rem;
+}

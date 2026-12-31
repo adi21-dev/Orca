@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { getDefaultLiveModel, setDefaultLiveModel, importModel, listModels, getDefaultFinalModel, setDefaultFinalModel, getDefaultVadModel, setDefaultVadModel, getDefaultDiarizationModel, setDefaultDiarizationModel, type ModelInfoDto } from "./api/recorder";
+import { getDefaultLiveModel, setDefaultLiveModel, importModel, listModels, deleteModel, getDefaultFinalModel, setDefaultFinalModel, getDefaultVadModel, setDefaultVadModel, getDefaultDiarizationModel, setDefaultDiarizationModel, type ModelInfoDto } from "./api/recorder";
 import { downloadModel, listDownloadableModels, pauseModelDownload, subscribeToModelDownloads, type DownloadableModel } from "./api/recorder";
 
 export default function InstalledModels() {
@@ -57,6 +57,19 @@ export default function InstalledModels() {
       setRevision((value) => value + 1);
     } catch (cause) { setError(`Unable to import model: ${String(cause)}`); }
     finally { setImporting(false); }
+  }
+
+  async function handleDelete(model: ModelInfoDto) {
+    if (!window.confirm(`Delete ${model.name}? This removes the model file from the models folder.`)) return;
+    setError(null);
+    setMessage(null);
+    try {
+      await deleteModel(model.id);
+      setMessage(`${model.name} was deleted.`);
+      setRevision((value) => value + 1);
+    } catch (cause) {
+      setError(`Unable to delete ${model.name}. ${String(cause)}`);
+    }
   }
 
   async function handleDownload(model: DownloadableModel) {
@@ -136,6 +149,8 @@ export default function InstalledModels() {
       <ul>
         {catalog.map(model => <li key={model.id}>
           <strong>{model.name}</strong> · {model.role === "vad" ? "Speech detection" : model.role === "diarization" ? "Speaker diarization" : "Transcription"} · {(model.size / (1024 * 1024)).toFixed(1)} MB · {model.license}
+          <div>{model.description} Family: {model.family}. Languages: {model.languages.join(", ") || "Not applicable"}{model.max_speakers ? ` · Up to ${model.max_speakers} speakers` : ""}{model.streaming ? " · Streaming" : ""}.</div>
+          <div>License: <a href={model.license_url} target="_blank" rel="noreferrer">{model.license}</a></div>
           {models?.some(installed => installed.file_name === model.file_name) ? <span> · Installed</span>
             : download?.id === model.id ? <>
               <progress aria-label={`Downloading ${model.name}`} value={download.downloaded} max={model.size} />
@@ -154,6 +169,7 @@ export default function InstalledModels() {
           <strong>{model.name}</strong> <span>(Local)</span>
           <div>{model.file_name} · {(model.size_bytes / (1024 * 1024)).toFixed(1)} MB</div>
           <div>Detected role: {model.roles.join(", ") || "Unknown"}{model.max_speakers ? ` · Up to ${model.max_speakers} speakers` : ""}</div>
+          <button type="button" className="orca-btn orca-btn-sm" onClick={() => void handleDelete(model)}>Delete {model.name}</button>
         </li>)}
       </ul>
     )}

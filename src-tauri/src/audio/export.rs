@@ -1,3 +1,4 @@
+use crate::audio::codec::compress_wav_to_flac;
 use crate::storage::Database;
 use crate::storage_settings::StorageManager;
 use crate::transcription::audio_inputs::AudioInputs;
@@ -14,6 +15,7 @@ pub(crate) async fn export_meeting_audio(
     app: tauri::AppHandle,
     meeting_id: String,
     mixed: bool,
+    flac: bool,
 ) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let Some(folder) = app
@@ -24,7 +26,7 @@ pub(crate) async fn export_meeting_audio(
         else {
             return Ok(None);
         };
-        run(&app, &meeting_id, mixed, &folder.into_path()?)
+        run(&app, &meeting_id, mixed, flac, &folder.into_path()?)
             .map(|path| Some(path.to_string_lossy().into_owned()))
     })
     .await
@@ -32,7 +34,13 @@ pub(crate) async fn export_meeting_audio(
     .map_err(|error: anyhow::Error| format!("Unable to export audio: {error:#}"))
 }
 
-fn run(app: &tauri::AppHandle, meeting_id: &str, mixed: bool, folder: &Path) -> Result<PathBuf> {
+fn run(
+    app: &tauri::AppHandle,
+    meeting_id: &str,
+    mixed: bool,
+    flac: bool,
+    folder: &Path,
+) -> Result<PathBuf> {
     let storage = app.state::<StorageManager>();
     let _guard = storage.begin_recording()?;
     let paths = storage.paths()?;
@@ -47,10 +55,11 @@ fn run(app: &tauri::AppHandle, meeting_id: &str, mixed: bool, folder: &Path) -> 
         "Choose a folder outside recordings storage"
     );
     fs::create_dir(&output)?;
-    let result = if mixed {
-        mix(&inputs, &output)
-    } else {
-        copy_originals(&inputs, &output)
+    let result = match (mixed, flac) {
+        (true, true) => mix(&inputs, &output).and_then(|()| encode_mixed_flac(&output)),
+        (true, false) => mix(&inputs, &output),
+        (false, true) => flac_sources(&inputs, &output),
+        (false, false) => copy_originals(&inputs, &output),
     };
     if let Err(error) = result {
         // This directory was created exclusively for this export.
@@ -186,6 +195,38 @@ fn copy_originals(inputs: &AudioInputs, output: &Path) -> Result<()> {
     Ok(())
 }
 
+fn flac_sources(inputs: &AudioInputs, output: &Path) -> Result<()> {
+    let mut count = 0;
+    for (source, path) in inputs.native_files() {
+        let stem = path.file_stem().context("Missing original filename")?;
+        let dest = output.join(format!("{}-{}.flac", source, stem.to_string_lossy()));
+        compress_wav_to_flac(path, &dest)?;
+        count += 1;
+    }
+    for (source, path) in inputs.playback_inputs() {
+        let dest = output.join(format!("{source}-saved.flac"));
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
+        {
+            fs::copy(&path, &dest)?;
+        } else {
+            compress_wav_to_flac(&path, &dest)?;
+        }
+        count += 1;
+    }
+    ensure!(count > 0, "No audio sources are available");
+    Ok(())
+}
+
+fn encode_mixed_flac(output: &Path) -> Result<()> {
+    let wav = output.join("mixed.wav");
+    compress_wav_to_flac(&wav, &output.join("mixed.flac"))?;
+    fs::remove_file(&wav)?;
+    Ok(())
+}
+
 fn mix(inputs: &AudioInputs, output: &Path) -> Result<()> {
     let mut mic = inputs.prepare("microphone", output, || Ok(()))?;
     let mut system = inputs.prepare("system", output, || Ok(()))?;
@@ -277,6 +318,53 @@ mod tests {
         assert_eq!(samples[100], 0);
         assert!((samples[20_000] - 16_384).abs() <= 1);
         drop(wav);
+        for directory in [&output, &meeting] {
+            for entry in fs::read_dir(directory)? {
+                fs::remove_file(entry?.path())?;
+            }
+            fs::remove_dir(directory)?;
+        }
+        fs::remove_dir(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn flac_export_encodes_sources_and_leaves_originals_untouched() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("orca-audio-{}", uuid::Uuid::new_v4().simple()));
+        let meeting = root.join("m");
+        fs::create_dir_all(&meeting)?;
+        let output = root.join("out");
+        fs::create_dir(&output)?;
+        let path = meeting.join("microphone.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for index in 0..16_000i32 {
+            writer.write_sample(((index % 200) - 100) as i16 * 100)?;
+        }
+        writer.finalize()?;
+        let original = fs::read(&path)?;
+        let sources = HashMap::from([("microphone".to_string(), path.clone())]);
+        let inputs = AudioInputs::discover(&root, "m", &sources)?;
+
+        flac_sources(&inputs, &output)?;
+        mix(&inputs, &output).and_then(|()| encode_mixed_flac(&output))?;
+
+        assert_eq!(fs::read(&path)?, original);
+        for flac in [
+            output.join("microphone-saved.flac"),
+            output.join("mixed.flac"),
+        ] {
+            assert_eq!(&fs::read(flac)?[..4], b"fLaC");
+        }
+        assert!(!output.join("mixed.wav").exists());
         for directory in [&output, &meeting] {
             for entry in fs::read_dir(directory)? {
                 fs::remove_file(entry?.path())?;

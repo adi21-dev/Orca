@@ -3,6 +3,8 @@ import { useCallback, useState, type RefObject } from "react";
 import LivePreview from "./LivePreview";
 import LiveCopy from "../LiveCopy";
 import RecordingDetails from "../RecordingDetails";
+import RecordingTabs from "../RecordingTabs";
+import MeetingFiles from "../MeetingFiles";
 import MeetingParticipants from "../MeetingParticipants";
 import MeetingMarkers from "../MeetingMarkers";
 import type { RecordingPlayerHandle } from "../RecordingPlayer";
@@ -50,6 +52,15 @@ export default function StudioView({ playerRef }: StudioViewProps) {
 
   const idle = !selectedMeeting && !isRecording && !lines.length;
   const isSavedMeeting = selectedMeeting !== null && !isRecording;
+  const transcriptWorkspace = (
+    <section className="orca-card" aria-label="Transcript workspace">
+      <TranscriptHeader />
+      {isRecording && <LiveCopy lines={lines} drafts={liveDrafts.drafts} />}
+      {isSavedMeeting && showTranscript && <label className="orca-follow"><input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} /> Follow playback</label>}
+      <TranscriptList key={selectedMeetingId ?? "live"} onSeek={seek} activeId={active} />
+      {isRecording && <LivePreview />}
+    </section>
+  );
 
   return (
     <>
@@ -78,28 +89,27 @@ export default function StudioView({ playerRef }: StudioViewProps) {
       {visible && isSavedMeeting && <RecordingPlayer key={`player-${selectedMeeting.meeting_id}`} meeting={selectedMeeting} playerRef={playerRef} onPosition={onPosition} segments={detail?.meeting_id === selectedMeetingId ? detail?.segments : undefined}
         profiles={detail?.meeting_id === selectedMeetingId ? detail?.speaker_profiles : undefined}
         searchHit={waveformSearchHit?.meeting_id === selectedMeetingId ? waveformSearchHit : null} />}
-      {isSavedMeeting && <details className="inspector" key={selectedMeeting.meeting_id}>
-        <summary>Notes, speakers &amp; meeting details</summary>
-        <MeetingTools />
-        <RecordingDetails meeting={selectedMeeting}
-          version={detail?.meeting_id === selectedMeeting.meeting_id ? detail.selected_version : null} />
-        <MeetingParticipants meetingId={selectedMeeting.meeting_id}
-          detail={detail?.meeting_id === selectedMeeting.meeting_id ? detail : null} />
-        <MeetingMarkers meetingId={selectedMeeting.meeting_id}
-          onSeek={(timeMs) => seek(selectedMeeting.microphone_recording ? "microphone" : "system", timeMs)} />
-        {detail && detail.meeting_id === selectedMeetingId && showTranscript && (
-          <SpeakerOverview detail={detail} segments={detail.segments} onSeek={seek}
-            onProfileSaved={() => void actions.loadTranscript(detail.meeting_id, detail.selected_version?.id)} />
-        )}
-      </details>}
+      {isSavedMeeting && <RecordingTabs key={selectedMeeting.meeting_id} panels={{
+        transcript: transcriptWorkspace,
+        notes: <>
+          <MeetingTools />
+          <MeetingMarkers meetingId={selectedMeeting.meeting_id}
+            onSeek={(timeMs) => seek(selectedMeeting.microphone_recording ? "microphone" : "system", timeMs)} />
+        </>,
+        details: <RecordingDetails meeting={selectedMeeting}
+          version={detail?.meeting_id === selectedMeeting.meeting_id ? detail.selected_version : null} />,
+        speakers: <>
+          <MeetingParticipants meetingId={selectedMeeting.meeting_id}
+            detail={detail?.meeting_id === selectedMeeting.meeting_id ? detail : null} />
+          {detail && detail.meeting_id === selectedMeetingId && showTranscript && (
+            <SpeakerOverview detail={detail} segments={detail.segments} onSeek={seek}
+              onProfileSaved={() => void actions.loadTranscript(detail.meeting_id, detail.selected_version?.id)} />
+          )}
+        </>,
+        files: <MeetingFiles meetingId={selectedMeeting.meeting_id} />,
+      }} />}
       {idle && <p className="idle-tip">Choose your inputs above to record a meeting. Open Library to search saved transcripts.</p>}
-      {!idle && <section className="orca-card" aria-label="Transcript workspace">
-        <TranscriptHeader />
-        {isRecording && <LiveCopy lines={lines} drafts={liveDrafts.drafts} />}
-        {isSavedMeeting && showTranscript && <label className="orca-follow"><input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} /> Follow playback</label>}
-        <TranscriptList key={selectedMeetingId ?? "live"} onSeek={seek} activeId={active} />
-        {isRecording && <LivePreview />}
-      </section>}
+      {!isSavedMeeting && !idle && transcriptWorkspace}
     </>
   );
 }

@@ -1,13 +1,15 @@
 import { useState } from "react";
 import { getMeetingNotes, getMeetingTranscript, listMeetingMarkers, saveTranscriptExports, type MeetingSummaryDto, type TranscriptDetailDto } from "./api/recorder";
-import { buildMeetingExport, defaultExportOptions, downloadExport, safeExportName, type ExportFormat } from "./transcriptExport";
+import { readExportDefaults } from "./preferences";
+import { buildMeetingExport, downloadExport, safeExportName, type ExportFormat } from "./transcriptExport";
 
 export default function ExportOptions({ meetings, detail }: {
   meetings: MeetingSummaryDto[];
   detail?: TranscriptDetailDto;
 }) {
-  const [format, setFormat] = useState<ExportFormat>("txt");
-  const [options, setOptions] = useState(defaultExportOptions);
+  const [initialDefaults] = useState(readExportDefaults);
+  const [format, setFormat] = useState<ExportFormat>(initialDefaults.format);
+  const [options, setOptions] = useState(initialDefaults.options);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const subtitles = format === "srt" || format === "vtt";

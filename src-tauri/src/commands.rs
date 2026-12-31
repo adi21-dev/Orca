@@ -69,6 +69,23 @@ mod tests {
         );
         assert_eq!(recording_window_title(false, false, false), "Orca");
     }
+
+    #[test]
+    fn meeting_folder_accepts_only_ids_inside_recordings_root() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("meeting-folder-{}", uuid::Uuid::new_v4()));
+        let recordings = root.join("recordings");
+        std::fs::create_dir_all(recordings.join("abc-1")).expect("meeting folder");
+        std::fs::write(root.join("secret.txt"), b"x").expect("outside file");
+        assert!(super::meeting_folder(&recordings, "abc-1").is_ok());
+        assert!(super::meeting_folder(&recordings, "../").is_err());
+        assert!(super::meeting_folder(&recordings, "..").is_err());
+        assert!(super::meeting_folder(&recordings, "abc/../../").is_err());
+        assert!(super::meeting_folder(&recordings, "").is_err());
+        assert!(super::meeting_folder(&recordings, "missing").is_err());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
 }
 use crate::pipeline::run_pipeline;
 use crate::state::RecorderState;
@@ -397,6 +414,56 @@ pub(crate) fn list_meeting_markers(
 }
 
 #[tauri::command]
+pub(crate) fn add_meeting_marker(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    time_ms: u64,
+    note: String,
+) -> std::result::Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.add_saved_marker(
+            &meeting_id,
+            time_ms,
+            &note,
+        )?;
+        Ok(())
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "add_meeting_marker", error))
+}
+
+#[tauri::command]
+pub(crate) fn rename_meeting_marker(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    marker_id: i64,
+    note: String,
+) -> std::result::Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.rename_saved_marker(
+            &meeting_id,
+            marker_id,
+            &note,
+        )
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "rename_meeting_marker", error))
+}
+
+#[tauri::command]
+pub(crate) fn delete_meeting_marker(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    marker_id: i64,
+) -> std::result::Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.delete_saved_marker(&meeting_id, marker_id)
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "delete_meeting_marker", error))
+}
+
+#[tauri::command]
 pub(crate) async fn list_meetings(
     storage: tauri::State<'_, StorageManager>,
 ) -> std::result::Result<Vec<MeetingSummaryDto>, CommandError> {
@@ -641,6 +708,88 @@ pub(crate) fn recording_playback_path(
         Ok(path.to_string_lossy().into_owned())
     })()
     .map_err(|error| CommandError::from_error(ErrorCode::Storage, "recording_playback_path", error))
+}
+
+/// Resolves a meeting's folder under the recordings root. Only UUID-like ids are accepted,
+/// and the canonical path must stay inside the root, so callers never pass raw paths.
+fn meeting_folder(
+    recordings: &std::path::Path,
+    meeting_id: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    anyhow::ensure!(
+        !meeting_id.is_empty()
+            && meeting_id.len() <= 128
+            && meeting_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "Invalid meeting id"
+    );
+    let folder = recordings.join(meeting_id).canonicalize()?;
+    anyhow::ensure!(
+        folder.starts_with(recordings.canonicalize()?) && folder.is_dir(),
+        "Recording folder unavailable"
+    );
+    Ok(folder)
+}
+
+#[tauri::command]
+pub(crate) fn list_meeting_files(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+) -> std::result::Result<Vec<crate::models::RecordingFileEntry>, CommandError> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        let recordings = storage.paths()?.recordings;
+        let folder = meeting_folder(&recordings, &meeting_id)?;
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&folder)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            files.push(crate::models::RecordingFileEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                size_bytes: entry.metadata()?.len(),
+            });
+        }
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(files)
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meeting_files", error))
+}
+
+#[tauri::command]
+pub(crate) fn open_meeting_folder(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+) -> std::result::Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        let folder = meeting_folder(&storage.paths()?.recordings, &meeting_id)?;
+        reveal_folder(&folder)
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "open_meeting_folder", error))
+}
+
+fn reveal_folder(folder: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    let (program, argument) = {
+        // explorer.exe does not accept the `\\?\` verbatim prefix that canonicalize adds.
+        let display = folder.to_string_lossy();
+        (
+            "explorer",
+            display
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&display)
+                .to_string(),
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let (program, argument) = ("open", folder.to_string_lossy().into_owned());
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let (program, argument) = ("xdg-open", folder.to_string_lossy().into_owned());
+    std::process::Command::new(program).arg(argument).spawn()?;
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -1254,6 +1403,15 @@ pub(crate) fn list_models(
 ) -> std::result::Result<Vec<ModelInfoDto>, CommandError> {
     models_catalog::list_models(&app)
         .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_models", error))
+}
+
+#[tauri::command]
+pub(crate) fn delete_model(
+    app: tauri::AppHandle,
+    model_id: String,
+) -> std::result::Result<(), CommandError> {
+    models_catalog::delete_model(&app, &model_id)
+        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "delete_model", error))
 }
 
 #[tauri::command]

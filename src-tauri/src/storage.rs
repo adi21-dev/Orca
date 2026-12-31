@@ -613,7 +613,7 @@ impl Database {
             }),
         )?;
         let mut stmt = self.connection.prepare(
-            "SELECT source,device_name,codec,size_bytes,status FROM recording_sources WHERE meeting_id=?1 ORDER BY source",
+            "SELECT source,device_name,codec,size_bytes,status,sample_rate,channels,original_size_bytes FROM recording_sources WHERE meeting_id=?1 ORDER BY source",
         )?;
         let rows = stmt.query_map([meeting], |r| {
             Ok(crate::models::RecordingSourceDetails {
@@ -622,6 +622,9 @@ impl Database {
                 codec: r.get(2)?,
                 size_bytes: r.get(3)?,
                 status: r.get(4)?,
+                sample_rate: r.get(5)?,
+                channels: r.get(6)?,
+                original_size_bytes: r.get(7)?,
             })
         })?;
         details.sources = rows.collect::<rusqlite::Result<_>>()?;
@@ -1826,6 +1829,47 @@ impl Database {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    /// Marker edits from the saved-recording view; live markers use `add_marker` instead.
+    pub(crate) fn add_saved_marker(
+        &self,
+        meeting_id: &str,
+        time_ms: u64,
+        note: &str,
+    ) -> Result<i64> {
+        anyhow::ensure!(note.chars().count() <= 500, "marker note is too long");
+        let time_ms = i64::try_from(time_ms)?;
+        let changed = self.connection.execute(
+            "INSERT INTO markers(meeting_id,time_ms,note) SELECT id,?2,?3 FROM meetings WHERE id=?1 AND status<>'recording' AND deleted_at_ms IS NULL",
+            params![meeting_id, time_ms, note.trim()],
+        )?;
+        anyhow::ensure!(changed == 1, "recording is unavailable");
+        Ok(self.connection.last_insert_rowid())
+    }
+
+    pub(crate) fn rename_saved_marker(
+        &self,
+        meeting_id: &str,
+        marker_id: i64,
+        note: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(note.chars().count() <= 500, "marker note is too long");
+        let changed = self.connection.execute(
+            "UPDATE markers SET note=?3 WHERE id=?2 AND meeting_id=?1 AND EXISTS(SELECT 1 FROM meetings WHERE id=?1 AND status<>'recording' AND deleted_at_ms IS NULL)",
+            params![meeting_id, marker_id, note.trim()],
+        )?;
+        anyhow::ensure!(changed == 1, "marker not found");
+        Ok(())
+    }
+
+    pub(crate) fn delete_saved_marker(&self, meeting_id: &str, marker_id: i64) -> Result<()> {
+        let changed = self.connection.execute(
+            "DELETE FROM markers WHERE id=?2 AND meeting_id=?1 AND EXISTS(SELECT 1 FROM meetings WHERE id=?1 AND status<>'recording' AND deleted_at_ms IS NULL)",
+            params![meeting_id, marker_id],
+        )?;
+        anyhow::ensure!(changed == 1, "marker not found");
+        Ok(())
+    }
+
     pub(crate) fn recording_hotkeys(&self) -> Result<[u8; 4]> {
         let value: Option<String> = self
             .connection
@@ -2047,6 +2091,30 @@ impl Database {
             )?;
         }
         Ok(())
+    }
+
+    /// Clears every default role that points at `model_id`. Returns how many were cleared.
+    pub(crate) fn clear_default_models_for(&self, model_id: &str) -> Result<usize> {
+        Ok(self.connection.execute(
+            "DELETE FROM settings WHERE value=?1 AND key IN ('default_final_model','default_live_model','default_vad_model','default_diarization_model')",
+            [model_id],
+        )?)
+    }
+
+    /// True when a queued, running, paused or interrupted job still refers to `model_id`
+    /// anywhere in its request, so deleting the file would break that job.
+    pub(crate) fn model_referenced_by_active_jobs(&self, model_id: &str) -> Result<bool> {
+        let mut statement = self.connection.prepare(
+            "SELECT request_json FROM jobs WHERE status IN ('queued','running','pausing','cancelling','paused','interrupted') AND request_json IS NOT NULL",
+        )?;
+        let requests = statement.query_map([], |row| row.get::<_, String>(0))?;
+        for request in requests {
+            let value: serde_json::Value = serde_json::from_str(&request?)?;
+            if json_contains_string(&value, model_id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Automatic jobs identify speakers unless the user turned this off.
@@ -3096,6 +3164,19 @@ pub(crate) fn validate_model_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn json_contains_string(value: &serde_json::Value, needle: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => text == needle,
+        serde_json::Value::Array(items) => {
+            items.iter().any(|item| json_contains_string(item, needle))
+        }
+        serde_json::Value::Object(fields) => fields
+            .values()
+            .any(|field| json_contains_string(field, needle)),
+        _ => false,
+    }
+}
+
 pub(crate) fn has_sufficient_space(available_bytes: u64) -> bool {
     available_bytes >= MIN_FREE_SPACE_BYTES
 }
@@ -3174,6 +3255,67 @@ mod tests {
             recommended
         );
         std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
+    fn deleting_a_model_clears_only_its_defaults_and_detects_active_jobs() {
+        let db = Database::in_memory().expect("database");
+        let meeting = MeetingMetadata {
+            meeting_id: "m".into(),
+            title: "Untitled".into(),
+            start_time_ms: 1,
+            duration_ms: 0,
+            mic_device: "mic".into(),
+            sys_device: "system".into(),
+            status: "completed".into(),
+        };
+        db.upsert_meeting(&meeting).expect("meeting");
+        db.connection
+            .execute_batch(
+                "INSERT INTO settings(key,value) VALUES
+                    ('default_final_model','local:a.gguf'),
+                    ('default_live_model','local:b.gguf'),
+                    ('default_vad_model','local:c.gguf');
+                 INSERT INTO jobs(meeting_id,type,status,progress,attempts,created_at_ms,request_json,has_process_lease)
+                    VALUES ('m','transcribe','completed',1.0,0,1,'{\"selection\":{\"asr\":\"local:a.gguf\"}}',0),
+                           ('m','transcribe','queued',0.0,0,2,'{\"selection\":{\"asr\":\"local:b.gguf\"}}',0);",
+            )
+            .expect("fixtures");
+
+        assert_eq!(
+            db.clear_default_models_for("local:a.gguf").expect("clear"),
+            1
+        );
+        assert_eq!(
+            db.clear_default_models_for("local:a.gguf")
+                .expect("clear again"),
+            0
+        );
+        let remaining: i64 = db
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key='default_live_model'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(remaining, 1, "other roles keep their default");
+
+        assert!(
+            !db.model_referenced_by_active_jobs("local:a.gguf")
+                .expect("completed job")
+        );
+        assert!(
+            db.model_referenced_by_active_jobs("local:b.gguf")
+                .expect("queued job")
+        );
+    }
+
+    #[test]
+    fn json_reference_search_matches_exact_strings_at_any_depth() {
+        let value = serde_json::json!({"a": [{"b": "local:x.gguf"}], "c": "local:x.gguf2"});
+        assert!(super::json_contains_string(&value, "local:x.gguf"));
+        assert!(!super::json_contains_string(&value, "local:x"));
     }
 
     #[test]
@@ -3379,6 +3521,39 @@ mod tests {
             .execute("UPDATE meetings SET status='completed' WHERE id='m'", [])
             .expect("stop");
         assert!(db.add_marker("m", 2000, "late").is_err());
+    }
+
+    #[test]
+    fn saved_markers_can_be_added_renamed_and_deleted_only_for_finished_meetings() {
+        let db = Database::in_memory().expect("database");
+        let meeting = crate::models::MeetingMetadata {
+            meeting_id: "m".into(),
+            title: "meeting".into(),
+            start_time_ms: 1,
+            duration_ms: 0,
+            mic_device: "m".into(),
+            sys_device: "s".into(),
+            status: "recording".into(),
+        };
+        db.upsert_meeting(&meeting).expect("meeting");
+        assert!(db.add_saved_marker("m", 10, "live").is_err());
+        db.connection
+            .execute("UPDATE meetings SET status='completed' WHERE id='m'", [])
+            .expect("stop");
+        let id = db.add_saved_marker("m", 1500, "  first ").expect("marker");
+        db.rename_saved_marker("m", id, "renamed").expect("rename");
+        assert_eq!(
+            db.meeting_markers("m").expect("markers"),
+            vec![(id, 1500, "renamed".into())]
+        );
+        assert!(db.rename_saved_marker("other", id, "x").is_err());
+        assert!(db.delete_saved_marker("other", id).is_err());
+        db.delete_saved_marker("m", id).expect("delete");
+        assert!(db.meeting_markers("m").expect("markers").is_empty());
+        db.connection
+            .execute("UPDATE meetings SET deleted_at_ms=5 WHERE id='m'", [])
+            .expect("trash");
+        assert!(db.add_saved_marker("m", 2000, "trashed").is_err());
     }
 
     #[test]
