@@ -3,6 +3,7 @@ import { addMeetingTag, listMeetingTags, removeMeetingTag, searchMeetingContent,
 import { listTrash, organizeMeetings, type MeetingAction } from "./api/recorder";
 import { useLibraryFilters } from "./LibraryFilters";
 import { invoke } from "@tauri-apps/api/core";
+import TrashRetention from "./TrashRetention";
 import BulkRetranscribe from "./BulkRetranscribe";
 import LibraryCatalog, { loadCatalog, type CatalogItem } from "./LibraryCatalog";
 import ExportOptions from "./ExportOptions";
@@ -250,6 +251,7 @@ export default function MeetingsList({
           setBusy(true);
           void listTrash().then(setTrash).catch(() => setIssue("Unable to open Trash.")).finally(() => setBusy(false));
         }}>{trash ? "Close Trash" : "Open Trash"}</button>
+        {trash && <TrashRetention disabled={disabled || busy} />}
         {trash?.length === 0 && <p>Trash is empty.</p>}
         {trash?.map(([id, title]) => <div key={id}>{title} <button type="button" disabled={busy || disabled} onClick={() => void apply([id], "restore")}>Restore</button> <button type="button" disabled={busy || disabled}
           onClick={() => void permanentlyDelete(id, title)}>Delete permanently</button></div>)}

@@ -94,6 +94,7 @@ pub fn run() {
                 tracing::warn!(path = %paths.data_root.display(), "configured data directory is unavailable or busy");
             }
             drop(startup_guard);
+            cleanup::spawn_retention(app.handle().clone());
             transcription::retranscribe::spawn_scheduler(app.handle().clone(), app.state::<RetranscriptionManager>().inner().clone());
 
             let snapshot_handle = app.handle().clone();
@@ -176,6 +177,8 @@ pub fn run() {
             commands::organize_meetings,
             commands::list_trash,
             cleanup::permanently_delete_meeting,
+            cleanup::get_trash_retention,
+            cleanup::set_trash_retention,
             meeting_jobs,
             commands::processing_queue,
             commands::automatic_model_blocked_count,

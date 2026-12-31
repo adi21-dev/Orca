@@ -256,6 +256,117 @@ pub(crate) async fn permanently_delete_meeting(
     .map_err(|e| format!("{e:#}"))
 }
 
+fn retention_days(db: &Database) -> Result<u32> {
+    use rusqlite::OptionalExtension;
+    let days = db
+        .connection
+        .query_row(
+            "SELECT value FROM settings WHERE key='trash_retention_days'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|value| value.parse::<u32>())
+        .transpose()?
+        .unwrap_or(0);
+    ensure!(days <= 3650, "Invalid stored Trash retention period");
+    Ok(days)
+}
+
+fn expired_trash(db: &Database, now: i64, days: u32) -> Result<Vec<String>> {
+    if days == 0 {
+        return Ok(Vec::new());
+    }
+    let cutoff = now.saturating_sub(i64::from(days) * 86_400_000);
+    let mut statement = db
+        .connection
+        .prepare("SELECT id FROM meetings WHERE deleted_at_ms<=?1 ORDER BY deleted_at_ms,id")?;
+    let rows = statement.query_map([cutoff], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[tauri::command]
+pub(crate) fn get_trash_retention(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<u32, String> {
+    (|| -> Result<_> {
+        let _guard = storage.begin_recording()?;
+        retention_days(&Database::open(&storage.paths()?.data_root)?)
+    })()
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub(crate) fn set_trash_retention(
+    storage: tauri::State<'_, StorageManager>,
+    days: u32,
+) -> Result<(), String> {
+    (|| -> Result<_> {
+        ensure!(
+            days <= 3650,
+            "Enter 1 to 3650 days, or turn automatic deletion off"
+        );
+        let _guard = storage.begin_recording()?;
+        let db = Database::open(&storage.paths()?.data_root)?;
+        db.connection.execute(
+            "INSERT INTO settings(key,value) VALUES ('trash_retention_days',?1)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [days.to_string()],
+        )?;
+        Ok(())
+    })()
+    .map_err(|e| format!("{e:#}"))
+}
+
+pub(crate) fn spawn_retention(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        loop {
+            prune_expired(&app);
+            std::thread::sleep(std::time::Duration::from_secs(300));
+        }
+    });
+}
+
+fn prune_expired(app: &tauri::AppHandle) {
+    let result = (|| -> Result<usize> {
+        let storage = app.state::<StorageManager>();
+        {
+            let _guard = storage.begin_recording()?;
+            let db = Database::open(&storage.paths()?.data_root)?;
+            if expired_trash(&db, crate::current_time_ms(), retention_days(&db)?)?.is_empty() {
+                return Ok(0);
+            }
+        }
+        let cache = app.path().app_cache_dir()?;
+        storage.with_exclusive_cleanup(|paths| {
+            let db = Database::open(&paths.data_root)?;
+            let expired = expired_trash(&db, crate::current_time_ms(), retention_days(&db)?)?;
+            if expired.is_empty() {
+                return Ok(0);
+            }
+            clear_mixed_cache(&cache)?;
+            let mut deleted = 0;
+            for id in expired {
+                match purge(paths, &db, &id) {
+                    Ok(()) => deleted += 1,
+                    Err(error) => {
+                        tracing::warn!(%error, meeting_id=%id, "Trash cleanup will retry later")
+                    }
+                }
+            }
+            Ok(deleted)
+        })
+    })();
+    if let Err(error) = result {
+        tracing::debug!(%error, "Automatic Trash cleanup deferred");
+    } else if let Ok(deleted) = result
+        && deleted > 0
+    {
+        use tauri::Emitter;
+        let _ = app.emit("trash-expired", deleted);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +384,18 @@ mod tests {
             INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test','');
             INSERT INTO segments(meeting_id,version_id,source,start_ms,end_ms,text) VALUES ('m',1,'system',0,500,'hello');")?;
         Ok((root, paths, db))
+    }
+
+    #[test]
+    fn expiration_requires_opt_in_and_uses_time_in_trash() -> Result<()> {
+        let (root, _, db) = fixture()?;
+        assert_eq!(retention_days(&db)?, 0);
+        assert!(expired_trash(&db, 86_400_001, 0)?.is_empty());
+        assert!(expired_trash(&db, 86_400_000, 1)?.is_empty());
+        assert_eq!(expired_trash(&db, 86_400_001, 1)?, vec!["m"]);
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
