@@ -783,6 +783,25 @@ impl StorageManager {
         self.active_recordings.load(Ordering::SeqCst) != 0
     }
 
+    pub(crate) fn with_exclusive_cleanup<T>(
+        &self,
+        run: impl FnOnce(&StoragePaths) -> Result<T>,
+    ) -> Result<T> {
+        let _operation = self
+            .operation_lock
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("another storage operation is in progress"))?;
+        let _lease = self.storage_lease(true)?;
+        self.ensure_settings_current()?;
+        anyhow::ensure!(!self.has_active_recordings(), "storage is in use");
+        let paths = self.paths()?;
+        anyhow::ensure!(
+            paths.data_root.is_dir(),
+            "configured data root is unavailable"
+        );
+        run(&paths)
+    }
+
     pub(crate) fn begin_recording(&self) -> Result<RecordingStorageGuard> {
         let _operation = self
             .operation_lock

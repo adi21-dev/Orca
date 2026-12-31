@@ -2,6 +2,7 @@ import { Fragment, useEffect, useState } from "react";
 import { addMeetingTag, listMeetingTags, removeMeetingTag, searchMeetingContent, type MeetingSummaryDto, type SearchHitDto } from "./api/recorder";
 import { listTrash, organizeMeetings, type MeetingAction } from "./api/recorder";
 import { useLibraryFilters } from "./LibraryFilters";
+import { invoke } from "@tauri-apps/api/core";
 import BulkRetranscribe from "./BulkRetranscribe";
 import LibraryCatalog, { loadCatalog, type CatalogItem } from "./LibraryCatalog";
 import ExportOptions from "./ExportOptions";
@@ -185,6 +186,18 @@ export default function MeetingsList({
     finally { setBusy(false); }
   }
 
+  async function permanentlyDelete(id: string, title: string) {
+    if (busy || disabled || !window.confirm("Permanently delete “" + title + "” and its local recordings, transcripts, and metadata? This cannot be undone.")) return;
+    setBusy(true);
+    setIssue("");
+    try {
+      await invoke("permanently_delete_meeting", { meetingId: id });
+      setTrash((rows) => rows?.filter(([key]) => key !== id) ?? null);
+      onRefresh();
+    } catch (error) { setIssue(String(error)); }
+    finally { setBusy(false); }
+  }
+
   return (
     <section className="orca-meetings" aria-label="Saved Meetings">
       <div className="orca-meetings-header">
@@ -238,7 +251,8 @@ export default function MeetingsList({
           void listTrash().then(setTrash).catch(() => setIssue("Unable to open Trash.")).finally(() => setBusy(false));
         }}>{trash ? "Close Trash" : "Open Trash"}</button>
         {trash?.length === 0 && <p>Trash is empty.</p>}
-        {trash?.map(([id, title]) => <div key={id}>{title} <button type="button" disabled={busy || disabled} onClick={() => void apply([id], "restore")}>Restore</button></div>)}
+        {trash?.map(([id, title]) => <div key={id}>{title} <button type="button" disabled={busy || disabled} onClick={() => void apply([id], "restore")}>Restore</button> <button type="button" disabled={busy || disabled}
+          onClick={() => void permanentlyDelete(id, title)}>Delete permanently</button></div>)}
         <LibraryCatalog disabled={disabled || busy} onChanged={onRefresh} />
         {bulk && <BulkRetranscribe ids={checked} disabled={disabled || busy} />}
         <ExportOptions meetings={bulk && checked.length

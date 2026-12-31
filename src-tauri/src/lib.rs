@@ -9,6 +9,7 @@ pub fn benchmark_final_cpu(manifest: &std::path::Path) -> anyhow::Result<String>
 mod commands;
 mod errors;
 mod hotkeys;
+mod cleanup;
 mod meetings;
 mod model_download;
 mod models;
@@ -174,6 +175,7 @@ pub fn run() {
             list_meetings,
             commands::organize_meetings,
             commands::list_trash,
+            cleanup::permanently_delete_meeting,
             meeting_jobs,
             commands::processing_queue,
             commands::automatic_model_blocked_count,
