@@ -147,6 +147,8 @@ pub fn run() {
             commands::get_auto_diarize,
             commands::set_auto_diarize,
             commands::start_diarization,
+            commands::get_meeting_diarization,
+            commands::set_meeting_diarization,
             commands::get_transcription_settings,
             commands::set_transcription_settings,
             get_automatic_transcription,

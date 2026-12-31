@@ -1100,6 +1100,36 @@ pub(crate) fn set_auto_diarize(
 }
 
 #[tauri::command]
+pub(crate) fn get_meeting_diarization(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+) -> Result<(bool, Option<u32>), CommandError> {
+    (|| -> anyhow::Result<_> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.meeting_diarization(&meeting_id)
+    })()
+    .map_err(|e| CommandError::from_error(ErrorCode::Storage, "get_meeting_diarization", e))
+}
+
+#[tauri::command]
+pub(crate) fn set_meeting_diarization(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    automatic: bool,
+    expected: Option<u32>,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.set_meeting_diarization(
+            &meeting_id,
+            automatic,
+            expected,
+        )
+    })()
+    .map_err(|e| CommandError::from_error(ErrorCode::Storage, "set_meeting_diarization", e))
+}
+
+#[tauri::command]
 pub(crate) fn start_diarization(
     app: tauri::AppHandle,
     request: DiarizeRequestDto,

@@ -1,3 +1,4 @@
+import MeetingDiarization from "./MeetingDiarization";
 import VersionHistory, { versionLabel } from "./VersionHistory";
 import ExportOptions from "../ExportOptions";
 import { useTranscriptView } from "../hooks/useTranscriptView";
@@ -69,6 +70,7 @@ export default function TranscriptHeader() {
             Identify speakers
           </button>
         )}
+        {!isRecording && selectedMeetingId && <MeetingDiarization key={selectedMeetingId} meetingId={selectedMeetingId} />}
         {!isRecording && activeVersion?.detected_speakers != null && (
           <span className="orca-badge">Speakers auto-detected: {activeVersion.detected_speakers}</span>
         )}

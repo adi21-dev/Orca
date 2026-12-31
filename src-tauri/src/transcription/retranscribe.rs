@@ -316,7 +316,7 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
             let request = DiarizeRequestDto {
                 meeting_id: meeting_id.clone(),
                 diarization_model_id: diarizer_id,
-                num_speakers: None,
+                num_speakers: db.meeting_diarization(&meeting_id)?.1,
             };
             if let Some(id) =
                 db.enqueue_diarize_job(&meeting_id, &serde_json::to_string(&request)?)?
@@ -973,7 +973,10 @@ fn run_diarize_job(
 }
 
 /// Queues speaker identification for a meeting's active transcript.
-pub(crate) fn start_diarization(app: tauri::AppHandle, request: DiarizeRequestDto) -> Result<i64> {
+pub(crate) fn start_diarization(
+    app: tauri::AppHandle,
+    mut request: DiarizeRequestDto,
+) -> Result<i64> {
     let diarizer = models_catalog::resolve_model_by_id(&app, &request.diarization_model_id)?;
     anyhow::ensure!(
         diarizer.info.roles.iter().any(|role| role == "diarize"),
@@ -983,11 +986,23 @@ pub(crate) fn start_diarization(app: tauri::AppHandle, request: DiarizeRequestDt
     let _guard = storage.begin_recording()?;
     let paths = storage.paths()?;
     let db = Database::open(&paths.data_root)?;
-    let sources = db.get_recording_source_paths(&request.meeting_id)?;
+    let (_, expected) = db.meeting_diarization(&request.meeting_id)?;
+    request.num_speakers = request.num_speakers.or(expected);
     anyhow::ensure!(
-        sources.values().any(|path| path.is_file())
-            || super::audio_inputs::inventory_exists(&paths.recordings, &request.meeting_id)?,
-        "no recording audio files found for this meeting"
+        request
+            .num_speakers
+            .is_none_or(|count| count > 0 && count <= diarizer.info.max_speakers.unwrap_or(32)),
+        "Expected speaker count exceeds the model’s supported range"
+    );
+    let sources = db.get_recording_source_paths(&request.meeting_id)?;
+    let audio = super::audio_inputs::AudioInputs::discover(
+        &paths.recordings,
+        &request.meeting_id,
+        &sources,
+    )?;
+    anyhow::ensure!(
+        audio.provenance().get("system").is_some(),
+        "System audio is required for speaker identification"
     );
     let meeting_id = request.meeting_id.clone();
     let job_id = db

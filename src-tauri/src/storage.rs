@@ -35,7 +35,7 @@ pub(crate) const MIB: u64 = 1024 * 1024;
 pub(crate) const DEFAULT_DISK_WARNING_MIB: u64 = 500;
 pub(crate) const DEFAULT_DISK_STOP_MIB: u64 = 100;
 pub(crate) const RECORDING_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
-const CURRENT_SCHEMA_VERSION: i64 = 12;
+const CURRENT_SCHEMA_VERSION: i64 = 13;
 
 struct ScoredSearchHit {
     hit: SearchHitDto,
@@ -286,6 +286,14 @@ impl Database {
                 crate::snapshots::meeting_outbox_triggers("speaker_profiles")
             );
             Self::apply_migration(&mut connection, 12, &migration)?;
+        }
+        if version < 13 {
+            Self::apply_migration(
+                &mut connection,
+                13,
+                "ALTER TABLE meetings ADD COLUMN automatic_diarization INTEGER NOT NULL DEFAULT 1;
+                 ALTER TABLE meetings ADD COLUMN expected_remote_speakers INTEGER;",
+            )?;
         }
         // Automatic processing applies only to recordings started after this
         // setting is initialized or re-enabled, never to a pre-existing library.
@@ -1770,9 +1778,34 @@ impl Database {
     }
 
     /// Automatic transcripts that have not yet been relabeled with speaker identification.
+    pub(crate) fn meeting_diarization(&self, meeting: &str) -> Result<(bool, Option<u32>)> {
+        Ok(self.connection.query_row(
+            "SELECT automatic_diarization,expected_remote_speakers FROM meetings WHERE id=?1 AND deleted_at_ms IS NULL",
+            [meeting], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    pub(crate) fn set_meeting_diarization(
+        &self,
+        meeting: &str,
+        automatic: bool,
+        expected: Option<u32>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            expected.is_none_or(|count| (1..=32).contains(&count)),
+            "Enter a speaker count from 1 to 32"
+        );
+        let changed = self.connection.execute(
+            "UPDATE meetings SET automatic_diarization=?2,expected_remote_speakers=?3 WHERE id=?1 AND deleted_at_ms IS NULL",
+            params![meeting,automatic,expected],
+        )?;
+        anyhow::ensure!(changed == 1, "Meeting unavailable");
+        Ok(())
+    }
+
     pub(crate) fn pending_automatic_diarization(&self) -> Result<Option<String>> {
         Ok(self.connection.query_row(
-            "SELECT m.id FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' JOIN transcript_versions v ON v.id=m.active_version_id WHERE CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND m.status='completed' AND m.deleted_at_ms IS NULL AND v.kind='retranscribe' AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='diarize') ORDER BY m.start_time_ms,m.id LIMIT 1", [], |row| row.get(0),
+            "SELECT m.id FROM meetings m JOIN settings s ON s.key='automatic_transcription_since' JOIN transcript_versions v ON v.id=m.active_version_id WHERE CAST(s.value AS INTEGER)>=0 AND m.start_time_ms>=CAST(s.value AS INTEGER) AND m.status='completed' AND m.deleted_at_ms IS NULL AND v.kind='retranscribe' AND m.automatic_diarization=1 AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.meeting_id=m.id AND j.type='diarize') ORDER BY m.start_time_ms,m.id LIMIT 1", [], |row| row.get(0),
         ).optional()?)
     }
 
@@ -2219,6 +2252,8 @@ pub(crate) fn downgrade_to_schema_10(connection: &Connection) {
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
              DROP INDEX speakers_meeting_name;
+             ALTER TABLE meetings DROP COLUMN automatic_diarization;
+             ALTER TABLE meetings DROP COLUMN expected_remote_speakers;
              DROP TABLE IF EXISTS speaker_profiles;
              DROP TABLE meeting_participants;
              ALTER TABLE speakers DROP COLUMN color;
@@ -3105,6 +3140,10 @@ mod tests {
         db.save_retranscription_result("m", job, "asr", "asr", None, None, None, "{}", None, &[])
             .expect("transcript");
 
+        db.set_meeting_diarization("m", false, Some(2)).unwrap();
+        assert_eq!(db.meeting_diarization("m").unwrap(), (false, Some(2)));
+        assert!(db.pending_automatic_diarization().unwrap().is_none());
+        db.set_meeting_diarization("m", true, Some(2)).unwrap();
         assert_eq!(
             db.pending_automatic_diarization()
                 .expect("pending")
