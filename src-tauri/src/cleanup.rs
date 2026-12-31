@@ -419,6 +419,61 @@ pub(crate) async fn get_meeting_storage_usage(
     .map_err(|e| format!("{e:#}"))
 }
 
+fn playback_issues(
+    paths: &StoragePaths,
+    db: &Database,
+) -> Result<Vec<(String, String, String, String)>> {
+    let root = paths.recordings.canonicalize().context(
+        "Recording storage is unavailable; reconnect it before checking for missing files",
+    )?;
+    let mut statement = db.connection.prepare(
+        "SELECT m.id,m.title,s.source,s.file_path FROM recording_sources s JOIN meetings m ON m.id=s.meeting_id
+            WHERE m.deleted_at_ms IS NULL AND m.status!='recording' ORDER BY m.title COLLATE NOCASE,s.source",
+    )?;
+    let rows = statement.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut issues = Vec::new();
+    for row in rows {
+        let (id, title, source, file) = row?;
+        let path = Path::new(&file);
+        let problem = match metadata(path) {
+            Ok(None) => Some("Playback file is missing"),
+            Ok(Some(meta)) if meta.is_file() => match path.canonicalize() {
+                Ok(path) if path.starts_with(&root) => None,
+                Ok(_) => Some("Playback file is outside recording storage"),
+                Err(_) => Some("Playback file cannot be accessed"),
+            },
+            Ok(Some(_)) => Some("Playback path is not a file"),
+            Err(_) => Some("Playback file cannot be accessed safely"),
+        };
+        if let Some(problem) = problem {
+            issues.push((id, title, source, problem.into()));
+        }
+    }
+    Ok(issues)
+}
+
+#[tauri::command]
+pub(crate) async fn check_recording_playback_files(
+    app: tauri::AppHandle,
+) -> Result<Vec<(String, String, String, String)>, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<_> {
+        let storage = app.state::<StorageManager>();
+        let _guard = storage.begin_recording()?;
+        let paths = storage.paths()?;
+        playback_issues(&paths, &Database::open(&paths.data_root)?)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))
+}
+
 fn retention_days(db: &Database) -> Result<u32> {
     use rusqlite::OptionalExtension;
     let days = db
@@ -547,6 +602,28 @@ mod tests {
             INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test','');
             INSERT INTO segments(meeting_id,version_id,source,start_ms,end_ms,text) VALUES ('m',1,'system',0,500,'hello');")?;
         Ok((root, paths, db))
+    }
+
+    #[test]
+    fn file_audit_reports_missing_registered_audio_and_skips_intentionally_removed_audio()
+    -> Result<()> {
+        let (root, paths, db) = fixture()?;
+        db.connection
+            .execute("UPDATE meetings SET deleted_at_ms=NULL WHERE id='m'", [])?;
+        let missing = paths.recordings.join("m").join("system-m.wav");
+        db.connection.execute(
+            "INSERT INTO recording_sources(meeting_id,source,file_path) VALUES('m','system',?1)",
+            [missing.to_string_lossy().as_ref()],
+        )?;
+        assert_eq!(
+            playback_issues(&paths, &db)?[0].3,
+            "Playback file is missing"
+        );
+        remove_audio(&paths, &db, "m")?;
+        assert!(playback_issues(&paths, &db)?.is_empty());
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import MeetingStorageCleanup from "./MeetingStorageCleanup";
 import { useEffect, useState } from "react";
 import {
@@ -38,6 +39,9 @@ export default function StorageSettingsPanel({ disabled }: Props) {
   const [warnings, setWarnings] = useState<string[]>([]);
   const [isBusy, setIsBusy] = useState(false);
   const [rebuildReport, setRebuildReport] = useState<Awaited<ReturnType<typeof rebuildMeetingRecords>> | null>(null);
+  const [fileIssues, setFileIssues] = useState<[string, string, string, string][] | null>(null);
+  const [fileScanBusy, setFileScanBusy] = useState(false);
+  const [fileScanError, setFileScanError] = useState("");
   const [usage, setUsage] = useState<Awaited<ReturnType<typeof getStorageUsage>> | null>(null);
 
   useEffect(() => {
@@ -306,6 +310,17 @@ export default function StorageSettingsPanel({ disabled }: Props) {
             <h3>Recording repair</h3>
             <p>Look for interrupted recordings and save recoverable WAV audio in separate files.</p>
             <button type="button" className="orca-btn" onClick={() => void handleRepair()} disabled={disabled || isBusy}>Repair recordings</button>
+            <button type="button" className="orca-btn" disabled={disabled || isBusy || fileScanBusy} onClick={() => {
+              setFileScanBusy(true); setFileScanError(""); setFileIssues(null);
+              void invoke<[string,string,string,string][]>("check_recording_playback_files")
+                .then(setFileIssues).catch((error) => setFileScanError(String(error)))
+                .finally(() => setFileScanBusy(false));
+            }}>Check playback files</button>
+            {fileScanBusy && <p role="status">Checking playback files…</p>}
+            {fileScanError && <p role="alert">{fileScanError}</p>}
+            {fileIssues && (fileIssues.length ? <ul>{fileIssues.map(([id,title,source,problem]) =>
+              <li key={JSON.stringify([id,source])}>{title} · {source} · {problem}</li>)}</ul>
+              : <p role="status">All listed playback files are available.</p>)}
             <h3>Database integrity</h3>
             <button type="button" className="orca-btn" onClick={() => void handleIntegrityCheck()} disabled={disabled || isBusy}>Check database</button>
             <button type="button" className="orca-btn" onClick={() => void handleArchive()} disabled={disabled || isBusy}>Archive database files</button>
