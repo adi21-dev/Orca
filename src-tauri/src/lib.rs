@@ -6,10 +6,10 @@ mod audio;
 pub fn benchmark_final_cpu(manifest: &std::path::Path) -> anyhow::Result<String> {
     transcription::run_benchmark(manifest)
 }
+mod cleanup;
 mod commands;
 mod errors;
 mod hotkeys;
-mod cleanup;
 mod meetings;
 mod model_download;
 mod models;
@@ -40,6 +40,16 @@ use state::RecorderState;
 use storage_settings::StorageManager;
 use tauri::{Emitter, Manager, RunEvent};
 use transcription::retranscribe::RetranscriptionManager;
+
+/// Set when recovery found interrupted recordings, so a UI that mounts late can still show the notice.
+#[derive(Default)]
+struct PendingRecoveryNotice(std::sync::atomic::AtomicBool);
+
+#[tauri::command]
+fn take_recovery_notice(pending: tauri::State<'_, PendingRecoveryNotice>) -> bool {
+    pending.0.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 fn current_time_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -114,6 +124,7 @@ pub fn run() {
 
             // Recheck legacy heartbeats and recordings whose capture thread was
             // still flushing during startup. Never hold up the UI or a migration.
+            app.manage(PendingRecoveryNotice::default());
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
                 let result = (|| -> anyhow::Result<usize> {
@@ -126,7 +137,10 @@ pub fn run() {
                     Ok(count + repaired)
                 })();
                 match result {
-                    Ok(count) if count > 0 => { let _ = handle.emit("recordings-recovered", ()); }
+                    Ok(count) if count > 0 => {
+                        handle.state::<PendingRecoveryNotice>().0.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = handle.emit("recordings-recovered", ());
+                    }
                     Err(error) => tracing::debug!(%error, "recording recovery check deferred"),
                     _ => {}
                 }
@@ -136,6 +150,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_audio_devices,
+            take_recovery_notice,
             hotkeys::get_recording_hotkeys,
             hotkeys::set_recording_hotkeys,
             get_default_final_model,
@@ -144,6 +159,8 @@ pub fn run() {
             set_default_live_model,
             commands::get_default_vad_model,
             commands::set_default_vad_model,
+            commands::get_live_preview_enabled,
+            commands::set_live_preview_enabled,
             commands::get_default_diarization_model,
             commands::set_default_diarization_model,
             commands::get_auto_diarize,

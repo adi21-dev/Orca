@@ -11,8 +11,8 @@ afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 it("shows jobs from multiple meetings and pauses the selected job", async () => {
   vi.mocked(recorder.getProcessingQueue).mockResolvedValue([
-    { id: 1, meeting_id: "a", meeting_title: "Planning", status: "running", phase: "transcribing", progress: 0.5, error: null, position: null },
-    { id: 2, meeting_id: "b", meeting_title: "Review", status: "queued", phase: "queued", progress: 0, error: null, position: 1 },
+    { id: 1, meeting_id: "a", meeting_title: "Planning", status: "running", phase: "transcribing", progress: 0.5, error: null, position: null, job_type: "retranscribe" },
+    { id: 2, meeting_id: "b", meeting_title: "Review", status: "queued", phase: "queued", progress: 0, error: null, position: 1, job_type: "diarize" },
   ]);
   vi.mocked(recorder.pauseProcessingJob).mockResolvedValue(true);
   render(<ProcessingQueue />);

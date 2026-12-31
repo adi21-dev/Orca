@@ -18,18 +18,18 @@ export function useSearchHitNavigation(playerRef: RefObject<RecordingPlayerHandl
       return;
     }
 
-    const { source, start_ms: startMs } = pendingSearchHit;
+    const { source: hitSource, start_ms: startMs } = pendingSearchHit;
+    // Marker hits carry no source; seek the audio source the transcript was recorded from.
+    const source = hitSource ?? primarySource(detail.segments);
     if (startMs !== null && (source === "microphone" || source === "system")) {
       playerRef.current?.seek(source, startMs);
-      const segment = detail.segments.find(
-        (item) => item.source === source && item.start_ms === startMs,
-      );
-      if (segment) {
-        document
-          .getElementById(`transcript-segment-${segment.id}`)
-          ?.scrollIntoView?.({ block: "center" });
-      }
     }
     stores.meetings.setState({ pendingSearchHit: null });
   }, [pendingSearchHit, selectedMeetingId, detail, playerRef, stores]);
+}
+
+function primarySource(segments: { source: string }[]): "microphone" | "system" | null {
+  if (segments.some((segment) => segment.source === "microphone")) return "microphone";
+  if (segments.some((segment) => segment.source === "system")) return "system";
+  return null;
 }

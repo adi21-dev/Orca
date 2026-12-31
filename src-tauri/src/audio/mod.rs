@@ -2,10 +2,10 @@ mod capture;
 pub(crate) mod codec;
 mod events;
 pub(crate) mod export;
-pub(crate) mod waveform;
 mod finalize;
 mod native;
 mod source;
+pub(crate) mod waveform;
 
 use crate::meetings;
 use crate::models::AudioMessage;
@@ -73,6 +73,18 @@ pub(crate) fn duration_ms_for_samples(samples: usize, sample_rate: u32) -> u64 {
 // MAIN AUDIO PIPELINE
 // --------------------------------------------------
 
+/// Resolves the friendly names of the selected endpoints so metadata never shows raw IDs or "@default".
+fn device_display_names(mic_id: &str, sys_id: &str) -> (String, String) {
+    let _ = initialize_mta();
+    let Ok(enumerator) = DeviceEnumerator::new() else {
+        return ("Microphone".to_string(), "System audio".to_string());
+    };
+    (
+        source::display_name(&enumerator, mic_id, Direction::Capture, "Microphone"),
+        source::display_name(&enumerator, sys_id, Direction::Render, "System audio"),
+    )
+}
+
 pub(crate) fn run_pipeline(
     app: tauri::AppHandle,
     meeting_id: String,
@@ -100,7 +112,8 @@ pub(crate) fn run_pipeline(
         anyhow::bail!("insufficient storage: {free_space} bytes available, {stop_bytes} required");
     }
 
-    meetings::initialize(&storage_paths, &meeting_id, &mic_id, &sys_id)?;
+    let (mic_name, sys_name) = device_display_names(&mic_id, &sys_id);
+    meetings::initialize(&storage_paths, &meeting_id, &mic_name, &sys_name)?;
     let mic_path = recording_paths.microphone.clone();
     let sys_path = recording_paths.system.clone();
     let mic_flac_path = recording_paths.microphone_flac.clone();
@@ -235,8 +248,8 @@ pub(crate) fn run_pipeline(
     let heartbeat_paths = storage_paths.clone();
     let heartbeat_id = meeting_id.clone();
     thread::spawn(move || {
-        while heartbeat_rx.recv().is_ok() {
-            meetings::heartbeat(&heartbeat_paths, &heartbeat_id);
+        while let Ok(active_ms) = heartbeat_rx.recv() {
+            meetings::heartbeat(&heartbeat_paths, &heartbeat_id, active_ms);
         }
     });
 
@@ -337,6 +350,15 @@ pub(crate) fn run_pipeline(
     // 10. CHECK CLEANUP RESULTS
     // --------------------------------------------------
 
+    // Stored before the early returns so interrupted recordings keep their explanation.
+    if let Err(error) = persist_capture_events(
+        &storage_paths.data_root,
+        &meeting_id,
+        &recording_paths.directory,
+    ) {
+        tracing::warn!(%error, "unable to store capture events");
+    }
+
     if capture_result
         .as_ref()
         .err()
@@ -416,6 +438,16 @@ pub(crate) fn run_pipeline(
 
     tracing::info!("recording completed");
 
+    Ok(())
+}
+
+fn persist_capture_events(
+    data_root: &std::path::Path,
+    meeting_id: &str,
+    directory: &std::path::Path,
+) -> anyhow::Result<()> {
+    let events = events::read_logged_events(directory)?;
+    Database::open(data_root)?.replace_capture_events(meeting_id, &events)?;
     Ok(())
 }
 

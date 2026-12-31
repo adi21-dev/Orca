@@ -1,5 +1,16 @@
 :root {
   color-scheme: light dark;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+:root {
   --bg: light-dark(#f5f6f3, #10191a);
   --paper: light-dark(#fff, #192426);
   --ink: light-dark(#142b30, #edf6f3);
@@ -182,7 +193,7 @@ details[open] > summary { margin-bottom: 10px; color: var(--accent); }
 .orca-wave-peaks { stroke: var(--accent); fill: none; stroke-width: 1.5; }
 .orca-wave-marker { stroke: var(--text-muted); stroke-width: 2; }
 .orca-wave-hit { stroke: #f59e0b; stroke-width: 4; }
-.orca-wave-playhead { stroke: var(--text-primary); stroke-width: 2; }
+.orca-wave-playhead { stroke: var(--ink); stroke-width: 2; }
 .orca-recording-waveforms input { width: min(75%, 40rem); }
 
 .orca-meetings-list.is-grid { display: grid; align-content: start; grid-template-columns: minmax(0, 1fr); }

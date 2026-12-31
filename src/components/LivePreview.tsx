@@ -1,27 +1,19 @@
-import { useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import type { TranscriptPartialEvent } from "../api/bindings/TranscriptPartialEvent";
-import { listenWhileMounted } from "../hooks/listenWhileMounted";
+import { useLiveDrafts } from "../hooks/useLiveDrafts";
 
-// Tentative text is replaced, never appended to saved segments or exports.
+// Everything in this preview is draft text, including its committed part,
+// until the recorder finalizes it into the transcript.
 export default function LivePreview() {
-  const [drafts, setDrafts] = useState<Record<string, TranscriptPartialEvent>>({});
-  const [unavailable, setUnavailable] = useState(false);
-  useEffect(() => listenWhileMounted(
-    () => listen<TranscriptPartialEvent>("transcript-partial", ({ payload }) => {
-      if (payload.source !== "microphone" && payload.source !== "system") return;
-      setDrafts((current) => ({ ...current, [payload.source]: payload }));
-    }),
-    () => setUnavailable(true),
-  ), []);
-
+  const { drafts, unavailable } = useLiveDrafts();
   return <>
     {unavailable && <p role="status">Live preview unavailable. Recording continues.</p>}
-    {Object.values(drafts).filter((line) => line.committed || line.tentative).map((line) => (
-      <p className="orca-live-preview" key={line.source}>
-        <strong>{line.source === "microphone" ? "You" : "Remote"} · Draft </strong>
-        {line.committed}<em>{line.tentative}</em>
-      </p>
-    ))}
+    {drafts.length > 0 && <section className="orca-live-preview-group" aria-label="Live draft">
+      <p className="orca-live-preview-note">Live draft, not saved until finalized</p>
+      {drafts.map((line) => (
+        <p className="orca-live-preview" key={line.source}>
+          <strong>{line.source === "microphone" ? "You" : "Remote"} · Draft </strong>
+          {line.committed}<em>{line.tentative}</em>
+        </p>
+      ))}
+    </section>}
   </>;
 }

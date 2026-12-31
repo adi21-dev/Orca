@@ -77,7 +77,7 @@ pub(crate) fn initialize(
 
     let metadata = MeetingMetadata {
         meeting_id: meeting_id.to_string(),
-        title: "Untitled Meeting".to_string(),
+        title: default_meeting_title(),
         start_time_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as u64,
@@ -105,6 +105,56 @@ pub(crate) fn initialize(
 
 fn data_dir_db(paths: &StoragePaths) -> anyhow::Result<Database> {
     Database::open(&paths.data_root)
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Formats a local date and time as "Meeting, 29 Nov 2026, 10:30".
+fn format_default_title(year: u16, month: u16, day: u16, hour: u16, minute: u16) -> String {
+    let month = MONTHS
+        .get(usize::from(month).wrapping_sub(1))
+        .copied()
+        .unwrap_or("???");
+    format!("Meeting, {day} {month} {year}, {hour:02}:{minute:02}")
+}
+
+fn default_meeting_title() -> String {
+    let mut now = windows_sys::Win32::Foundation::SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    // SAFETY: GetLocalTime only writes the SYSTEMTIME struct we pass by mutable reference.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
+    format_default_title(now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute)
+}
+
+#[cfg(test)]
+mod default_title_tests {
+    use super::format_default_title;
+
+    #[test]
+    fn default_title_is_dated_and_zero_pads_time() {
+        assert_eq!(
+            format_default_title(2026, 11, 29, 10, 5),
+            "Meeting, 29 Nov 2026, 10:05"
+        );
+    }
+
+    #[test]
+    fn default_title_tolerates_invalid_month() {
+        assert_eq!(
+            format_default_title(2026, 0, 1, 9, 0),
+            "Meeting, 1 ??? 2026, 09:00"
+        );
+    }
 }
 
 pub(crate) fn recover_recording_audio(paths: &StoragePaths, db: &Database) -> Result<usize> {
@@ -226,13 +276,14 @@ pub(crate) fn recover_recording_audio(paths: &StoragePaths, db: &Database) -> Re
     Ok(recovered_count)
 }
 
-pub(crate) fn heartbeat(paths: &StoragePaths, meeting_id: &str) {
+pub(crate) fn heartbeat(paths: &StoragePaths, meeting_id: &str, active_ms: u64) {
     let timestamp_ms = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         Ok(duration) => duration.as_millis() as i64,
         Err(_) => return,
     };
     if let Ok(db) = data_dir_db(paths) {
         let _ = db.heartbeat(meeting_id, timestamp_ms);
+        let _ = db.save_active_duration(meeting_id, i64::try_from(active_ms).unwrap_or(i64::MAX));
     }
 }
 

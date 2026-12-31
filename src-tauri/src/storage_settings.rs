@@ -874,6 +874,14 @@ impl StorageManager {
         if requested.data_root != current.data_root {
             anyhow::bail!("data root changes require a storage migration");
         }
+        if requested.recordings_root != current.recordings_root {
+            let current_recordings = self.paths()?.recordings;
+            anyhow::ensure!(
+                !current_recordings.is_dir() || directory_is_empty(&current_recordings)?,
+                "Recordings already exist in {}. Changing the recordings folder would make them unreachable, so it was not changed. Use a storage migration to move the data instead.",
+                current_recordings.display()
+            );
+        }
         self.set_settings_unlocked(requested)?;
         self.settings_dto()
     }
@@ -1018,6 +1026,7 @@ impl StorageManager {
         let source_database = Database::open(&source_root)?;
         crate::snapshots::publish_pending(&source_database, &current.resolved_paths())?;
         source_database.checkpoint()?;
+        let meeting_ids = source_database.meeting_ids()?;
         drop(source_database);
         // A previous attempt may have stopped after verification but before the
         // settings switch. Recheck the source and recopy changed files: both the
@@ -1056,9 +1065,31 @@ impl StorageManager {
                 continue;
             }
             let relative = destination_file.to_string_lossy().into_owned();
-            if !source_files.contains(&relative) {
-                anyhow::bail!("destination contains files not present in the source");
+            if source_files.contains(&relative) {
+                continue;
             }
+            // A file copied by an earlier attempt may have been removed from the
+            // source since. Remove the copy only when its meeting was permanently
+            // deleted; otherwise keep it, as it may be the last copy. Either way,
+            // stop tracking it so cleanup verification can complete.
+            let destination_path = destination_root.join(&destination_file);
+            let current = checksum_file(&destination_path).ok();
+            let copied_by_migration = current.is_some()
+                && (manifest.copied_files.get(&relative) == current.as_ref()
+                    || manifest.relocated_records.get(&relative) == current.as_ref());
+            anyhow::ensure!(
+                copied_by_migration,
+                "destination contains files not present in the source: {relative}"
+            );
+            if belongs_to_deleted_meeting(&destination_file, &meeting_ids) {
+                fs::remove_file(&destination_path)?;
+                tracing::info!(file = %relative, "removed copy of a permanently deleted meeting");
+            } else {
+                tracing::warn!(file = %relative, "source file was removed after being copied; keeping destination copy");
+            }
+            manifest.copied_files.remove(&relative);
+            manifest.relocated_records.remove(&relative);
+            persist_json(&self.migration_path, &manifest)?;
         }
 
         let total_files = files.len();
@@ -1456,6 +1487,18 @@ fn verify_manifest_files(
     Ok(())
 }
 
+/// True for a recording or meeting record whose meeting is no longer in the library.
+fn belongs_to_deleted_meeting(relative: &Path, meeting_ids: &[String]) -> bool {
+    let parts: Vec<_> = relative.iter().filter_map(|part| part.to_str()).collect();
+    match parts.as_slice() {
+        ["recordings", id, _, ..] => !meeting_ids.iter().any(|known| known == id),
+        ["transcripts", "meeting-records", name] => !meeting_ids
+            .iter()
+            .any(|known| *name == format!("{:x}.json", Sha256::digest(known.as_bytes()))),
+        _ => false,
+    }
+}
+
 fn check_migration_space(available: u64, required: u64) -> Result<()> {
     anyhow::ensure!(
         available >= required,
@@ -1573,7 +1616,10 @@ mod tests {
         config_directory_outside_data_root,
     };
     use crate::storage::Database;
-    use std::{fs, path::PathBuf};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
 
     fn test_directory(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("orca-{label}-{}", uuid::Uuid::new_v4()))
@@ -2183,6 +2229,40 @@ mod tests {
             b"preserved audio"
         );
         drop(restarted);
+        for path in [&config, &source, &destination] {
+            fs::remove_dir_all(path).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn migration_resume_drops_copies_of_deleted_meetings_only() {
+        let config = test_directory("config");
+        let source = test_directory("source");
+        let destination = test_directory("destination");
+        fs::create_dir_all(source.join("recordings").join("purged")).expect("source");
+        fs::create_dir_all(&destination).expect("destination");
+        let audio = Path::new("recordings").join("purged").join("system.wav");
+        fs::write(source.join(&audio), b"audio").expect("audio");
+        fs::write(source.join("notes.txt"), b"notes").expect("notes");
+        let manager = StorageManager::open(&config, &source).expect("manager");
+        manager
+            .migrate_data_root(&destination, StorageMigrationMode::Copy, |progress| {
+                if progress.phase == super::StorageMigrationPhase::Switching {
+                    anyhow::bail!("simulated interruption before switch");
+                }
+                Ok(())
+            })
+            .expect_err("interrupted");
+        fs::remove_file(source.join(&audio)).expect("purge");
+        fs::remove_file(source.join("notes.txt")).expect("remove");
+
+        manager
+            .migrate_data_root(&destination, StorageMigrationMode::Copy, |_| Ok(()))
+            .expect("resume");
+
+        assert!(!destination.join(&audio).exists());
+        assert!(destination.join("notes.txt").is_file());
+        drop(manager);
         for path in [&config, &source, &destination] {
             fs::remove_dir_all(path).expect("cleanup");
         }

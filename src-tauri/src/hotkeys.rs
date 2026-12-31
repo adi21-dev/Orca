@@ -9,7 +9,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY};
 
 type Bindings = [u8; 4];
-type Update = (Bindings, mpsc::Sender<Result<(), String>>);
+/// One optional message per action, in `ACTIONS` order; `None` means registered or off.
+type Failures = [Option<String>; 4];
+type Update = (Bindings, mpsc::Sender<Result<Failures, String>>);
 const ACTIONS: [&str; 4] = ["start", "stop", "pause", "marker"];
 const LABELS: [&str; 4] = ["Start", "Stop", "Pause or resume", "Add marker"];
 
@@ -43,33 +45,40 @@ fn unregister(id: i32) {
     }
 }
 
-fn apply(current: &mut Bindings, requested: Bindings) -> Result<(), String> {
+/// Registers each shortcut independently so one taken key does not block the others.
+/// Failed actions are reported and stored as `Off` in `current`.
+fn apply(current: &mut Bindings, requested: Bindings) -> Result<Failures, String> {
     validate(requested)?;
     // Use the function key itself as the ID so unchanged shortcuts stay registered
     // and swapping two actions does not release or re-register either key.
-    let mut added = Vec::new();
+    let mut failures: Failures = Default::default();
+    let mut next: Bindings = [0; 4];
     for (index, key) in requested.into_iter().enumerate() {
-        if key == 0 || current.contains(&key) {
+        if key == 0 {
             continue;
         }
-        if !register(i32::from(key), key) {
-            for key in added {
-                unregister(i32::from(key));
-            }
-            return Err(format!(
+        if current.contains(&key) || register(i32::from(key), key) {
+            next[index] = key;
+        } else {
+            failures[index] = Some(format!(
                 "{} shortcut Ctrl+Alt+F{key} is unavailable. Choose another key.",
                 LABELS[index]
             ));
         }
-        added.push(key);
     }
     for key in *current {
-        if key != 0 && !requested.contains(&key) {
+        if key != 0 && !next.contains(&key) {
             unregister(i32::from(key));
         }
     }
-    *current = requested;
-    Ok(())
+    *current = next;
+    Ok(failures)
+}
+
+fn log_failures(failures: &Failures) {
+    for failure in failures.iter().flatten() {
+        tracing::warn!(%failure, "recording shortcut not registered");
+    }
 }
 
 pub(crate) fn start(app: AppHandle) -> Hotkeys {
@@ -81,16 +90,17 @@ pub(crate) fn start(app: AppHandle) -> Hotkeys {
             let _guard = storage.begin_recording()?;
             Database::open(&storage.paths()?.data_root)?.recording_hotkeys()
         })();
-        if let Ok(saved) = load
-            && let Err(error) = apply(&mut current, saved)
-        {
-            tracing::warn!(%error, "unable to restore saved recording shortcuts");
+        if let Ok(saved) = load {
+            match apply(&mut current, saved) {
+                Ok(failures) => log_failures(&failures),
+                Err(error) => tracing::warn!(%error, "unable to restore saved recording shortcuts"),
+            }
         }
         loop {
             match receive.recv_timeout(Duration::from_millis(25)) {
                 Ok((requested, reply)) => {
                     let previous = current;
-                    let result = apply(&mut current, requested).and_then(|()| {
+                    let result = apply(&mut current, requested).and_then(|failures| {
                         let saved = (|| -> anyhow::Result<()> {
                             let storage = app.state::<StorageManager>();
                             let _guard = storage.begin_recording()?;
@@ -102,7 +112,8 @@ pub(crate) fn start(app: AppHandle) -> Hotkeys {
                             let _ = apply(&mut current, previous);
                             return Err("Could not save recording shortcuts.".into());
                         }
-                        Ok(())
+                        log_failures(&failures);
+                        Ok(failures)
                     });
                     let _ = reply.send(result);
                 }
@@ -148,7 +159,7 @@ pub(crate) fn get_recording_hotkeys(
 pub(crate) async fn set_recording_hotkeys(
     hotkeys: tauri::State<'_, Hotkeys>,
     bindings: Bindings,
-) -> Result<(), String> {
+) -> Result<Failures, String> {
     let send = hotkeys.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (reply, response) = mpsc::channel();
@@ -169,5 +180,13 @@ mod tests {
         assert!(super::validate([0, 0, 1, 11]).is_ok());
         assert!(super::validate([1, 0, 1, 0]).is_err());
         assert!(super::validate([0, 12, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn off_bindings_need_no_registration_and_report_no_failures() {
+        let mut current = [0; 4];
+        let failures = super::apply(&mut current, [0; 4]).expect("apply");
+        assert_eq!(current, [0; 4]);
+        assert!(failures.iter().all(Option::is_none));
     }
 }

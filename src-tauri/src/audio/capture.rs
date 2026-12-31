@@ -77,7 +77,7 @@ pub(super) struct CaptureContext<'a> {
     pub(super) stop_bytes: u64,
     pub(super) tx: &'a mpsc::SyncSender<AudioMessage>,
     pub(super) transcription_failed: &'a AtomicBool,
-    pub(super) heartbeat_tx: &'a mpsc::SyncSender<()>,
+    pub(super) heartbeat_tx: &'a mpsc::SyncSender<u64>,
     pub(super) captured_ms: &'a AtomicU64,
 }
 
@@ -142,7 +142,9 @@ pub(super) fn run_capture(
             sys.checkpoint_wav()?;
             mic.checkpoint_native()?;
             sys.checkpoint_native()?;
-            let _ = ctx.heartbeat_tx.try_send(());
+            let _ = ctx
+                .heartbeat_tx
+                .try_send(progress.active_elapsed.as_millis() as u64);
             last_heartbeat = now;
         }
 

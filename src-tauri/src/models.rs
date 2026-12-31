@@ -81,6 +81,19 @@ pub(crate) struct MeetingSummaryDto {
     pub active_version_id: Option<i64>,
     #[ts(type = "number")]
     pub version_count: u64,
+    #[ts(type = "number")]
+    pub word_count: u64,
+    /// Approximation: latest of end time, start+duration, or newest transcript version.
+    #[ts(type = "number")]
+    pub last_modified_ms: u64,
+    /// "none" | "draft" (live segments only) | "ready" (an active transcript version exists).
+    pub transcript_state: String,
+    #[ts(type = "number | null")]
+    pub job_id: Option<i64>,
+    pub job_type: Option<String>,
+    pub job_status: Option<String>,
+    pub job_progress: f64,
+    pub job_error: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, TS)]
@@ -138,6 +151,14 @@ pub(crate) struct RecordingDetails {
     pub active_duration_ms: i64,
     pub app_version: String,
     pub sources: Vec<RecordingSourceDetails>,
+    pub capture_events: Vec<CaptureEventDetails>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CaptureEventDetails {
+    pub time_ms: i64,
+    pub kind: String,
+    pub detail: String,
 }
 
 #[derive(Serialize)]

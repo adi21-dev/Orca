@@ -474,21 +474,35 @@ pub(crate) async fn check_recording_playback_files(
     .map_err(|e| format!("{e:#}"))
 }
 
+/// FR-L8: Trash keeps items for 30 days unless the user explicitly chooses otherwise.
+/// A stored `0` means the user turned automatic deletion off; a missing key means they never chose.
+const DEFAULT_TRASH_RETENTION_DAYS: u32 = 30;
+const MIN_TRASH_RETENTION_DAYS: u32 = 30;
+const MAX_TRASH_RETENTION_DAYS: u32 = 3650;
+
 fn retention_days(db: &Database) -> Result<u32> {
     use rusqlite::OptionalExtension;
-    let days = db
+    let stored = db
         .connection
         .query_row(
             "SELECT value FROM settings WHERE key='trash_retention_days'",
             [],
             |r| r.get::<_, String>(0),
         )
-        .optional()?
-        .map(|value| value.parse::<u32>())
-        .transpose()?
-        .unwrap_or(0);
-    ensure!(days <= 3650, "Invalid stored Trash retention period");
-    Ok(days)
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(DEFAULT_TRASH_RETENTION_DAYS);
+    };
+    let days = stored.parse::<u32>()?;
+    ensure!(
+        days <= MAX_TRASH_RETENTION_DAYS,
+        "Invalid stored Trash retention period"
+    );
+    Ok(match days {
+        0 => 0,
+        // Values below the floor can only come from older builds; never purge sooner than the floor.
+        _ => days.max(MIN_TRASH_RETENTION_DAYS),
+    })
 }
 
 fn expired_trash(db: &Database, now: i64, days: u32) -> Result<Vec<String>> {
@@ -496,6 +510,27 @@ fn expired_trash(db: &Database, now: i64, days: u32) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let cutoff = now.saturating_sub(i64::from(days) * 86_400_000);
+    // The default was never chosen by the user, so items trashed before it existed
+    // get the full period from the first time it applied.
+    let chosen: bool = db.connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key='trash_retention_days')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !chosen {
+        db.connection.execute(
+            "INSERT OR IGNORE INTO settings(key,value) VALUES ('trash_default_since_ms',?1)",
+            [now.to_string()],
+        )?;
+        let since: String = db.connection.query_row(
+            "SELECT value FROM settings WHERE key='trash_default_since_ms'",
+            [],
+            |r| r.get(0),
+        )?;
+        if since.parse::<i64>()? > cutoff {
+            return Ok(Vec::new());
+        }
+    }
     let mut statement = db
         .connection
         .prepare("SELECT id FROM meetings WHERE deleted_at_ms<=?1 ORDER BY deleted_at_ms,id")?;
@@ -521,8 +556,8 @@ pub(crate) fn set_trash_retention(
 ) -> Result<(), String> {
     (|| -> Result<_> {
         ensure!(
-            days <= 3650,
-            "Enter 1 to 3650 days, or turn automatic deletion off"
+            days == 0 || (MIN_TRASH_RETENTION_DAYS..=MAX_TRASH_RETENTION_DAYS).contains(&days),
+            "Enter 30 to 3650 days, or turn automatic deletion off"
         );
         let _guard = storage.begin_recording()?;
         let db = Database::open(&storage.paths()?.data_root)?;
@@ -694,9 +729,39 @@ mod tests {
     }
 
     #[test]
+    fn default_retention_gives_existing_trash_a_full_period() -> Result<()> {
+        let (root, _, db) = fixture()?;
+        let day = 86_400_000;
+        assert!(expired_trash(&db, 100 * day, 30)?.is_empty());
+        assert!(expired_trash(&db, 130 * day - 1, 30)?.is_empty());
+        assert_eq!(expired_trash(&db, 130 * day, 30)?, vec!["m"]);
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn expiration_requires_opt_in_and_uses_time_in_trash() -> Result<()> {
         let (root, _, db) = fixture()?;
-        assert_eq!(retention_days(&db)?, 0);
+        assert_eq!(
+            retention_days(&db)?,
+            30,
+            "unchosen retention defaults to 30 days"
+        );
+        db.connection.execute(
+            "INSERT INTO settings(key,value) VALUES ('trash_retention_days','0')",
+            [],
+        )?;
+        assert_eq!(retention_days(&db)?, 0, "explicit off is respected");
+        db.connection.execute(
+            "UPDATE settings SET value='5' WHERE key='trash_retention_days'",
+            [],
+        )?;
+        assert_eq!(
+            retention_days(&db)?,
+            30,
+            "stored periods never purge sooner than 30 days"
+        );
         assert!(expired_trash(&db, 86_400_001, 0)?.is_empty());
         assert!(expired_trash(&db, 86_400_000, 1)?.is_empty());
         assert_eq!(expired_trash(&db, 86_400_001, 1)?, vec!["m"]);

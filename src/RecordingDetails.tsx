@@ -10,7 +10,23 @@ interface Details {
   active_duration_ms: number;
   app_version: string;
   sources: { name: string; device: string; codec: string; size_bytes: number; status: string }[];
+  capture_events: { time_ms: number; kind: string; detail: string }[];
 }
+
+const captureEventLabels: Record<string, string> = {
+  paused: "Recording paused",
+  resumed: "Recording resumed",
+  device_lost: "Audio device lost",
+  device_reconnected: "Audio device reconnected",
+  default_changed: "Default audio device changed",
+  audio_gap: "Audio gap",
+  sleep_or_stall: "Capture stalled; devices reopened",
+  low_disk_warning: "Low disk space warning",
+  low_disk_stop: "Stopped for low disk space",
+};
+
+// Device details are raw endpoint IDs, so only gap and disk events show their detail.
+const detailedCaptureEvents = new Set(["audio_gap", "low_disk_warning", "low_disk_stop"]);
 
 export default function RecordingDetails({ meeting, version }: { meeting: MeetingSummaryDto; version?: TranscriptVersionDto | null }) {
   const [open, setOpen] = useState(false);
@@ -56,6 +72,15 @@ export default function RecordingDetails({ meeting, version }: { meeting: Meetin
         return <li key={source.name}>{sourceNames[source.name] ?? source.name} · {source.codec.toUpperCase()}{size} · {available ? source.status : "Playback file unavailable"}
           {source.device && " · " + source.device}</li>;
       })}</ul> : null}
+      {details?.capture_events.some((event) => event.kind in captureEventLabels) ? <section aria-label="Capture events">
+        <h4>Capture events</h4>
+        <ul>{details.capture_events.filter((event) => event.kind in captureEventLabels).map((event, index) => (
+          <li key={`${event.time_ms}-${event.kind}-${index}`}>
+            {formatTime(event.time_ms)} · {captureEventLabels[event.kind]}
+            {detailedCaptureEvents.has(event.kind) && event.detail ? ` · ${event.detail}` : ""}
+          </li>
+        ))}</ul>
+      </section> : null}
     </>}
   </details>;
 }

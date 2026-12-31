@@ -1,6 +1,6 @@
 import type { TranscriptionSettingsDto } from "./api/bindings/TranscriptionSettingsDto";
 import { useEffect, useState } from "react";
-import { getAutomaticTranscription, setAutomaticTranscription, getAutoDiarize, setAutoDiarize, getIdlePluggedScheduling, setIdlePluggedScheduling, getTranscriptionSettings, setTranscriptionSettings, getDefaultFinalModel, listModels } from "./api/recorder";
+import { getAutomaticTranscription, setAutomaticTranscription, getAutoDiarize, setAutoDiarize, getIdlePluggedScheduling, setIdlePluggedScheduling, getLivePreviewEnabled, setLivePreviewEnabled, getTranscriptionSettings, setTranscriptionSettings, getDefaultFinalModel, listModels } from "./api/recorder";
 
 const MAX_VOCABULARY_TERMS = 200;
 const MAX_TERM_LENGTH = 64;
@@ -19,6 +19,7 @@ export default function TranscriptionSettings() {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [idleOnly, setIdleOnly] = useState<boolean | null>(null);
+  const [livePreview, setLivePreview] = useState<boolean | null>(null);
   const [punctuation, setPunctuation] = useState<boolean | null>(null);
   const [language, setLanguage] = useState("");
   const [vocabularyText, setVocabularyText] = useState("");
@@ -33,6 +34,8 @@ export default function TranscriptionSettings() {
     getAutoDiarize().then((value) => { if (active) setAutoDiarizeEnabled(value); })
       .catch((cause) => { if (active) setError(String(cause)); });
     getIdlePluggedScheduling().then((value) => { if (active) setIdleOnly(value); })
+      .catch((cause) => { if (active) setError(String(cause)); });
+    getLivePreviewEnabled().then((value) => { if (active) setLivePreview(value); })
       .catch((cause) => { if (active) setError(String(cause)); });
     getTranscriptionSettings().then((value) => {
       if (!active) return;
@@ -86,6 +89,13 @@ export default function TranscriptionSettings() {
     finally { setSaving(false); }
   };
 
+  const updateLivePreview = async (value: boolean) => {
+    setSaving(true); setError(null);
+    try { await setLivePreviewEnabled(value); setLivePreview(value); }
+    catch (cause) { setError(String(cause)); }
+    finally { setSaving(false); }
+  };
+
   return <>
   <section className="orca-card" aria-label="Transcription scheduling">
     <h2>Transcription scheduling</h2>
@@ -96,6 +106,9 @@ export default function TranscriptionSettings() {
     <label><input type="checkbox" checked={idleOnly === true} disabled={idleOnly === null || saving}
       onChange={(event) => void updateIdle(event.target.checked)} /> Start queued jobs only when plugged in and idle for five minutes</label>
     <p>Uses the first available speech model once one is installed. Jobs wait until recording finishes and battery is above 20% or plugged in.</p>
+    <label><input type="checkbox" checked={livePreview === true} disabled={livePreview === null || saving}
+      onChange={(event) => void updateLivePreview(event.target.checked)} /> Show live draft transcript while recording</label>
+    <p>Draft text is never saved. Turning this off does not affect recording or the final transcript.</p>
     {error && <p role="alert">Unable to update transcription settings: {error}</p>}
   </section>
   <section className="orca-card" aria-label="Transcription options">

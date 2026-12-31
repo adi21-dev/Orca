@@ -179,15 +179,18 @@ export default function StorageSettingsPanel({ disabled }: Props) {
     } finally { setIsBusy(false); }
   };
 
-  const handleMigrate = async (mode: StorageMigrationMode) => {
-    if (!destination.trim() || isBusy || disabled) return;
+  const handleMigrate = async (
+    mode: StorageMigrationMode,
+    target: string = destination.trim(),
+  ) => {
+    if (!target || isBusy || disabled) return;
     setIsBusy(true);
     setError(null);
     setMessage(null);
     setWarnings([]);
     setProgress(null);
     try {
-      const validation = await checkStorageLocation(destination.trim());
+      const validation = await checkStorageLocation(target);
       const locationWarnings = validation.warnings.map(
         (warning) => `${validation.path}: ${warning}`,
       );
@@ -200,7 +203,7 @@ export default function StorageSettingsPanel({ disabled }: Props) {
       ) {
         return;
       }
-      const updatedSettings = await migrateStorage(destination.trim(), mode);
+      const updatedSettings = await migrateStorage(target, mode);
       setSettings(updatedSettings);
       setDestination("");
       setMigration(await getStorageMigrationState());
@@ -213,6 +216,9 @@ export default function StorageSettingsPanel({ disabled }: Props) {
       );
     } catch (cause) {
       setError(String(cause));
+      void getStorageMigrationState()
+        .then(setMigration)
+        .catch(() => undefined);
     } finally {
       setIsBusy(false);
     }
@@ -372,6 +378,23 @@ export default function StorageSettingsPanel({ disabled }: Props) {
                 Start fresh
               </button>
             </div>
+
+            {migration && !migration.switched && (
+              <div className="orca-banner orca-banner-info" role="status">
+                <span>
+                  An earlier {migration.mode.replace("_", " ")} to {migration.destination_root} did not finish.
+                  Resume it to copy the remaining files and verify them before switching.
+                </span>
+                <button
+                  type="button"
+                  className="orca-btn orca-btn-sm"
+                  onClick={() => void handleMigrate(migration.mode, migration.destination_root)}
+                  disabled={disabled || isBusy}
+                >
+                  Resume migration
+                </button>
+              </div>
+            )}
 
             {progress && (
               <div>

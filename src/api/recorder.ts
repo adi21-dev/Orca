@@ -203,6 +203,11 @@ export function subscribeToRecoveredRecordings(handler: () => void): Promise<() 
   return listen("recordings-recovered", () => handler());
 }
 
+/** Returns true once if recovery found interrupted recordings since the last check. */
+export async function takeRecoveryNotice(): Promise<boolean> {
+  try { return (await invoke("take_recovery_notice")) === true; } catch (error) { return rethrow(error); }
+}
+
 export function subscribeToSleepStop(handler: () => void): Promise<() => void> {
   return listen("recording-sleep-stop", () => handler());
 }
@@ -473,7 +478,7 @@ export type MeetingJob = [number, string, string, number, string | null, boolean
 
 export interface QueueJob {
   id: number; meeting_id: string; meeting_title: string; status: string; phase: string;
-  progress: number; error: string | null; position: number | null;
+  progress: number; error: string | null; position: number | null; job_type: string;
 }
 
 export async function getAutomaticModelBlockedCount(): Promise<number> {
@@ -494,7 +499,8 @@ export async function getProcessingQueue(): Promise<QueueJob[]> {
         typeof job.meeting_title === "string" && typeof job.status === "string" &&
         typeof job.phase === "string" && typeof job.progress === "number" &&
         (job.error === null || typeof job.error === "string") &&
-        (job.position === null || typeof job.position === "number");
+        (job.position === null || typeof job.position === "number") &&
+        (job.job_type === "retranscribe" || job.job_type === "diarize");
     })) throw new Error("Invalid processing queue response.");
     return result as QueueJob[];
   } catch (error) { return rethrow(error); }
@@ -584,6 +590,18 @@ export async function getAutoDiarize(): Promise<boolean> {
     if (typeof value !== "boolean") throw new Error("Invalid speaker identification setting.");
     return value;
   } catch (error) { return rethrow(error); }
+}
+
+export async function getLivePreviewEnabled(): Promise<boolean> {
+  try {
+    const value: unknown = await invoke("get_live_preview_enabled");
+    if (typeof value !== "boolean") throw new Error("Invalid live preview setting.");
+    return value;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function setLivePreviewEnabled(enabled: boolean): Promise<void> {
+  try { await invoke("set_live_preview_enabled", { enabled }); } catch (error) { return rethrow(error); }
 }
 
 export async function setAutoDiarize(enabled: boolean): Promise<void> {
@@ -757,8 +775,15 @@ export async function getRecordingHotkeys(): Promise<RecordingHotkeys> {
   } catch (error) { return rethrow(error); }
 }
 
-export async function setRecordingHotkeys(bindings: RecordingHotkeys): Promise<void> {
-  try { await invoke("set_recording_hotkeys", { bindings }); } catch (error) { return rethrow(error); }
+/** One entry per action (start, stop, pause, marker); `null` when that shortcut registered or is off. */
+export type RecordingHotkeyFailures = [string | null, string | null, string | null, string | null];
+
+export async function setRecordingHotkeys(bindings: RecordingHotkeys): Promise<RecordingHotkeyFailures> {
+  try {
+    const value: unknown = await invoke("set_recording_hotkeys", { bindings });
+    const failures = Array.isArray(value) ? value : [];
+    return [0, 1, 2, 3].map((index) => (typeof failures[index] === "string" ? failures[index] : null)) as RecordingHotkeyFailures;
+  } catch (error) { return rethrow(error); }
 }
 
 export async function updateActiveRecording(field: "title" | "tag", value: string): Promise<void> {

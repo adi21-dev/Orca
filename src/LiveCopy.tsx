@@ -4,8 +4,16 @@ import { listen } from "@tauri-apps/api/event";
 type Line = { time_ms: number; end_ms: number; speaker: string; text: string };
 
 import { selectedSpeech } from "./transcriptCopy";
+import type { TranscriptPartialEvent } from "./api/bindings/TranscriptPartialEvent";
 
-export default function LiveCopy({ lines }: { lines: readonly Line[] }) {
+// Visible draft text is still speaking, so it always falls inside "last N min".
+function draftAsLine(draft: TranscriptPartialEvent): Line {
+  const text = (draft.committed + draft.tentative).trim();
+  const speaker = (draft.source === "microphone" ? "You" : "Remote") + " (draft)";
+  return { time_ms: draft.start_ms, end_ms: Number.POSITIVE_INFINITY, speaker, text };
+}
+
+export default function LiveCopy({ lines, drafts = [] }: { lines: readonly Line[]; drafts?: readonly TranscriptPartialEvent[] }) {
   const [minutes, setMinutes] = useState("5");
   const [message, setMessage] = useState("");
   const clockRef = useRef<number | null>(null);
@@ -37,7 +45,8 @@ export default function LiveCopy({ lines }: { lines: readonly Line[] }) {
       return;
     }
     const cutoff = recent ? Number(clockRef.current) - count * 60_000 : -Infinity;
-    const text = lines.filter((line) => line.end_ms >= cutoff)
+    const all = [...lines, ...drafts.filter((draft) => draft.committed || draft.tentative).map(draftAsLine)];
+    const text = all.filter((line) => line.end_ms >= cutoff)
       .sort((a, b) => a.time_ms - b.time_ms)
       .map((line) => line.speaker + ": " + line.text).join("\n");
     void copy(text);

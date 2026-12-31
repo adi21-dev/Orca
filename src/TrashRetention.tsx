@@ -25,10 +25,11 @@ export default function TrashRetention({ disabled }: { disabled: boolean }) {
   }}>
     <label><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)}
       disabled={disabled || busy || saved === null} /> Automatically delete expired Trash</label>
-    {enabled && <label>Days to keep in Trash <input type="number" min="1" max="3650" step="1" value={days}
+    <p className="orca-meta">Default is 30 days. Items are counted from when they entered Trash, and automatic deletion never runs sooner than 30 days.</p>
+    {enabled && <label>Days to keep in Trash <input type="number" min="30" max="3650" step="1" value={days}
       disabled={disabled || busy} onChange={(e) => setDays(e.target.value)} /></label>}
     <button type="submit" disabled={disabled || busy || saved === null || saved === next ||
-      (enabled && (!Number.isInteger(next) || next < 1 || next > 3650))}>Save Trash retention</button>
+      (enabled && (!Number.isInteger(next) || next < 30 || next > 3650))}>Save Trash retention</button>
     {message && <p role="status">{message}</p>}
   </form>;
 }

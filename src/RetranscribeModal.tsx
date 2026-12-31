@@ -8,8 +8,9 @@ import {
   type MeetingJob,
   listModels,
   getDefaultFinalModel,
-  startRetranscription,
+  getDefaultVadModel,
   retryRetranscription,
+  startRetranscription,
   type ModelInfoDto,
   type RetranscriptionProgressDto,
 } from "./api/recorder";
@@ -73,14 +74,16 @@ export default function RetranscribeModal({
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
-    Promise.all([listModels(), getDefaultFinalModel()])
-      .then(([result, preferred]) => {
+    Promise.all([listModels(), getDefaultFinalModel(), getDefaultVadModel()])
+      .then(([result, preferred, preferredVad]) => {
         if (cancelled) return;
         setModels(result);
         setError(null);
         const defaultAsr = result.find((m) => m.roles.includes("asr") && (!preferred || m.id === preferred));
         setSelectedAsrId(defaultAsr?.id ?? "");
         if (preferred && !defaultAsr) setError("The default transcription model is unavailable. Choose another model or update the default in settings.");
+        const defaultVad = result.find((m) => m.roles.includes("vad") && m.id === preferredVad);
+        setSelectedVadId(defaultVad?.id ?? "");
         const defaultDiarize = result.find((m) => m.roles.includes("diarize"));
         if (defaultDiarize) {
           setSelectedDiarizeId((prev) => prev || defaultDiarize.id);
@@ -124,6 +127,8 @@ export default function RetranscribeModal({
     selectedDiarizer.max_speakers !== null &&
     requestedSpeakers !== null &&
     requestedSpeakers > selectedDiarizer.max_speakers;
+  const autoExceedsDiarizerLimit =
+    selectedDiarizer !== null && selectedDiarizer.max_speakers !== null && requestedSpeakers === null;
 
   const handleStart = async () => {
     if (!selectedAsrId || submitting || isRunning) return;
@@ -314,6 +319,13 @@ export default function RetranscribeModal({
                   <p className="orca-hint orca-hint-warn">
                     Selected model supports up to {selectedDiarizer.max_speakers} speakers; extra
                     speakers may be grouped together.
+                  </p>
+                )}
+                {autoExceedsDiarizerLimit && (
+                  <p className="orca-hint orca-hint-warn">
+                    Automatic detection is limited to {selectedDiarizer.max_speakers} speakers. If this
+                    meeting has more remote speakers, extra speakers may be grouped together; correct
+                    their labels in the Speakers tab.
                   </p>
                 )}
               </div>

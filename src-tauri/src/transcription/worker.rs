@@ -599,6 +599,13 @@ pub(crate) fn spawn(
     finished: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
+        // Read once per recording; capture keeps draining audio either way.
+        let live_preview = Database::open(&data_root)
+            .and_then(|db| db.live_preview_enabled())
+            .unwrap_or(true);
+        if !live_preview {
+            tracing::info!("live preview disabled; recording continues without draft text");
+        }
         let ctx = Arc::new(LaneContext {
             app,
             meeting_id,
@@ -619,7 +626,7 @@ pub(crate) fn spawn(
                     time_ms,
                     samples,
                 } => {
-                    if samples.is_empty() {
+                    if samples.is_empty() || !live_preview {
                         continue;
                     }
                     let lane = lanes

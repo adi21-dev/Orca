@@ -9,10 +9,10 @@ import type { RecordingPlayerHandle } from "../RecordingPlayer";
 import RecordingPlayer from "../RecordingPlayer";
 import SpeakerOverview from "../SpeakerOverview";
 import { useTranscriptView } from "../hooks/useTranscriptView";
+import { useLiveDrafts } from "../hooks/useLiveDrafts";
 import { useAppContext, useMeetingsState, useRecordingState, useTranscriptState, useUiState } from "../state/AppStoresContext";
 import { findSelectedMeeting } from "../state/transcriptView";
 import FirstRunModels from "./FirstRunModels";
-import StatusBanners from "./StatusBanners";
 import StudioToolbar from "./StudioToolbar";
 import TranscriptHeader from "./TranscriptHeader";
 import TranscriptList from "./TranscriptList";
@@ -32,6 +32,7 @@ export default function StudioView({ playerRef }: StudioViewProps) {
   const { showTranscript } = useTranscriptView();
   const visible = useUiState(s => s.activeView === "studio");
   const hasModel = useUiState((s) => s.hasTranscriptionModel);
+  const liveDrafts = useLiveDrafts();
 
   const [active, setActive] = useState<number | null>(null);
   const [follow, setFollow] = useState(true);
@@ -66,7 +67,6 @@ export default function StudioView({ playerRef }: StudioViewProps) {
         </svg>
       </div>}
       <StudioToolbar />
-      <StatusBanners />
       {hasModel === false && <FirstRunModels />}
 
       {isSavedMeeting && (selectedMeeting.status === "interrupted" || selectedMeeting.status === "failed") && (
@@ -95,7 +95,7 @@ export default function StudioView({ playerRef }: StudioViewProps) {
       {idle && <p className="idle-tip">Choose your inputs above to record a meeting. Open Library to search saved transcripts.</p>}
       {!idle && <section className="orca-card" aria-label="Transcript workspace">
         <TranscriptHeader />
-        {isRecording && <LiveCopy lines={lines} />}
+        {isRecording && <LiveCopy lines={lines} drafts={liveDrafts.drafts} />}
         {isSavedMeeting && showTranscript && <label className="orca-follow"><input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} /> Follow playback</label>}
         <TranscriptList key={selectedMeetingId ?? "live"} onSeek={seek} activeId={active} />
         {isRecording && <LivePreview />}

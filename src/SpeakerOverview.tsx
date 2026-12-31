@@ -25,12 +25,20 @@ export function speakerSummaries(segments: TranscriptSegmentDto[]) {
   });
 }
 
+export const SORTFORMER_MAX_SPEAKERS = 4;
+
 export default function SpeakerOverview({ segments, onSeek, detail, onProfileSaved }: Props) {
   const speakers = speakerSummaries(segments);
   if (!speakers.length) return null;
+  const remoteCount = speakers.filter((speaker) => speaker.source === "system").length;
   return <section className="orca-card" aria-label="Speakers">
     <h2 className="orca-card-title">Speakers</h2>
     <p>Talk time is estimated from transcript segment durations.</p>
+    {remoteCount > 0 && <p className={remoteCount > SORTFORMER_MAX_SPEAKERS ? "orca-hint orca-hint-warn" : "orca-hint"}>
+      {remoteCount > SORTFORMER_MAX_SPEAKERS
+        ? `${remoteCount} remote speakers were found, but the diarization model supports up to ${SORTFORMER_MAX_SPEAKERS} at once. Some voices may be grouped together; rename or reassign segments to correct them.`
+        : `${remoteCount} of up to ${SORTFORMER_MAX_SPEAKERS} remote speakers (diarization model limit).`}
+    </p>}
     <ul>{speakers.map(({ source, speaker, intervals, totalMs, sampleMs }) => <li key={JSON.stringify([source, speaker])}>
       {speaker} ({source}) — {Math.floor(totalMs / 60000)}m {String(Math.floor(totalMs / 1000) % 60).padStart(2, "0")}s · {intervals.length} segments{" "}
       {detail?.selected_version && onProfileSaved && <SpeakerProfile

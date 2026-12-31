@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Emitter, Manager};
-use transcribe_cpp::{DiarizeOptions, Model, Role, SpeakerSegment};
+use transcribe_cpp::{Backend, DiarizeOptions, Model, ModelOptions, Role, SpeakerSegment};
 
 const SAMPLE_RATE: usize = 16_000;
 const SILENCE_RMS_THRESHOLD: f32 = 0.001;
@@ -875,6 +875,25 @@ pub(super) fn run_job(
     Ok((version_id, combined_warning))
 }
 
+/// Loads a diarization model on the automatic backend, retrying on CPU when that fails.
+fn load_diarizer(path: &std::path::Path) -> Result<Model> {
+    let options = ModelOptions {
+        backend: Backend::Auto,
+        ..Default::default()
+    };
+    match Model::load_with(path, &options) {
+        Ok(model) => Ok(model),
+        Err(error) => {
+            tracing::warn!(%error, "automatic backend could not load diarizer, retrying on CPU");
+            let cpu = ModelOptions {
+                backend: Backend::Cpu,
+                ..Default::default()
+            };
+            Model::load_with(path, &cpu).map_err(Into::into)
+        }
+    }
+}
+
 /// Runs the diarizer over system audio. Returns `None`, with a warning, when the model cannot diarize.
 #[allow(clippy::too_many_arguments)]
 fn diarize_remote(
@@ -888,7 +907,7 @@ fn diarize_remote(
 ) -> Result<Option<(Vec<SpeakerSegment>, u32)>> {
     db.update_job_phase(job_id, "diarizing", 0.15)?;
 
-    let d_model = Model::load(&diarizer_resolved.path).with_context(|| {
+    let d_model = load_diarizer(&diarizer_resolved.path).with_context(|| {
         format!(
             "failed to load diarization model {}",
             diarizer_resolved.info.file_name
@@ -1045,11 +1064,24 @@ fn run_diarize_job(
 
     check_cancelled(cancel_token)?;
     db.update_job_phase(job_id, "saving", 0.95)?;
+    let previous_turns: Vec<SpeakerSegment> = db
+        .active_speaker_turns(meeting_id)?
+        .into_iter()
+        .map(|(speaker_id, t0_ms, t1_ms)| SpeakerSegment {
+            speaker_id,
+            t0_ms,
+            t1_ms,
+            p: 1.0,
+        })
+        .collect();
     let relabeled: Vec<NewSegment> = db
         .active_version_segments(meeting_id)?
         .into_iter()
         .flat_map(|VersionSegment { segment, is_edited }| {
-            if segment.source == "system" && !is_edited {
+            if segment.source == "system"
+                && !is_edited
+                && was_automatically_labeled(&segment, &previous_turns)
+            {
                 relabel_segment(segment, &turns)
             } else {
                 vec![segment]
@@ -1122,6 +1154,22 @@ fn relabel_segment(segment: NewSegment, turns: &[SpeakerSegment]) -> Vec<NewSegm
     let mut segment = segment;
     segment.speaker_label = assign_speaker_for_window(segment.start_ms, segment.end_ms, turns);
     vec![segment]
+}
+
+/// True when the segment's current label is what automatic relabeling with `previous_turns`
+/// would produce. Other labels were set by hand (rename, reassignment) and must survive.
+fn was_automatically_labeled(segment: &NewSegment, previous_turns: &[SpeakerSegment]) -> bool {
+    if previous_turns.is_empty() {
+        // Never diarized: only the default labels are known to be automatic.
+        return segment.speaker_label == "Remote"
+            || segment
+                .speaker_label
+                .strip_prefix("Remote ")
+                .is_some_and(|id| id.parse::<u32>().is_ok());
+    }
+    relabel_segment(segment.clone(), previous_turns)
+        .iter()
+        .any(|part| part.speaker_label == segment.speaker_label)
 }
 
 pub(super) struct ChunkTranscript {
@@ -1351,6 +1399,7 @@ mod tests {
     use super::{
         ChunkTranscript, DIARIZE_PIECE_SAMPLES, DiarizeFeed, SAMPLE_RATE,
         assign_speaker_for_window, reconcile_speaker_count, relabel_segment, stream_diarization,
+        was_automatically_labeled,
     };
     use crate::models::NewSegment;
     use transcribe_cpp::SpeakerSegment;
@@ -1392,6 +1441,28 @@ mod tests {
 
         let labels: Vec<_> = parts.iter().map(|s| s.speaker_label.as_str()).collect();
         assert_eq!(labels, ["Remote 1", "Remote 2"]);
+    }
+
+    #[test]
+    fn manual_labels_are_not_treated_as_automatic() {
+        let turns = [SpeakerSegment {
+            speaker_id: 1,
+            t0_ms: 0,
+            t1_ms: 1_000,
+            p: 1.0,
+        }];
+        let mut auto = system_segment(0, 500, None);
+        auto.speaker_label = "Remote 1".into();
+        let mut renamed = auto.clone();
+        renamed.speaker_label = "Alice".into();
+        let mut reassigned = auto.clone();
+        reassigned.speaker_label = "Remote 2".into();
+
+        assert!(was_automatically_labeled(&auto, &turns));
+        assert!(!was_automatically_labeled(&renamed, &turns));
+        assert!(!was_automatically_labeled(&reassigned, &turns));
+        assert!(was_automatically_labeled(&auto, &[]));
+        assert!(!was_automatically_labeled(&renamed, &[]));
     }
 
     #[test]

@@ -23,6 +23,28 @@ impl CaptureEventLog {
     }
 }
 
+// Rows in the shape stored in the `capture_events` table: (time_ms, type, detail).
+pub(super) fn read_logged_events(directory: &Path) -> std::io::Result<Vec<(i64, String, String)>> {
+    let text = std::fs::read_to_string(directory.join("capture_events.jsonl"))?;
+    Ok(text.lines().filter_map(parse_line).collect())
+}
+
+fn parse_line(line: &str) -> Option<(i64, String, String)> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let time_ms = i64::try_from(value.get("time_ms")?.as_u64()?).ok()?;
+    let kind = value.get("type")?.as_str()?.to_owned();
+    let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+    Some((time_ms, kind, join_detail(text("source"), text("detail"))))
+}
+
+fn join_detail(source: &str, detail: &str) -> String {
+    match (source.is_empty(), detail.is_empty()) {
+        (true, _) => detail.to_owned(),
+        (false, true) => source.to_owned(),
+        (false, false) => format!("{source}: {detail}"),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SignalWarnings {
     system_quiet_ms: u64,
@@ -80,7 +102,22 @@ impl SignalWarnings {
 
 #[cfg(test)]
 mod tests {
-    use super::SignalWarnings;
+    use super::{SignalWarnings, parse_line};
+
+    #[test]
+    fn parses_logged_events_for_the_capture_table() {
+        assert_eq!(
+            parse_line(
+                r#"{"time_ms":1500,"type":"audio_gap","source":"microphone","detail":"120 ms"}"#
+            ),
+            Some((1500, "audio_gap".into(), "microphone: 120 ms".into()))
+        );
+        assert_eq!(
+            parse_line(r#"{"time_ms":2000,"type":"paused","source":"","detail":""}"#),
+            Some((2000, "paused".into(), String::new()))
+        );
+        assert_eq!(parse_line("not json"), None);
+    }
 
     #[test]
     fn signal_warnings_require_sustained_levels_and_exclude_paused_time() {

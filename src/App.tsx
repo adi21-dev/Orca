@@ -4,11 +4,13 @@ import RetranscribeModal from "./RetranscribeModal";
 import type { RecordingPlayerHandle } from "./RecordingPlayer";
 import SettingsView from "./components/SettingsView";
 import Sidebar from "./components/Sidebar";
+import StatusBanners from "./components/StatusBanners";
 import StudioView from "./components/StudioView";
 import { useRecorderEvents } from "./hooks/useRecorderEvents";
 import { useRecordingControls } from "./hooks/useRecordingControls";
 import { useSearchHitNavigation } from "./hooks/useSearchHitNavigation";
 import { AppStoresProvider, useAppContext, useMeetingsState, useUiState } from "./state/AppStoresContext";
+import { applyThemePreference, readThemePreference } from "./theme";
 
 function AppShell() {
   const { stores, actions } = useAppContext();
@@ -22,6 +24,10 @@ function AppShell() {
   useEffect(() => {
     if (mainRef.current) mainRef.current.scrollTop = 0;
   }, [activeView, selectedMeetingId]);
+
+  useEffect(() => {
+    applyThemePreference(readThemePreference());
+  }, []);
 
   useRecorderEvents();
   useRecordingControls();
@@ -40,6 +46,7 @@ function AppShell() {
       <Sidebar />
 
       <main ref={mainRef} className="orca-main">
+        <StatusBanners />
         <div hidden={activeView !== "library"}><LibraryView /></div>
         {activeView === "settings" && <SettingsView />}
         <div hidden={activeView !== "studio"}><StudioView playerRef={playerRef} /></div>

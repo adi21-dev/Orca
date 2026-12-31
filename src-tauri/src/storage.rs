@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::{Path, PathBuf},
 };
 
@@ -78,9 +78,10 @@ fn insert_version_segments(
     for seg in segments {
         tx.execute(
             "INSERT INTO segments(
-                meeting_id, version_id, source, speaker_label,
+                meeting_id, version_id, source, speaker_label, speaker_id,
                 start_ms, end_ms, text, is_edited, words_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
+             ) VALUES (?1, ?2, ?3, ?4,
+                (SELECT id FROM speakers WHERE meeting_id=?1 AND name=?4), ?5, ?6, ?7, 0, ?8)",
             params![
                 meeting_id,
                 version_id,
@@ -106,6 +107,7 @@ pub(crate) struct QueueJob {
     pub progress: f64,
     pub error: Option<String>,
     pub position: Option<i64>,
+    pub job_type: String,
 }
 
 impl Database {
@@ -168,7 +170,9 @@ impl Database {
             );
         }
 
-        Self::from_connection(connection)
+        let database = Self::from_connection(connection)?;
+        database.backfill_v1_recording_sources(&data_root.join("recordings"))?;
+        Ok(database)
     }
     fn in_memory() -> Result<Self> {
         Self::from_connection(Connection::open_in_memory()?)
@@ -348,9 +352,18 @@ impl Database {
     }
 
     pub(crate) fn update_capture_status(&self, metadata: &MeetingMetadata) -> Result<String> {
+        // Wall-clock end time is recorded when capture stops; duration_ms stays the captured (active) length.
         Ok(self.connection.query_row(
-            "UPDATE meetings SET status=?2, duration_ms=?3, active_duration_ms=?3, app_version=?4 WHERE id=?1 RETURNING title",
-            params![metadata.meeting_id, metadata.status, metadata.duration_ms, env!("CARGO_PKG_VERSION")],
+            "UPDATE meetings SET status=?2, duration_ms=?3, active_duration_ms=?3, app_version=?4,
+                ended_at_ms=CASE WHEN ?2='recording' THEN ended_at_ms ELSE ?5 END
+             WHERE id=?1 RETURNING title",
+            params![
+                metadata.meeting_id,
+                metadata.status,
+                metadata.duration_ms,
+                env!("CARGO_PKG_VERSION"),
+                current_time_ms()?
+            ],
             |row| row.get(0),
         )?)
     }
@@ -463,34 +476,32 @@ impl Database {
         kind: &str,
     ) -> rusqlite::Result<Vec<ScoredSearchHit>> {
         let mut statement = self.connection.prepare(
-            "SELECT s.meeting_id, s.start_ms, s.source, s.speaker_label,
-                    snippet(segments_fts, ?2, char(1), char(2), '…', 12),
-                    bm25(segments_fts)
-             FROM segments_fts
-             JOIN segments s ON s.id = segments_fts.rowid
-             JOIN meetings m ON m.id = s.meeting_id
-             WHERE segments_fts MATCH ?1
-               AND m.deleted_at_ms IS NULL
-               AND s.version_id IS m.active_version_id
-             ORDER BY segments_fts.rowid",
+            "WITH matches AS MATERIALIZED (
+                 SELECT s.meeting_id, s.start_ms, s.source, s.speaker_label,
+                        snippet(segments_fts, ?2, char(1), char(2), '…', 12) AS snippet,
+                        bm25(segments_fts) AS score, segments_fts.rowid AS segment_id
+                 FROM segments_fts
+                 JOIN segments s ON s.id = segments_fts.rowid
+                 JOIN meetings m ON m.id = s.meeting_id
+                 WHERE segments_fts MATCH ?1
+                   AND m.deleted_at_ms IS NULL
+                   AND s.version_id IS m.active_version_id
+             ),
+             ranked AS (
+                 SELECT *, ROW_NUMBER() OVER (
+                     PARTITION BY meeting_id ORDER BY score, start_ms, segment_id
+                 ) AS meeting_hit_rank
+                 FROM matches
+             )
+             SELECT meeting_id, start_ms, source, speaker_label, snippet, score
+             FROM ranked
+             WHERE meeting_hit_rank <= 3
+             ORDER BY score, meeting_id, start_ms, segment_id",
         )?;
-        let mut rows = statement.query(params![match_query, snippet_column])?;
-        let mut hits = Vec::new();
-        let mut meeting_hit_counts = HashMap::<String, usize>::new();
-        let mut meeting_ids = HashSet::new();
-        while let Some(row) = rows.next()? {
-            let meeting_id: String = row.get(0)?;
-            if !meeting_ids.contains(&meeting_id) && meeting_ids.len() == 200 {
-                continue;
-            }
-            meeting_ids.insert(meeting_id.clone());
-            let hit_count = meeting_hit_counts.entry(meeting_id.clone()).or_default();
-            if *hit_count >= 3 {
-                continue;
-            }
-            hits.push(ScoredSearchHit {
+        let rows = statement.query_map(params![match_query, snippet_column], |row| {
+            Ok(ScoredSearchHit {
                 hit: SearchHitDto {
-                    meeting_id,
+                    meeting_id: row.get(0)?,
                     kind: kind.to_string(),
                     start_ms: row.get(1)?,
                     source: row.get(2)?,
@@ -498,13 +509,9 @@ impl Database {
                     snippet: row.get(4)?,
                 },
                 rank: row.get(5)?,
-            });
-            *hit_count += 1;
-            if meeting_ids.len() == 200 && meeting_hit_counts.values().all(|count| *count == 3) {
-                break;
-            }
-        }
-        Ok(hits)
+            })
+        })?;
+        rows.collect()
     }
 
     fn search_meta_hits(
@@ -602,7 +609,7 @@ impl Database {
             "SELECT mic_device,sys_device,ended_at_ms,active_duration_ms,app_version FROM meetings WHERE id=?1 AND deleted_at_ms IS NULL",
             [meeting], |r| Ok(crate::models::RecordingDetails {
                 microphone_device: r.get(0)?, system_device: r.get(1)?, ended_at_ms: r.get(2)?,
-                active_duration_ms: r.get(3)?, app_version: r.get(4)?, sources: Vec::new(),
+                active_duration_ms: r.get(3)?, app_version: r.get(4)?, sources: Vec::new(), capture_events: Vec::new(),
             }),
         )?;
         let mut stmt = self.connection.prepare(
@@ -618,7 +625,40 @@ impl Database {
             })
         })?;
         details.sources = rows.collect::<rusqlite::Result<_>>()?;
+        let mut stmt = self.connection.prepare(
+            "SELECT time_ms,type,detail FROM capture_events WHERE meeting_id=?1 ORDER BY time_ms,id",
+        )?;
+        let events = stmt.query_map([meeting], |r| {
+            Ok(crate::models::CaptureEventDetails {
+                time_ms: r.get(0)?,
+                kind: r.get(1)?,
+                detail: r.get(2)?,
+            })
+        })?;
+        details.capture_events = events.collect::<rusqlite::Result<_>>()?;
         Ok(details)
+    }
+
+    // Replaces the capture-log rows so re-running finalization cannot duplicate them.
+    // Cleanup-written `audio_removed` rows are owned by another path and are kept.
+    pub(crate) fn replace_capture_events(
+        &self,
+        meeting: &str,
+        events: &[(i64, String, String)],
+    ) -> Result<()> {
+        let tx = self.connection.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM capture_events WHERE meeting_id=?1 AND type<>'audio_removed'",
+            [meeting],
+        )?;
+        for (time_ms, kind, detail) in events {
+            tx.execute(
+                "INSERT INTO capture_events(meeting_id,time_ms,type,detail) VALUES(?1,?2,?3,?4)",
+                rusqlite::params![meeting, time_ms, kind, detail],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) fn meeting_participants(
@@ -838,7 +878,10 @@ impl Database {
                     (SELECT name FROM projects WHERE id=meetings.project_id), starred,
                     COALESCE((SELECT language FROM transcript_versions WHERE id=meetings.active_version_id),language),
                     length(trim(notes))>0,
-                    (SELECT json_group_array(DISTINCT speaker_label) FROM segments WHERE meeting_id=meetings.id AND version_id=meetings.active_version_id)
+                    (SELECT json_group_array(DISTINCT speaker_label) FROM segments WHERE meeting_id=meetings.id AND version_id=meetings.active_version_id),
+                    COALESCE((SELECT SUM(LENGTH(TRIM(text))-LENGTH(REPLACE(TRIM(text),' ',''))+1) FROM segments WHERE meeting_id=meetings.id AND version_id IS meetings.active_version_id AND TRIM(text)<>''),0),
+                    MAX(COALESCE(ended_at_ms, start_time_ms+duration_ms), COALESCE((SELECT MAX(created_at_ms) FROM transcript_versions tv WHERE tv.meeting_id=meetings.id),0)),
+                    EXISTS(SELECT 1 FROM segments WHERE meeting_id=meetings.id AND version_id IS NULL)
              FROM meetings
              WHERE deleted_at_ms IS NULL ORDER BY start_time_ms DESC",
         )?;
@@ -856,6 +899,9 @@ impl Database {
                 row.get::<_, Option<String>>(9)?,
                 row.get::<_, bool>(10)?,
                 row.get::<_, String>(11)?,
+                row.get::<_, i64>(12)?,
+                row.get::<_, i64>(13)?,
+                row.get::<_, bool>(14)?,
             ))
         })?;
         let mut meetings = Vec::new();
@@ -873,7 +919,33 @@ impl Database {
                 language,
                 has_notes,
                 speakers,
+                word_count,
+                last_modified_ms,
+                has_draft,
             ) = row?;
+            let latest_job = self
+                .connection
+                .prepare(
+                    "SELECT id, type, status, progress, error FROM jobs WHERE meeting_id=?1 ORDER BY id DESC LIMIT 1",
+                )?
+                .query_map([&meeting_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, f64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })?
+                .next()
+                .transpose()?;
+            let transcript_state = if active_version_id.is_some() {
+                "ready"
+            } else if has_draft {
+                "draft"
+            } else {
+                "none"
+            };
             let mut source_statement = self.connection.prepare(
                 "SELECT source, file_path, codec, size_bytes FROM recording_sources WHERE meeting_id=?1",
             )?;
@@ -925,6 +997,14 @@ impl Database {
                 total_size_bytes,
                 active_version_id,
                 version_count: version_count.max(0) as u64,
+                word_count: word_count.max(0) as u64,
+                last_modified_ms: last_modified_ms.max(0) as u64,
+                transcript_state: transcript_state.to_string(),
+                job_id: latest_job.as_ref().map(|job| job.0),
+                job_type: latest_job.as_ref().map(|job| job.1.clone()),
+                job_status: latest_job.as_ref().map(|job| job.2.clone()),
+                job_progress: latest_job.as_ref().map_or(0.0, |job| job.3),
+                job_error: latest_job.and_then(|job| job.4),
             });
         }
         Ok(meetings)
@@ -1641,6 +1721,28 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Speaker turns `(speaker_id, t0_ms, t1_ms)` stored by the active version's last
+    /// identification run. Empty when that version was never diarized.
+    pub(crate) fn active_speaker_turns(&self, meeting_id: &str) -> Result<Vec<(i32, i64, i64)>> {
+        let settings: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT v.settings_json FROM transcript_versions v JOIN meetings m ON m.active_version_id=v.id WHERE m.id=?1",
+                [meeting_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(settings) = settings else {
+            return Ok(Vec::new());
+        };
+        let value: serde_json::Value = serde_json::from_str(&settings).unwrap_or_default();
+        let turns = value
+            .pointer("/speaker_analysis/turns")
+            .cloned()
+            .unwrap_or_default();
+        Ok(serde_json::from_value(turns).unwrap_or_default())
+    }
+
     pub(crate) fn recover_abandoned_jobs(&self) -> Result<usize> {
         Ok(self.connection.execute(
             "UPDATE jobs SET status='interrupted', error='Processing stopped unexpectedly' WHERE status='running' AND type IN ('retranscribe','diarize') AND has_process_lease=1", [],
@@ -1670,7 +1772,7 @@ impl Database {
 
     pub(crate) fn processing_queue(&self) -> Result<Vec<QueueJob>> {
         let mut statement = self.connection.prepare(
-            "SELECT j.id,j.meeting_id,m.title,j.status,j.phase,j.progress,j.error, CASE WHEN j.status='queued' THEN (SELECT COUNT(*) FROM jobs q WHERE q.queue_managed=1 AND q.status='queued' AND q.id<=j.id) ELSE NULL END FROM jobs j JOIN meetings m ON m.id=j.meeting_id WHERE j.queue_managed=1 ORDER BY CASE WHEN j.status IN ('running','pausing','cancelling') THEN 0 WHEN j.status='queued' THEN 1 WHEN j.status IN ('paused','interrupted') THEN 2 ELSE 3 END, CASE WHEN j.status='queued' THEN j.id ELSE -j.id END LIMIT 200"
+            "SELECT j.id,j.meeting_id,m.title,j.status,j.phase,j.progress,j.error, CASE WHEN j.status='queued' THEN (SELECT COUNT(*) FROM jobs q WHERE q.queue_managed=1 AND q.status='queued' AND q.id<=j.id) ELSE NULL END, j.type FROM jobs j JOIN meetings m ON m.id=j.meeting_id WHERE j.queue_managed=1 ORDER BY CASE WHEN j.status IN ('running','pausing','cancelling') THEN 0 WHEN j.status='queued' THEN 1 WHEN j.status IN ('paused','interrupted') THEN 2 ELSE 3 END, CASE WHEN j.status='queued' THEN j.id ELSE -j.id END LIMIT 200"
         )?;
         let rows = statement.query_map([], |row| {
             Ok(QueueJob {
@@ -1682,6 +1784,7 @@ impl Database {
                 progress: row.get(5)?,
                 error: row.get(6)?,
                 position: row.get(7)?,
+                job_type: row.get(8)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1899,6 +2002,27 @@ impl Database {
             self.connection
                 .execute("DELETE FROM settings WHERE key='default_vad_model'", [])?;
         }
+        Ok(())
+    }
+
+    /// Live preview is on unless the user turned it off; capture never depends on it.
+    pub(crate) fn live_preview_enabled(&self) -> Result<bool> {
+        let value: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key='live_preview_enabled'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.as_deref() != Some("0"))
+    }
+
+    pub(crate) fn set_live_preview_enabled(&self, enabled: bool) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO settings(key,value) VALUES ('live_preview_enabled',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [if enabled { "1" } else { "0" }],
+        )?;
         Ok(())
     }
 
@@ -2281,6 +2405,51 @@ impl Database {
         Ok(())
     }
 
+    /// V1 wrote WAV files under `recordings/<id>/` but never registered them, so
+    /// meetings without source rows are matched to existing files. Files are only
+    /// read, never moved or deleted, and reruns insert nothing new.
+    pub(crate) fn backfill_v1_recording_sources(&self, recordings_dir: &Path) -> Result<usize> {
+        let meetings: Vec<(String, String, String)> = {
+            let mut statement = self.connection.prepare(
+                "SELECT m.id, m.mic_device, m.sys_device FROM meetings m
+                 WHERE NOT EXISTS (SELECT 1 FROM recording_sources s WHERE s.meeting_id=m.id)",
+            )?;
+            let rows =
+                statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut registered = 0;
+        for (meeting_id, mic_device, sys_device) in meetings {
+            let Ok(paths) = meeting_recording_paths_at(recordings_dir, &meeting_id) else {
+                continue;
+            };
+            let candidates = [
+                ("microphone", mic_device, paths.microphone),
+                ("system", sys_device, paths.system),
+            ];
+            for (source, device, path) in candidates {
+                let Ok(metadata) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                if !metadata.is_file() {
+                    continue;
+                }
+                registered += self.connection.execute(
+                    "INSERT OR IGNORE INTO recording_sources(meeting_id, source, device_name, file_path, codec, size_bytes, status)
+                     VALUES (?1, ?2, ?3, ?4, 'wav', ?5, 'available')",
+                    params![
+                        meeting_id,
+                        source,
+                        device,
+                        path.to_string_lossy().as_ref(),
+                        metadata.len() as i64
+                    ],
+                )?;
+            }
+        }
+        Ok(registered)
+    }
+
     pub(crate) fn update_recording_source(
         &self,
         meeting_id: &str,
@@ -2300,6 +2469,13 @@ impl Database {
         self.connection.execute(
             "UPDATE meetings SET heartbeat_at_ms=?2 WHERE id=?1 AND status='recording'",
             params![meeting_id, timestamp_ms],
+        )?;
+        Ok(())
+    }
+    pub(crate) fn save_active_duration(&self, meeting_id: &str, active_ms: i64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE meetings SET duration_ms=?2, active_duration_ms=?2 WHERE id=?1 AND status='recording'",
+            params![meeting_id, active_ms],
         )?;
         Ok(())
     }
@@ -2345,6 +2521,11 @@ impl Database {
         transaction.commit()?;
         Ok(())
     }
+    pub(crate) fn meeting_ids(&self) -> Result<Vec<String>> {
+        let mut statement = self.connection.prepare("SELECT id FROM meetings")?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
     fn meeting_status(&self, id: &str) -> Result<Option<String>> {
         Ok(self
             .connection
@@ -2374,7 +2555,12 @@ impl Database {
 
     pub(crate) fn interrupt_recording(&self, id: &str) -> Result<usize> {
         Ok(self.connection.execute(
-            "UPDATE meetings SET status='interrupted' WHERE id=?1 AND status='recording'",
+            // Heartbeats continue while paused, so wall time is only a fallback for the end of capture.
+            "UPDATE meetings SET status='interrupted',
+                ended_at_ms=COALESCE(heartbeat_at_ms, start_time_ms),
+                duration_ms=CASE WHEN active_duration_ms>0 THEN active_duration_ms ELSE MAX(duration_ms, COALESCE(heartbeat_at_ms, start_time_ms) - start_time_ms) END,
+                active_duration_ms=CASE WHEN active_duration_ms>0 THEN active_duration_ms ELSE MAX(0, COALESCE(heartbeat_at_ms, start_time_ms) - start_time_ms) END
+             WHERE id=?1 AND status='recording'",
             [id],
         )?)
     }
@@ -3638,6 +3824,25 @@ mod tests {
     }
 
     #[test]
+    fn search_keeps_best_ranked_segment_hits_over_earlier_rows() {
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Planning',0,0,'','','recording',0)", []).expect("meeting");
+        for start in [0, 1_000, 2_000, 3_000] {
+            db.connection.execute(
+                "INSERT INTO segments(meeting_id,version_id,source,speaker_label,start_ms,end_ms,text) VALUES ('m',NULL,'microphone','Bob',?1,?1,'roadmap came up briefly while the team discussed budget hiring and many other unrelated topics today')",
+                [start],
+            ).expect("weak segment");
+        }
+        db.connection.execute("INSERT INTO segments(meeting_id,version_id,source,speaker_label,start_ms,end_ms,text) VALUES ('m',NULL,'microphone','Bob',10000,10000,'roadmap roadmap roadmap')", []).expect("strong segment");
+
+        let hits = db
+            .search_meeting_content("transcript:roadmap")
+            .expect("transcript search");
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].start_ms, Some(10_000));
+    }
+
+    #[test]
     fn search_limits_hits_per_meeting_without_hiding_other_meetings() {
         let db = Database::in_memory().expect("database");
         for meeting_id in ["long", "short"] {
@@ -4289,6 +4494,43 @@ mod tests {
     }
 
     #[test]
+    fn v1_backfill_registers_existing_wav_files_idempotently() {
+        let root = std::env::temp_dir().join(format!("orca-v1-backfill-{}", uuid::Uuid::new_v4()));
+        let recordings = root.join("recordings");
+        let meeting_dir = recordings.join("v1-meeting");
+        std::fs::create_dir_all(&meeting_dir).expect("meeting directory");
+        let mic = meeting_dir.join("microphone-v1-meeting.wav");
+        std::fs::write(&mic, [1u8, 2, 3, 4]).expect("microphone file");
+        let db = Database::in_memory().expect("database");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('v1-meeting','V1',0,0,'Mic','Speakers','completed',0)", []).expect("meeting");
+        db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('no-files','Empty',0,0,'','','completed',0)", []).expect("meeting");
+
+        assert_eq!(
+            db.backfill_v1_recording_sources(&recordings)
+                .expect("first run"),
+            1
+        );
+        assert_eq!(
+            db.backfill_v1_recording_sources(&recordings)
+                .expect("second run"),
+            0
+        );
+
+        let paths = db
+            .get_recording_source_paths("v1-meeting")
+            .expect("sources");
+        assert_eq!(paths["microphone"], mic);
+        assert!(!paths.contains_key("system"));
+        assert!(
+            db.get_recording_source_paths("no-files")
+                .expect("sources")
+                .is_empty()
+        );
+        assert_eq!(std::fs::read(&mic).expect("file kept"), [1u8, 2, 3, 4]);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
     fn paused_jobs_preserve_checkpoints_and_do_not_restart_automatically() {
         let db = Database::in_memory().expect("database");
         db.connection.execute("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0)", []).expect("meeting");
@@ -4752,6 +4994,39 @@ mod tests {
             db.meeting_status("m1").expect("status").as_deref(),
             Some("interrupted")
         );
+    }
+
+    #[test]
+    fn crash_recovery_ends_recording_at_last_heartbeat_with_real_duration() {
+        let db = Database::in_memory().expect("database");
+        db.upsert_meeting(&MeetingMetadata {
+            meeting_id: "crashed".into(),
+            title: "Meeting".into(),
+            start_time_ms: 1_000,
+            duration_ms: 0,
+            mic_device: "mic".into(),
+            sys_device: "sys".into(),
+            status: "recording".into(),
+        })
+        .expect("insert");
+        db.heartbeat("crashed", 61_000).expect("heartbeat");
+        // Paused for 20 of those 60 seconds.
+        db.save_active_duration("crashed", 40_000)
+            .expect("progress");
+
+        assert_eq!(db.interrupt_recording("crashed").expect("interrupt"), 1);
+
+        let (ended, duration, active): (Option<i64>, i64, i64) = db
+            .connection
+            .query_row(
+                "SELECT ended_at_ms, duration_ms, active_duration_ms FROM meetings WHERE id='crashed'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("row");
+        assert_eq!(ended, Some(61_000));
+        assert_eq!(duration, 40_000);
+        assert_eq!(active, 40_000);
     }
 
     #[test]

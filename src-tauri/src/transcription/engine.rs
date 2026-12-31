@@ -182,9 +182,13 @@ pub(super) fn detect_speech(
         const VAD_WINDOW: usize = 120 * 16_000;
         let mut session = model.vad_session()?;
         session.set_cancel_token(cancel);
-        for offset in (0..source.len()).step_by(VAD_WINDOW) {
-            let samples = source.read(offset, (offset + VAD_WINDOW).min(source.len()))?;
-            let result = session.run(&samples, &transcribe_cpp::VadOptions::default())?;
+        let mut offset = 0;
+        while offset < source.len() {
+            let window_end = (offset + VAD_WINDOW).min(source.len());
+            let window = source.read(offset, window_end)?;
+            let cut = vad_window_cut(&window, window_end == source.len());
+            let samples = &window[..cut];
+            let result = session.run(samples, &transcribe_cpp::VadOptions::default())?;
             let mut regions = Vec::new();
             let mut end_of_previous = 0;
             for region in result.segments {
@@ -193,7 +197,7 @@ pub(super) fn detect_speech(
                 if end <= start {
                     continue;
                 }
-                split_region(&samples, start, end, max_samples, &mut regions);
+                split_region(samples, start, end, max_samples, &mut regions);
                 end_of_previous = end;
             }
             plan.extend(
@@ -201,9 +205,38 @@ pub(super) fn detect_speech(
                     .into_iter()
                     .map(|[start, end]| [offset + start, offset + end]),
             );
+            offset += cut;
         }
     }
     Ok(plans)
+}
+
+/// Number of samples of `window` to analyze before the next VAD window starts. Non-final windows
+/// end at the quietest frame of their last second so speech is not cut at a fixed boundary.
+fn vad_window_cut(window: &[f32], is_final: bool) -> usize {
+    const SEARCH_SAMPLES: usize = 16_000;
+    if is_final || window.len() <= SEARCH_SAMPLES {
+        return window.len();
+    }
+    let last = window.len() - 1;
+    quietest_frame(window, window.len() - SEARCH_SAMPLES, last, window.len())
+}
+
+/// Start of the quietest 320-sample frame whose start lies in `first..=last`.
+fn quietest_frame(samples: &[f32], first: usize, last: usize, end: usize) -> usize {
+    const WINDOW: usize = 320;
+    (first..=last)
+        .step_by(WINDOW)
+        .min_by(|a, b| {
+            let energy = |offset| {
+                samples[offset..offset + WINDOW.min(end - offset)]
+                    .iter()
+                    .map(|sample| sample * sample)
+                    .sum::<f32>()
+            };
+            energy(*a).total_cmp(&energy(*b))
+        })
+        .unwrap_or(last)
 }
 
 fn split_region(
@@ -213,22 +246,10 @@ fn split_region(
     limit: usize,
     plan: &mut Vec<[usize; 2]>,
 ) {
-    const WINDOW: usize = 320;
     while end - start > limit {
         let last = start + limit;
         let first = last.saturating_sub(16_000).max(start + limit / 2);
-        let boundary = (first..=last)
-            .step_by(WINDOW)
-            .min_by(|a, b| {
-                let energy = |offset| {
-                    samples[offset..offset + WINDOW.min(end - offset)]
-                        .iter()
-                        .map(|sample| sample * sample)
-                        .sum::<f32>()
-                };
-                energy(*a).total_cmp(&energy(*b))
-            })
-            .unwrap_or(last);
+        let boundary = quietest_frame(samples, first, last, end);
         plan.push([start, boundary]);
         start = boundary;
     }
@@ -237,6 +258,17 @@ fn split_region(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vad_window_cut_lands_in_quiet_tail_instead_of_window_edge() {
+        let mut window = vec![1.0; 120 * 16_000];
+        let quiet = window.len() - 8_000;
+        window[quiet..quiet + 1_000].fill(0.0);
+        let cut = super::vad_window_cut(&window, false);
+        assert!((window.len() - 16_000..window.len()).contains(&cut));
+        assert!((quiet..quiet + 1_000).contains(&cut));
+        assert_eq!(super::vad_window_cut(&window, true), window.len());
+    }
+
     #[test]
     fn splits_long_speech_at_a_quiet_point_without_gaps() {
         let mut pcm = vec![1.0; 130_000];

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState } from "react";
-import { addMeetingTag, listMeetingTags, removeMeetingTag, searchMeetingContent, type MeetingSummaryDto, type SearchHitDto } from "./api/recorder";
+import { addMeetingTag, listMeetingTags, removeMeetingTag, rebuildSearchIndex, retryRetranscription, searchMeetingContent, type MeetingSummaryDto, type SearchHitDto } from "./api/recorder";
 import { listTrash, organizeMeetings, type MeetingAction } from "./api/recorder";
-import { useLibraryFilters } from "./LibraryFilters";
+import { dateGroupLabel, libraryStatus, statusLabels, useLibraryFilters, type RelevanceRank } from "./LibraryFilters";
 import { invoke } from "@tauri-apps/api/core";
 import TrashRetention from "./TrashRetention";
 import BulkRetranscribe from "./BulkRetranscribe";
@@ -82,6 +82,45 @@ function formatTimestamp(ms: number): string {
   return `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, "0")}`;
 }
 
+const recentSearchesKey = "orca.recentSearches";
+const maxRecentSearches = 8;
+
+function loadRecentSearches(): string[] {
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(recentSearchesKey) ?? "[]");
+    return Array.isArray(stored) ? stored.filter((item): item is string => typeof item === "string").slice(0, maxRecentSearches) : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberSearch(recent: string[], term: string): string[] {
+  const next = [term, ...recent.filter((item) => item !== term)].slice(0, maxRecentSearches);
+  localStorage.setItem(recentSearchesKey, JSON.stringify(next));
+  return next;
+}
+
+/** Progress is stored as a 0–1 fraction; tolerate percentages for robustness. */
+function percentLabel(progress: number): number {
+  return Math.round(progress <= 1 ? progress * 100 : progress);
+}
+
+function LibraryStatusBadge({ meeting, disabled, onRetry }: { meeting: MeetingSummaryDto; disabled: boolean; onRetry: () => void }) {
+  const status = libraryStatus(meeting);
+  if (status === "failed") {
+    return (
+      <span className="orca-badge is-warning">
+        {statusLabels.failed}
+        {meeting.job_id !== null && <button type="button" className="orca-btn orca-btn-sm" disabled={disabled} onClick={onRetry}>Retry</button>}
+      </span>
+    );
+  }
+  const label = status === "transcribing"
+    ? `${statusLabels.transcribing} ${percentLabel(meeting.job_progress)}%`
+    : statusLabels[status];
+  return <span className="orca-badge">{label}</span>;
+}
+
 export default function MeetingsList({
   meetings,
   selectedMeetingId,
@@ -132,26 +171,44 @@ export default function MeetingsList({
   const tagNames = [...new Set(tags.map((tag) => tag[1]))];
   const selectedTags = tags.filter((tag) => tag[0] === selectedMeetingId);
   const [search, setSearch] = useState("");
-  const query = search.trim().toLocaleLowerCase();
+  // The raw query keeps AND/OR/NOT and scope prefixes case-sensitive for the backend parser.
+  const trimmedSearch = search.trim();
+  const query = trimmedSearch.toLocaleLowerCase();
   const scopedMatch = /^(title|notes|tag|speaker|transcript|marker):/i.exec(query);
   const highlightQuery = scopedMatch ? query.slice(scopedMatch[0].length).trim() : query;
   const [matches, setMatches] = useState<SearchHitDto[]>([]);
   const [searchError, setSearchError] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [recentSearches, setRecentSearches] = useState(loadRecentSearches);
+  const [indexRevision, setIndexRevision] = useState(0);
+  const [indexStatus, setIndexStatus] = useState<string | null>(null);
+  const [retryError, setRetryError] = useState<string | null>(null);
   useEffect(() => {
     if (!query) return;
     let active = true;
     const timer = setTimeout(() => {
-      searchMeetingContent(query).then((result) => { if (active) { setMatches(result); setLoading(false); } })
+      searchMeetingContent(trimmedSearch).then((result) => {
+        if (!active) return;
+        setMatches(result);
+        setLoading(false);
+        setRecentSearches((recent) => rememberSearch(recent, trimmedSearch));
+      })
         .catch(() => { if (active) { setSearchError(true); setLoading(false); } });
     }, 200);
     return () => { active = false; clearTimeout(timer); };
-  }, [query, meetings, tags]);
+  }, [query, trimmedSearch, meetings, tags, indexRevision]);
   const results = meetings.filter((meeting) => (!tagFilter || tags.some((tag) => tag[0] === meeting.meeting_id && tag[1] === tagFilter)) && ((!scopedMatch && meeting.title.toLocaleLowerCase().includes(query)) || (!!query && matches.some((hit) => hit.meeting_id === meeting.meeting_id)) ));
+  // Matches arrive ranked by relevance; a meeting's rank is its first hit's position.
+  const relevance: RelevanceRank = new Map();
+  matches.forEach((hit, index) => { if (!relevance.has(hit.meeting_id)) relevance.set(hit.meeting_id, index); });
 
-  const { items: filteredMeetings, controls, compact, grid, columns, group } = useLibraryFilters(meetings, results, () => {
+  const { items, controls, compact, grid, columns, group, filters } = useLibraryFilters(meetings, results, () => {
     setSearch(""); setTagFilter(""); setMatches([]); setLoading(false); setSearchError(false);
-  });
+  }, { hasQuery: !!query, relevance });
+  // With a text query, the source filter keeps only meetings with a hit from that source.
+  const hitSource = filters.source === "Microphone" ? "microphone" : filters.source === "System audio" ? "system" : null;
+  const visibleHits = (meetingId: string) => matches.filter((hit) => hit.meeting_id === meetingId && (!query || !hitSource || hit.source === hitSource));
+  const filteredMeetings = query && hitSource ? items.filter((meeting) => visibleHits(meeting.meeting_id).length > 0) : items;
   const grouped = new Map<string | null, MeetingSummaryDto[]>();
   const tagsByMeeting = new Map<string, string[]>();
   for (const [id, tag] of tags) {
@@ -159,8 +216,9 @@ export default function MeetingsList({
     if (labels) labels.push(tag);
     else tagsByMeeting.set(id, [tag]);
   }
+  const now = new Date();
   for (const meeting of filteredMeetings) {
-    const keys = group === "date" ? [new Date(meeting.start_time_ms).toLocaleDateString()]
+    const keys = group === "date" ? [dateGroupLabel(meeting.start_time_ms, now)]
       : group === "project" ? [meeting.project]
       : group === "tag" ? tagsByMeeting.get(meeting.meeting_id) ?? [null] : [null];
     for (const key of keys) {
@@ -199,6 +257,24 @@ export default function MeetingsList({
     finally { setBusy(false); }
   }
 
+  async function retryJob(meeting: MeetingSummaryDto) {
+    if (meeting.job_id === null || disabled) return;
+    setRetryError(null);
+    try {
+      await retryRetranscription(meeting.meeting_id, meeting.job_id);
+      onRefresh();
+    } catch (error) { setRetryError(String(error)); }
+  }
+
+  async function rebuildIndex() {
+    setIndexStatus("Rebuilding search index…");
+    try {
+      await rebuildSearchIndex();
+      setIndexRevision((value) => value + 1);
+      setIndexStatus("Search index rebuilt.");
+    } catch (error) { setIndexStatus(String(error)); }
+  }
+
   return (
     <section className="orca-meetings" aria-label="Saved Meetings">
       <div className="orca-meetings-header">
@@ -224,6 +300,14 @@ export default function MeetingsList({
         value={search}
         onChange={(event) => { setMatches([]); setSearchError(false); setLoading(!!event.target.value.trim()); setSearch(event.target.value); }}
       />
+      {!search && recentSearches.length > 0 && <div className="orca-recent-searches">
+        <span className="orca-label">Recent searches</span>
+        {recentSearches.map((term) => <button type="button" className="orca-badge" key={term}
+          onClick={() => { setMatches([]); setSearchError(false); setLoading(true); setSearch(term); }}>{term}</button>)}
+        <button type="button" className="orca-btn orca-btn-sm" onClick={() => { localStorage.removeItem(recentSearchesKey); setRecentSearches([]); }}>Clear recent</button>
+      </div>}
+      <button type="button" className="orca-btn orca-btn-sm" onClick={() => void rebuildIndex()} disabled={disabled}>Rebuild search index</button>
+      {indexStatus && <div role="status">{indexStatus}</div>}
 
       <label className="orca-label" htmlFor="tag-filter">Filter by tag</label>
       <select id="tag-filter" className="orca-input orca-meetings-search" value={tagFilter} onChange={(event) => setTagFilter(event.target.value)}>
@@ -275,6 +359,7 @@ export default function MeetingsList({
       </div>}
       {tagError && <div role="alert">{tagError}</div>}
       {searchError && <div role="alert">Unable to search meeting content.</div>}
+      {retryError && <div role="alert">{retryError}</div>}
       {loading && <div role="status">Searching meeting content…</div>}
       {meetings.length === 0 ? (
         <div className="orca-meetings-empty">
@@ -312,8 +397,9 @@ export default function MeetingsList({
                   <span className="orca-meeting-meta">{formatDuration(meeting.duration_ms)}</span>
                 </div>
                 <div className="orca-meeting-meta">{formatDateShort(meeting.start_time_ms)}</div>
-                {query && matches.filter((hit) => hit.meeting_id === meeting.meeting_id).slice(0, 3).map((hit) => {
+                {query && visibleHits(meeting.meeting_id).slice(0, 3).map((hit) => {
                   const timestamp = hit.start_ms === null ? null : formatTimestamp(hit.start_ms);
+                  const speaker = hit.speaker ? ` ${hit.speaker}` : "";
                   return (
                     <button
                       type="button"
@@ -323,13 +409,14 @@ export default function MeetingsList({
                       aria-label={timestamp === null ? `Open ${hit.kind} search match` : `Open ${hit.kind} match at ${timestamp}`}
                       onClick={() => onOpenHit ? onOpenHit(hit) : onSelect(meeting.meeting_id)}
                     >
-                      {hit.kind}{timestamp === null ? "" : ` [${timestamp}]`}: …{renderSnippet(hit.snippet)}…
+                      {hit.kind}{timestamp === null ? "" : ` [${timestamp}]`}{speaker}: …{renderSnippet(hit.snippet)}…
                     </button>
                   );
                 })}
                 <div className="orca-meeting-badges">
                   {meeting.project && <span className="orca-badge" style={{borderColor: projectCatalog.find((item) => item[1] === meeting.project)?.[2] || undefined}}>{meeting.project}</span>}
-                  {(meeting.status === "interrupted" || meeting.status === "failed") && <span className="orca-badge is-warning">{meeting.status === "interrupted" ? "Interrupted" : "Failed"}</span>}
+                  {meeting.status === "interrupted" && <span className="orca-badge is-warning">Interrupted</span>}
+                  <LibraryStatusBadge meeting={meeting} disabled={disabled} onRetry={() => void retryJob(meeting)} />
                   {tagsByMeeting.get(meeting.meeting_id)?.map((tag) => <span className="orca-badge" key={tag}
                     style={{borderColor: tagCatalog.find((item) => item[1] === tag)?.[2] || undefined}}>{tag}</span>)}
                   <span className="orca-badge is-codec">{codecLabel}</span>

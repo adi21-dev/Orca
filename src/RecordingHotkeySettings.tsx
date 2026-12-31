@@ -1,11 +1,18 @@
 import { useEffect, useState } from "react";
-import { getRecordingHotkeys, setRecordingHotkeys, type RecordingHotkeys } from "./api/recorder";
+import {
+  getRecordingHotkeys,
+  setRecordingHotkeys,
+  type RecordingHotkeyFailures,
+  type RecordingHotkeys,
+} from "./api/recorder";
 
 const actions = ["Start recording", "Stop recording", "Pause or resume", "Add marker"];
 const keys = Array.from({ length: 11 }, (_, index) => index + 1);
+const noFailures: RecordingHotkeyFailures = [null, null, null, null];
 
 export default function RecordingHotkeySettings() {
   const [bindings, setBindings] = useState<RecordingHotkeys | null>(null);
+  const [failures, setFailures] = useState<RecordingHotkeyFailures>(noFailures);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -24,8 +31,12 @@ export default function RecordingHotkeySettings() {
     setError("");
     setNotice("");
     try {
-      await setRecordingHotkeys(bindings);
-      setNotice("Recording shortcuts saved.");
+      const result = await setRecordingHotkeys(bindings);
+      setFailures(result);
+      const unavailable = result.filter((message) => message !== null).length;
+      setNotice(unavailable === 0
+        ? "Recording shortcuts saved."
+        : `Recording shortcuts saved. ${unavailable} ${unavailable === 1 ? "shortcut is" : "shortcuts are"} unavailable.`);
     } catch (cause) {
       setError(String(cause));
     } finally {
@@ -42,11 +53,13 @@ export default function RecordingHotkeySettings() {
             const next: RecordingHotkeys = [...bindings];
             next[index] = Number(event.target.value);
             setBindings(next);
+            setFailures(noFailures);
             setNotice("");
           }}>
           <option value={0}>Off</option>
           {keys.map((key) => <option key={key} value={key}>Ctrl+Alt+F{key}</option>)}
         </select></label>
+        {failures[index] && <p role="alert">{failures[index]}</p>}
       </div>)}
       <button type="submit" className="orca-btn orca-btn-sm" disabled={saving}>Save shortcuts</button>
     </form>}

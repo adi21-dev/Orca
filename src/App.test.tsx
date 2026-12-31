@@ -23,7 +23,7 @@ vi.mock("./api/recorder", () => ({
   subscribeToRecordingLevels: vi.fn().mockResolvedValue(() => {}),
   subscribeToSignalWarning: vi.fn().mockResolvedValue(() => {}),
   getRecordingHotkeys: vi.fn().mockResolvedValue([0, 0, 0, 0]),
-  setRecordingHotkeys: vi.fn().mockResolvedValue(undefined),
+  setRecordingHotkeys: vi.fn().mockResolvedValue([null, null, null, null]),
   getDiskGuard: vi.fn().mockResolvedValue([500, 100]),
   setDiskGuard: vi.fn().mockResolvedValue(undefined),
   subscribeToSleepStop: vi.fn().mockResolvedValue(() => {}),
@@ -61,6 +61,8 @@ vi.mock("./api/recorder", () => ({
   getAutomaticTranscription: vi.fn().mockResolvedValue(true),
   setAutomaticTranscription: vi.fn().mockResolvedValue(undefined),
   getIdlePluggedScheduling: vi.fn().mockResolvedValue(false),
+  getLivePreviewEnabled: vi.fn().mockResolvedValue(true),
+  setLivePreviewEnabled: vi.fn().mockResolvedValue(undefined),
   getAutomaticModelBlockedCount: vi.fn().mockResolvedValue(0),
   getProcessingQueue: vi.fn().mockResolvedValue([]),
   setIdlePluggedScheduling: vi.fn().mockResolvedValue(undefined),
@@ -73,6 +75,7 @@ vi.mock("./api/recorder", () => ({
   retryRetranscription: vi.fn(),
   cancelRetranscription: vi.fn(),
   subscribeToRecoveredRecordings: vi.fn().mockResolvedValue(() => {}),
+  takeRecoveryNotice: vi.fn().mockResolvedValue(false),
   subscribeToRetranscriptionProgress: vi.fn(),
   checkStorageLocation: vi.fn(),
   checkDatabaseIntegrity: vi.fn().mockResolvedValue(true),
@@ -82,6 +85,9 @@ vi.mock("./api/recorder", () => ({
   migrateStorage: vi.fn(),
   confirmStorageMoveCleanup: vi.fn(),
   subscribeToStorageMigrationProgress: vi.fn(),
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn().mockResolvedValue(() => {}),
 }));
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: vi.fn((path: string) => path),
@@ -116,6 +122,11 @@ async function startRecording() {
   fireEvent.click(screen.getByRole("button", { name: /start recording/i }));
   await waitFor(() => expect(screen.getByText("RECORDING")).toBeInTheDocument());
 }
+
+const summaryDefaults = {
+  word_count: 0, last_modified_ms: 0, transcript_state: "ready",
+  job_id: null, job_type: null, job_status: null, job_progress: 0, job_error: null,
+};
 
 describe("App", () => {
   beforeEach(() => {
@@ -579,6 +590,7 @@ describe("App", () => {
   it("opens a transcript search result at its source timestamp", async () => {
     const meeting: recorder.MeetingSummaryDto = {
       meeting_id: "search-meeting",
+      ...summaryDefaults,
       title: "Search meeting",
       start_time_ms: 1_700_000_000_000,
       duration_ms: 180_000,
@@ -658,8 +670,8 @@ describe("App", () => {
   });
 
   it("identifies speakers with the default diarizer and shows the detected count", async () => {
-    const meeting: recorder.MeetingSummaryDto = {
-      meeting_id: "m-1",
+    const meeting: recorder.MeetingSummaryDto = {      meeting_id: "m-1",
+      ...summaryDefaults,
       title: "Standup",
       start_time_ms: 1_700_000_000_000,
       duration_ms: 120_000,
@@ -713,6 +725,7 @@ describe("App", () => {
   it("asks for a speaker model before identifying speakers when none is selected", async () => {
     const meeting: recorder.MeetingSummaryDto = {
       meeting_id: "m-2",
+      ...summaryDefaults,
       title: "Review",
       start_time_ms: 1_700_000_000_000,
       duration_ms: 60_000,
@@ -761,6 +774,7 @@ describe("App", () => {
     vi.mocked(recorder.listMeetings).mockResolvedValue([
       {
         meeting_id: "m-1",
+        ...summaryDefaults,
         title: "Standup",
         start_time_ms: 1_700_000_000_000,
         duration_ms: 120_000,

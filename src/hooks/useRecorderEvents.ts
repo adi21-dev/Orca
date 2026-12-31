@@ -8,6 +8,7 @@ import {
   subscribeToRecordingFailure,
   subscribeToRecordingLevels,
   subscribeToRecoveredRecordings,
+  takeRecoveryNotice,
   subscribeToRetranscriptionProgress,
   subscribeToSignalWarning,
   subscribeToSleepStop,
@@ -54,6 +55,12 @@ export function useRecorderEvents() {
         }).then((stop) => {
           actions.refreshMeetings();
           return stop;
+        }),
+      ),
+      listenWhileMounted(() =>
+        takeRecoveryNotice().then((pending) => {
+          if (pending) actions.setNotice(RECOVERY_NOTICE);
+          return () => {};
         }),
       ),
       listenWhileMounted(

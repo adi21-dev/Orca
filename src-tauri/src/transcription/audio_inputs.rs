@@ -144,7 +144,9 @@ impl AudioInputs {
 
     pub(crate) fn native_files(&self) -> impl Iterator<Item = (&str, &Path)> {
         self.native.iter().flat_map(|(source, parts)| {
-            parts.iter().map(move |(path, _)| (source.as_str(), path.as_path()))
+            parts
+                .iter()
+                .map(move |(path, _)| (source.as_str(), path.as_path()))
         })
     }
 

@@ -1,6 +1,37 @@
+import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import ActiveRecordingMetadata from "../ActiveRecordingMetadata";
 import { useAppContext, useRecordingState } from "../state/AppStoresContext";
 import { IconMic, IconPause, IconPlay, IconSpeaker, IconStop } from "./Icons";
+
+function formatElapsed(ms: number): string {
+  const totalSeconds = Math.floor(ms / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = String(totalSeconds % 60).padStart(2, "0");
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}`
+    : `${minutes}:${seconds}`;
+}
+
+// Mounted only while recording, so each session starts from zero.
+// The backend reports active (unpaused) capture time, so the timer holds during pauses.
+function ElapsedTimer() {
+  const [elapsedMs, setElapsedMs] = useState(0);
+  useEffect(() => {
+    const subscription = listen<number>("recording-position", ({ payload }) => {
+      setElapsedMs(payload);
+    });
+    return () => {
+      void subscription.then((stop) => stop(), () => {});
+    };
+  }, []);
+  return (
+    <span className="orca-hint" aria-live="off" data-testid="recording-elapsed">
+      {formatElapsed(elapsedMs)}
+    </span>
+  );
+}
 
 export default function StudioToolbar() {
   const { stores, actions } = useAppContext();
@@ -93,6 +124,7 @@ export default function StudioToolbar() {
             <span className="orca-live-dot" />
             <span>{isPaused ? "Session Paused" : "Capturing Dual Streams"}</span>
           </div>
+          <ElapsedTimer />
           <span className="orca-hint">Native WAV originals are retained; playback audio is compressed on stop</span>
         </div>
       )}

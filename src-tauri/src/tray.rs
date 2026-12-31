@@ -1,6 +1,8 @@
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+
+use crate::state::RecorderState;
 
 const TRAY_ID: &str = "recording-controls";
 
@@ -13,6 +15,7 @@ struct Controls {
 
 pub(crate) fn install(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Show Orca", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Orca", true, None::<&str>)?;
     let controls = Controls {
         start: MenuItem::with_id(app, "start", "Start recording", true, None::<&str>)?,
         pause: MenuItem::with_id(app, "pause", "Pause recording", false, None::<&str>)?,
@@ -27,6 +30,7 @@ pub(crate) fn install(app: &AppHandle) -> tauri::Result<()> {
             &controls.pause,
             &controls.stop,
             &controls.marker,
+            &quit,
         ],
     )?;
     let mut tray = TrayIconBuilder::with_id(TRAY_ID)
@@ -40,6 +44,8 @@ pub(crate) fn install(app: &AppHandle) -> tauri::Result<()> {
                     let _ = window.unminimize();
                     let _ = window.set_focus();
                 }
+            } else if action == "quit" {
+                quit_after_finalizing(app.clone());
             } else if matches!(action, "start" | "pause" | "stop" | "marker") {
                 let _ = app.emit("recording-control", action);
             }
@@ -49,7 +55,49 @@ pub(crate) fn install(app: &AppHandle) -> tauri::Result<()> {
     }
     tray.build(app)?;
     app.manage(controls);
+    guard_main_window(app);
     Ok(())
+}
+
+// Closing the window must not abandon an active recording, so it hides to the tray instead.
+fn guard_main_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let handle = app.clone();
+    window.on_window_event(move |event| {
+        let WindowEvent::CloseRequested { api, .. } = event else {
+            return;
+        };
+        if !handle.state::<RecorderState>().is_active() {
+            return;
+        }
+        api.prevent_close();
+        if let Some(window) = handle.get_webview_window("main") {
+            let _ = window.hide();
+        }
+    });
+}
+
+// Stops any active recording and waits for finalization before exiting, so the
+// shutdown path does not mark a complete recording as interrupted. There is no
+// timeout: encoding a long meeting can take minutes.
+fn quit_after_finalizing(app: AppHandle) {
+    std::thread::spawn(move || {
+        let state = app.state::<RecorderState>();
+        if state
+            .is_running
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            state
+                .is_paused
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        while state.is_active() {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        app.exit(0);
+    });
 }
 
 pub(crate) fn update(app: &AppHandle, title: &str, running: bool, paused: bool, finishing: bool) {

@@ -57,15 +57,15 @@ mod tests {
     fn window_title_reports_recording_lifecycle() {
         assert_eq!(
             recording_window_title(true, false, true),
-            "Orca â€” Recording"
+            "Orca — Recording"
         );
         assert_eq!(
             recording_window_title(true, true, true),
-            "Orca â€” Recording paused"
+            "Orca — Recording paused"
         );
         assert_eq!(
             recording_window_title(false, false, true),
-            "Orca â€” Finishing recording"
+            "Orca — Finishing recording"
         );
         assert_eq!(recording_window_title(false, false, false), "Orca");
     }
@@ -102,11 +102,11 @@ fn recording_state_message(running: bool, action: &str) -> &'static str {
 
 fn recording_window_title(running: bool, paused: bool, finishing: bool) -> &'static str {
     if running && paused {
-        "Orca â€” Recording paused"
+        "Orca — Recording paused"
     } else if running {
-        "Orca â€” Recording"
+        "Orca — Recording"
     } else if finishing {
-        "Orca â€” Finishing recording"
+        "Orca — Finishing recording"
     } else {
         "Orca"
     }
@@ -397,20 +397,17 @@ pub(crate) fn list_meeting_markers(
 }
 
 #[tauri::command]
-pub(crate) fn list_meetings(
+pub(crate) async fn list_meetings(
     storage: tauri::State<'_, StorageManager>,
 ) -> std::result::Result<Vec<MeetingSummaryDto>, CommandError> {
-    let _guard = storage
-        .begin_recording()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meetings", error))?;
-    let paths = storage
-        .paths()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meetings", error))?;
-    let database = Database::open(&paths.data_root)
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meetings", error))?;
-    database
-        .meeting_summaries()
-        .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meetings", error))
+    let storage = storage.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Vec<MeetingSummaryDto>> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.meeting_summaries()
+    })
+    .await
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meetings", error))?
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "list_meetings", error))
 }
 
 #[tauri::command]
@@ -478,25 +475,31 @@ pub(crate) fn save_meeting_notes(
 }
 
 #[tauri::command]
-pub(crate) fn search_meeting_content(
+pub(crate) async fn search_meeting_content(
     storage: tauri::State<'_, StorageManager>,
     query: String,
 ) -> Result<Vec<SearchHitDto>, CommandError> {
-    (|| -> anyhow::Result<_> {
+    let storage = storage.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Vec<SearchHitDto>> {
         let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.search_meeting_content(&query)
-    })()
+    })
+    .await
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "search_meeting_content", error))?
     .map_err(|error| CommandError::from_error(ErrorCode::Storage, "search_meeting_content", error))
 }
 
 #[tauri::command]
-pub(crate) fn rebuild_search_index(
+pub(crate) async fn rebuild_search_index(
     storage: tauri::State<'_, StorageManager>,
 ) -> Result<(), CommandError> {
-    (|| -> anyhow::Result<()> {
+    let storage = storage.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<()> {
         let _guard = storage.begin_recording()?;
         Database::open(&storage.paths()?.data_root)?.rebuild_search_index()
-    })()
+    })
+    .await
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "rebuild_search_index", error))?
     .map_err(|error| CommandError::from_error(ErrorCode::Storage, "rebuild_search_index", error))
 }
 
@@ -1041,6 +1044,32 @@ pub(crate) fn set_default_vad_model(
 }
 
 #[tauri::command]
+pub(crate) fn get_live_preview_enabled(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<bool, CommandError> {
+    (|| -> anyhow::Result<bool> {
+        Database::open(&storage.paths()?.data_root)?.live_preview_enabled()
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "get_live_preview_enabled", error)
+    })
+}
+
+#[tauri::command]
+pub(crate) fn set_live_preview_enabled(
+    storage: tauri::State<'_, StorageManager>,
+    enabled: bool,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.set_live_preview_enabled(enabled)
+    })()
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "set_live_preview_enabled", error)
+    })
+}
+
+#[tauri::command]
 pub(crate) fn get_transcription_settings(
     storage: tauri::State<'_, StorageManager>,
 ) -> Result<TranscriptionSettingsDto, CommandError> {
@@ -1228,25 +1257,19 @@ pub(crate) fn list_models(
 }
 
 #[tauri::command]
-pub(crate) fn get_meeting_transcript(
+pub(crate) async fn get_meeting_transcript(
     storage: tauri::State<'_, StorageManager>,
     meeting_id: String,
     version_id: Option<i64>,
 ) -> std::result::Result<TranscriptDetailDto, CommandError> {
-    let _guard = storage.begin_recording().map_err(|error| {
-        CommandError::from_error(ErrorCode::Storage, "get_meeting_transcript", error)
-    })?;
-    let paths = storage.paths().map_err(|error| {
-        CommandError::from_error(ErrorCode::Storage, "get_meeting_transcript", error)
-    })?;
-    let database = Database::open(&paths.data_root).map_err(|error| {
-        CommandError::from_error(ErrorCode::Storage, "get_meeting_transcript", error)
-    })?;
-    database
-        .get_meeting_transcript(&meeting_id, version_id)
-        .map_err(|error| {
-            CommandError::from_error(ErrorCode::Storage, "get_meeting_transcript", error)
-        })
+    let storage = storage.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<TranscriptDetailDto> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.get_meeting_transcript(&meeting_id, version_id)
+    })
+    .await
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_meeting_transcript", error))?
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_meeting_transcript", error))
 }
 
 #[tauri::command]
@@ -1598,12 +1621,15 @@ pub(crate) fn save_storage_settings(
 }
 
 #[tauri::command]
-pub(crate) fn check_storage_location(
+pub(crate) async fn check_storage_location(
     path: String,
 ) -> std::result::Result<StorageLocationValidationDto, CommandError> {
-    validate_storage_location(std::path::Path::new(&path)).map_err(|error| {
-        CommandError::from_error(ErrorCode::Storage, "check_storage_location", error)
+    tauri::async_runtime::spawn_blocking(move || {
+        validate_storage_location(std::path::Path::new(&path))
     })
+    .await
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "check_storage_location", error))?
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "check_storage_location", error))
 }
 
 #[tauri::command]
@@ -1639,12 +1665,18 @@ pub(crate) async fn migrate_storage(
 }
 
 #[tauri::command]
-pub(crate) fn confirm_storage_move_cleanup(
+pub(crate) async fn confirm_storage_move_cleanup(
     storage: tauri::State<'_, StorageManager>,
 ) -> std::result::Result<(), CommandError> {
-    storage.confirm_move_cleanup().map_err(|error| {
-        CommandError::from_error(ErrorCode::Storage, "confirm_storage_move_cleanup", error)
-    })
+    let storage = storage.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || storage.confirm_move_cleanup())
+        .await
+        .map_err(|error| {
+            CommandError::from_error(ErrorCode::Storage, "confirm_storage_move_cleanup", error)
+        })?
+        .map_err(|error| {
+            CommandError::from_error(ErrorCode::Storage, "confirm_storage_move_cleanup", error)
+        })
 }
 
 // --------------------------------------------------

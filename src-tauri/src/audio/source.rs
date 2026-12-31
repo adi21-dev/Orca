@@ -266,6 +266,23 @@ pub(super) struct OpenedDevice {
     pub(super) resampler: SincFixedIn<f32>,
 }
 
+/// Friendly endpoint name for display; `fallback` is used only if Windows cannot report one.
+pub(super) fn display_name(
+    enumerator: &DeviceEnumerator,
+    device_id: &str,
+    dir: Direction,
+    fallback: &str,
+) -> String {
+    let device = if device_id == FOLLOW_DEFAULT {
+        enumerator.get_default_device(dir)
+    } else {
+        enumerator.get_device(device_id)
+    };
+    device
+        .and_then(|device| device.get_friendlyname())
+        .unwrap_or_else(|_| fallback.to_string())
+}
+
 pub(super) fn open_endpoint(
     enumerator: &DeviceEnumerator,
     device_id: &str,
@@ -337,6 +354,11 @@ fn needs_replacement(current: Option<&str>, default: Option<&str>) -> bool {
     current.is_none() || default.is_some_and(|id| Some(id) != current)
 }
 
+/// True when a reopen after pause or sleep reattaches the same device, which is not a change.
+fn is_quiet_resume(suspended: Option<&str>, reopened: &str) -> bool {
+    suspended == Some(reopened)
+}
+
 /// Timing shared by every source during one capture-loop iteration.
 #[derive(Clone, Copy)]
 pub(super) struct Clock {
@@ -358,6 +380,8 @@ pub(super) struct CaptureSource {
     state: StreamState,
     timeline: SourceTimeline,
     probe: Option<Instant>,
+    /// Device ID released by a deliberate pause or sleep, so its reopen is not reported as a loss.
+    suspended_id: Option<String>,
     packet: Vec<u8>,
 }
 
@@ -390,6 +414,7 @@ impl CaptureSource {
             },
             timeline: SourceTimeline::default(),
             probe: None,
+            suspended_id: None,
             packet: Vec::new(),
         }
     }
@@ -411,6 +436,7 @@ impl CaptureSource {
     pub(super) fn stop_device(&mut self) {
         if let Some(device) = self.endpoint.take() {
             let _ = device.client.stop_stream();
+            self.suspended_id = Some(device.id);
         }
     }
 
@@ -592,6 +618,8 @@ impl CaptureSource {
         if let Some(old) = self.endpoint.take() {
             let _ = old.client.stop_stream();
         }
+        // A reopen of the device released by a pause or sleep is not a loss or a switch.
+        let quiet = is_quiet_resume(self.suspended_id.as_deref(), &replacement.endpoint.id);
         let old_rate = self.fmt.get_samplespersec();
         if old_rate != replacement.fmt.get_samplespersec() {
             // Drain the old-rate input before changing the resampler.
@@ -609,6 +637,11 @@ impl CaptureSource {
             serde_json::json!({"device_id": replacement.endpoint.id, "format": native_format});
         self.fmt = replacement.fmt;
         self.align = replacement.align;
+        self.suspended_id = None;
+        if quiet {
+            self.endpoint = Some(replacement.endpoint);
+            return Ok(());
+        }
         events.log(
             clock.active_elapsed,
             if default_changed {
@@ -678,6 +711,14 @@ mod tests {
         assert!(!needs_replacement(Some("speaker"), None));
         assert!(!needs_replacement(Some("speaker"), Some("speaker")));
         assert!(needs_replacement(Some("speaker"), Some("bluetooth")));
+    }
+
+    #[test]
+    fn reopening_the_suspended_device_is_not_reported_as_a_change() {
+        use super::is_quiet_resume;
+        assert!(is_quiet_resume(Some("mic-a"), "mic-a"));
+        assert!(!is_quiet_resume(Some("mic-a"), "mic-b"));
+        assert!(!is_quiet_resume(None, "mic-a"));
     }
 
     #[test]

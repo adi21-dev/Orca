@@ -2,6 +2,11 @@ import { useJobEta } from "./jobEta";
 import { useCallback, useEffect, useState } from "react";
 import { cancelRetranscription, getAutomaticModelBlockedCount, getProcessingQueue, pauseProcessingJob, resumeProcessingJob, retryRetranscription, type QueueJob } from "./api/recorder";
 
+function jobTypeLabel(jobType: QueueJob["job_type"]): string {
+  return jobType === "diarize" ? "Speaker identification" : "Transcription";
+}
+
+
 export default function ProcessingQueue() {
   const { observe, eta } = useJobEta();
   const [jobs, setJobs] = useState<QueueJob[] | null>(null);
@@ -35,7 +40,7 @@ export default function ProcessingQueue() {
     {error && <p role="alert">Unable to update the queue: {error}</p>}
     {jobs === null ? <p>Loading queue...</p> : jobs.length === 0 ? <p>No processing jobs yet.</p> : <ul>
       {jobs.map((job) => <li key={job.id}>
-        <strong>{job.meeting_title}</strong> — {job.status} {job.phase !== job.status && `(${job.phase === "waiting_for_power" ? "connect to power to continue" : job.phase === "waiting_for_idle" ? "waiting for five minutes without keyboard or mouse activity" : job.phase})`} · {Math.round(job.progress * 100)}%
+        <strong>{job.meeting_title}</strong> — {jobTypeLabel(job.job_type)} · {job.status} {job.phase !== job.status && `(${job.phase === "waiting_for_power" ? "connect to power to continue" : job.phase === "waiting_for_idle" ? "waiting for five minutes without keyboard or mouse activity" : job.phase})`} · {Math.round(job.progress * 100)}%
         {job.status === "running" && eta(job.id)}
         {job.position !== null && ` · queue position ${job.position}`}
         {job.error && <span> — {job.error}</span>}

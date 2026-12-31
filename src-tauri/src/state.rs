@@ -48,6 +48,14 @@ impl RecorderState {
         true
     }
 
+    // Also true while a stopped recording is still being finalized.
+    pub(crate) fn is_active(&self) -> bool {
+        self.current_meeting_id
+            .lock()
+            .map(|current| current.is_some())
+            .unwrap_or(false)
+    }
+
     pub(crate) fn stop_for_lifecycle(&self) -> Option<String> {
         let Ok(mut current) = self.current_meeting_id.lock() else {
             return None;
@@ -107,6 +115,20 @@ mod tests {
         assert_eq!(state.stop_for_lifecycle().as_deref(), Some("one"));
         assert_eq!(state.stop_for_lifecycle(), None);
         assert!(!state.is_running.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn is_active_covers_running_and_finalizing_recordings() {
+        let state = RecorderState::new();
+        assert!(!state.is_active());
+        assert!(state.try_start("one".into()));
+        assert!(state.is_active());
+        state
+            .is_running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(state.is_active());
+        state.finish("one");
+        assert!(!state.is_active());
     }
 
     #[test]
