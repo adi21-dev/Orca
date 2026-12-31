@@ -3,6 +3,7 @@ import type { TranscriptEvent, TranscriptSegmentDto } from "../api/recorder";
 import { useAppContext, useTranscriptState } from "../state/AppStoresContext";
 import { formatTime } from "../transcriptExport";
 import { speakerInitials } from "../speakerInitials";
+import SplitSegment from "./SplitSegment";
 import SpeakerControls from "./SpeakerControls";
 
 interface TranscriptSegmentProps {
@@ -77,6 +78,7 @@ function TranscriptSegmentRow({
           <SpeakerControls segment={segment} sourceSpeakers={sourceSpeakers} isFirst={isFirst} />
         )}
         {segment && !flow && !isEditing && <div>
+          <SplitSegment key={segment.id} segment={segment} />
           {onCopy && <button type="button" className="orca-btn orca-btn-sm" onClick={onCopy}>Copy segment</button>}
           <button type="button" className="orca-btn orca-btn-sm" disabled={segmentSaving} onClick={() => stores.transcript.setState({ editingSegment: segment.id, segmentDraft: segment.text })}>Edit</button>
           {segment.is_edited && <button type="button" className="orca-btn orca-btn-sm" disabled={segmentSaving} onClick={() => void actions.saveSegment(segment.id, null)}>Restore original</button>}

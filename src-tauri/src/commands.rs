@@ -664,6 +664,26 @@ pub(crate) fn delete_previous_transcript_version(
 }
 
 #[tauri::command]
+pub(crate) fn split_transcript_segment(
+    storage: tauri::State<'_, StorageManager>,
+    meeting_id: String,
+    version_id: i64,
+    segment_id: i64,
+    split: crate::models::SegmentSplit,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.split_transcript_segment(
+            &meeting_id,
+            version_id,
+            segment_id,
+            &split,
+        )
+    })()
+    .map_err(|e| CommandError::from_error(ErrorCode::Storage, "split_transcript_segment", e))
+}
+
+#[tauri::command]
 pub(crate) fn edit_transcript_batch(
     storage: tauri::State<'_, StorageManager>,
     meeting_id: String,

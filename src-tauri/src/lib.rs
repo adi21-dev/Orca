@@ -178,6 +178,7 @@ pub fn run() {
             edit_transcript_segment,
             commands::revert_transcript,
             commands::edit_transcript_batch,
+            commands::split_transcript_segment,
             commands::save_edit_version,
             commands::delete_previous_transcript_version,
             commands::save_transcript_exports,

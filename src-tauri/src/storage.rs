@@ -1094,6 +1094,82 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn split_transcript_segment(
+        &self,
+        meeting: &str,
+        version: i64,
+        id: i64,
+        split: &crate::models::SegmentSplit,
+    ) -> Result<()> {
+        fn cut(text: &str, point: usize) -> Result<(&str, &str)> {
+            let index = text
+                .char_indices()
+                .nth(point)
+                .map(|(index, _)| index)
+                .context("Place the cursor inside the segment text")?;
+            let (left, right) = text.split_at(index);
+            anyhow::ensure!(
+                !left.trim().is_empty() && !right.trim().is_empty(),
+                "Both parts must contain text"
+            );
+            Ok((left, right))
+        }
+        let tx = self.connection.unchecked_transaction()?;
+        let (start, end, text, original, words): (i64, i64, String, Option<String>, Option<String>) = tx.query_row(
+            "SELECT s.start_ms,s.end_ms,s.text,s.original_text,s.words_json FROM segments s JOIN meetings m ON m.id=s.meeting_id
+             WHERE s.meeting_id=?1 AND s.version_id=?2 AND s.id=?3 AND m.deleted_at_ms IS NULL",
+             params![meeting,version,id],
+             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+        )?;
+        anyhow::ensure!(
+            split.at_ms > start && split.at_ms < end,
+            "Split time must be inside the segment"
+        );
+        anyhow::ensure!(
+            split.expected_text == text,
+            "The segment changed. Reload it and try again"
+        );
+        let (left, right) = cut(&text, split.text_offset)?;
+        let (left_original, right_original) = if let Some(original) = original.as_deref() {
+            let point = if original == text {
+                split.text_offset
+            } else {
+                split
+                    .original_offset
+                    .context("Choose where to split the original wording")?
+            };
+            let (left, right) = cut(original, point)?;
+            (Some(left), Some(right))
+        } else {
+            (None, None)
+        };
+        let (left_words, right_words) = if let Some(words) = words {
+            let words: Vec<serde_json::Value> =
+                serde_json::from_str(&words).context("Invalid segment word timings")?;
+            let (left, right): (Vec<_>, Vec<_>) = words.into_iter().partition(|word| {
+                let start = word["t0_ms"].as_i64().unwrap_or(split.at_ms);
+                let end = word["t1_ms"].as_i64().unwrap_or(start);
+                (i128::from(start) + i128::from(end)) / 2 < i128::from(split.at_ms)
+            });
+            (
+                Some(serde_json::to_string(&left)?),
+                Some(serde_json::to_string(&right)?),
+            )
+        } else {
+            (None, None)
+        };
+        tx.execute(
+            "INSERT INTO segments(meeting_id,version_id,source,speaker_id,speaker_label,start_ms,end_ms,text,original_text,confidence,is_edited,words_json)
+             SELECT meeting_id,version_id,source,speaker_id,speaker_label,?4,end_ms,?5,?6,confidence,?7,?8
+             FROM segments WHERE meeting_id=?1 AND version_id=?2 AND id=?3",
+             params![meeting,version,id,split.at_ms,right,right_original,right_original.is_some_and(|value| value != right),right_words],
+        )?;
+        tx.execute("UPDATE segments SET end_ms=?4,text=?5,original_text=?6,is_edited=?7,words_json=?8 WHERE meeting_id=?1 AND version_id=?2 AND id=?3",
+            params![meeting,version,id,split.at_ms,left,left_original,left_original.is_some_and(|value| value != left),left_words])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn edit_transcript_batch(
         &self,
         meeting_id: &str,
@@ -3603,6 +3679,39 @@ mod tests {
             )
             .expect("read");
         assert_eq!(name, "Alice");
+    }
+
+    #[test]
+    fn splitting_preserves_original_wording_and_recorded_word_times() {
+        let db = Database::in_memory().unwrap();
+        db.connection.execute_batch("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Meeting',0,0,'','','completed',0);
+          INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test','');
+          INSERT INTO segments(id,meeting_id,version_id,start_ms,end_ms,text,original_text,is_edited,words_json) VALUES
+          (1,'m',1,0,200,'नमस्ते world','Hello world',1,'[{\"t0_ms\":0,\"t1_ms\":90,\"text\":\"Hello\"},{\"t0_ms\":110,\"t1_ms\":200,\"text\":\"world\"}]');").unwrap();
+        let split = crate::models::SegmentSplit {
+            at_ms: 100,
+            text_offset: "नमस्ते ".chars().count(),
+            original_offset: Some(6),
+            expected_text: "नमस्ते world".into(),
+        };
+        db.split_transcript_segment("m", 1, 1, &split).unwrap();
+        let detail = db.get_meeting_transcript("m", Some(1)).unwrap();
+        assert_eq!(detail.segments[0].text, "नमस्ते ");
+        assert_eq!(detail.segments[0].original_text.as_deref(), Some("Hello "));
+        assert_eq!(detail.segments[1].text, "world");
+        assert_eq!(detail.segments[1].start_ms, 100);
+        assert!(
+            detail.segments[1]
+                .words_json
+                .as_deref()
+                .unwrap()
+                .contains("110")
+        );
+        db.revert_transcript("m", 1).unwrap();
+        assert_eq!(
+            db.get_meeting_transcript("m", Some(1)).unwrap().segments[0].text,
+            "Hello "
+        );
     }
 
     #[test]

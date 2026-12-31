@@ -130,6 +130,14 @@ pub(crate) struct TranscriptVersionDto {
     pub segment_count: u64,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct SegmentSplit {
+    pub at_ms: i64,
+    pub text_offset: usize,
+    pub original_offset: Option<usize>,
+    pub expected_text: String,
+}
+
 #[derive(Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../src/api/bindings/TranscriptSegmentDto.ts")]
 pub(crate) struct TranscriptSegmentDto {
