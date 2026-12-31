@@ -180,6 +180,7 @@ pub fn run() {
             cleanup::get_trash_retention,
             cleanup::set_trash_retention,
             cleanup::delete_meeting_audio,
+            cleanup::get_meeting_storage_usage,
             meeting_jobs,
             commands::processing_queue,
             commands::automatic_model_blocked_count,

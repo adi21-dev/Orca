@@ -335,6 +335,90 @@ pub(crate) async fn delete_meeting_audio(
     .map_err(|e| format!("{e:#}"))
 }
 
+#[derive(serde::Serialize, Default)]
+pub(crate) struct MeetingStorageUsage {
+    id: String,
+    title: String,
+    trashed: bool,
+    native_bytes: u64,
+    playback_bytes: u64,
+    snapshot_bytes: u64,
+    metadata_bytes: u64,
+    error: Option<String>,
+}
+
+impl MeetingStorageUsage {
+    fn total(&self) -> u64 {
+        self.native_bytes + self.playback_bytes + self.snapshot_bytes + self.metadata_bytes
+    }
+}
+
+fn measure_meeting(
+    paths: &StoragePaths,
+    db: &Database,
+    row: &mut MeetingStorageUsage,
+) -> Result<()> {
+    let (root, directory) = meeting_dir(paths, &row.id)?;
+    let mut collection = Files::default();
+    collection.collect(&root, &directory)?;
+    registered_audio(db, &row.id, &root, &directory, &mut collection)?;
+    for path in collection.files {
+        let bytes = fs::metadata(&path)?.len();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !is_audio_filename(name) {
+            row.metadata_bytes += bytes;
+        } else if name.contains("-native") {
+            row.native_bytes += bytes;
+        } else {
+            row.playback_bytes += bytes;
+        }
+    }
+    let transcripts = paths.transcripts.canonicalize()?;
+    let record = transcripts
+        .join("meeting-records")
+        .join(format!("{:x}.json", Sha256::digest(row.id.as_bytes())));
+    if let Some(meta) = validate(&record, &transcripts)? {
+        ensure!(meta.is_file(), "Invalid meeting snapshot");
+        row.snapshot_bytes = meta.len();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn get_meeting_storage_usage(
+    app: tauri::AppHandle,
+) -> Result<Vec<MeetingStorageUsage>, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<_> {
+        let storage = app.state::<StorageManager>();
+        let _guard = storage.begin_recording()?;
+        let paths = storage.paths()?;
+        let db = Database::open(&paths.data_root)?;
+        let mut statement = db.connection.prepare(
+            "SELECT id,title,deleted_at_ms IS NOT NULL FROM meetings WHERE status!='recording'",
+        )?;
+        let mut rows = statement
+            .query_map([], |r| {
+                Ok(MeetingStorageUsage {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    trashed: r.get(2)?,
+                    ..Default::default()
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for row in &mut rows {
+            if let Err(error) = measure_meeting(&paths, &db, row) {
+                row.error = Some(format!("{error:#}"));
+            }
+        }
+        rows.sort_by(|a, b| b.total().cmp(&a.total()).then(a.title.cmp(&b.title)));
+        Ok(rows)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))
+}
+
 fn retention_days(db: &Database) -> Result<u32> {
     use rusqlite::OptionalExtension;
     let days = db
@@ -463,6 +547,34 @@ mod tests {
             INSERT INTO transcript_versions(id,meeting_id,created_at_ms,reason,snapshot) VALUES (1,'m',0,'test','');
             INSERT INTO segments(meeting_id,version_id,source,start_ms,end_ms,text) VALUES ('m',1,'system',0,500,'hello');")?;
         Ok((root, paths, db))
+    }
+
+    #[test]
+    fn usage_counts_native_playback_metadata_and_durable_snapshot_once() -> Result<()> {
+        let (root, paths, db) = fixture()?;
+        let directory = paths.recordings.join("m");
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("system-m-native.wav"), [0; 12])?;
+        fs::write(directory.join("system-m.flac"), [0; 5])?;
+        fs::write(directory.join("capture-events.jsonl"), [0; 7])?;
+        db.connection.execute(
+            "INSERT INTO recording_sources(meeting_id,source,file_path) VALUES('m','system',?1)",
+            [directory.join("system-m.flac").to_string_lossy().as_ref()],
+        )?;
+        crate::snapshots::publish_pending(&db, &paths)?;
+        let mut row = MeetingStorageUsage {
+            id: "m".into(),
+            ..Default::default()
+        };
+        measure_meeting(&paths, &db, &mut row)?;
+        assert_eq!(
+            (row.native_bytes, row.playback_bytes, row.metadata_bytes),
+            (12, 5, 7)
+        );
+        assert!(row.snapshot_bytes > 0);
+        drop(db);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

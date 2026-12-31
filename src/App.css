@@ -1213,3 +1213,8 @@ input:focus-visible {
 
 .orca-recording-details > div { display: grid; grid-template-columns: minmax(8rem, .75fr) minmax(0, 1.25fr); gap: .5rem; margin: .25rem 0; }
 .orca-recording-details dd { margin: 0; overflow-wrap: anywhere; }
+
+.orca-storage-table { overflow-x: auto; }
+.orca-storage-table table { width: 100%; border-collapse: collapse; }
+.orca-storage-table th, .orca-storage-table td { padding: .4rem; text-align: left; border-bottom: 1px solid var(--border-subtle); }
+.orca-storage-table td { white-space: nowrap; }

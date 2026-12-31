@@ -1,44 +1,76 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listMeetings, type MeetingSummaryDto } from "./api/recorder";
+
+interface Usage {
+  id: string;
+  title: string;
+  trashed: boolean;
+  native_bytes: number;
+  playback_bytes: number;
+  snapshot_bytes: number;
+  metadata_bytes: number;
+  error: string | null;
+}
+
+function size(bytes: number): string {
+  if (!bytes) return "—";
+  if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(2) + " GiB";
+  if (bytes >= 1024 ** 2) return (bytes / 1024 ** 2).toFixed(1) + " MiB";
+  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + " KiB";
+  return bytes + " B";
+}
 
 export default function MeetingStorageCleanup({ disabled }: { disabled: boolean }) {
-  const [open, setOpen] = useState(false);
-  const [meetings, setMeetings] = useState<MeetingSummaryDto[]>([]);
-  const [id, setId] = useState("");
+  const [rows, setRows] = useState<Usage[] | null>(null);
+  const [visible, setVisible] = useState(20);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
-  useEffect(() => {
-    if (!open) return;
-    let active = true;
-    void listMeetings().then((rows) => { if (active) setMeetings(rows); })
-      .catch((error) => { if (active) setMessage(String(error)); });
-    return () => { active = false; };
-  }, [open]);
+  async function measure() {
+    setBusy(true); setMessage("");
+    try { setRows(await invoke<Usage[]>("get_meeting_storage_usage")); }
+    catch (error) { setMessage(String(error)); }
+    finally { setBusy(false); }
+  }
 
-  async function remove() {
-    const meeting = meetings.find((row) => row.meeting_id === id);
-    if (!meeting || disabled || busy ||
+  async function remove(meeting: Usage) {
+    if (disabled || busy ||
       !window.confirm("Permanently delete local audio for “" + meeting.title + "”? Its transcripts, notes, and markers will stay.")) return;
     setBusy(true); setMessage("");
     try {
-      await invoke("delete_meeting_audio", { meetingId: id });
+      await invoke("delete_meeting_audio", { meetingId: meeting.id });
+      setRows(await invoke<Usage[]>("get_meeting_storage_usage"));
       setMessage("Audio removed. Transcript history and meeting details were kept.");
-      setId("");
     } catch (err) { setMessage(String(err)); }
     finally { setBusy(false); }
   }
 
-  return <details className="orca-organize" onToggle={(e) => setOpen(e.currentTarget.open)}>
-    <summary>Meeting audio cleanup</summary>
-    {open && <>
-      <label>Meeting <select className="orca-input" value={id} onChange={(e) => setId(e.target.value)} disabled={busy}>
-        <option value="">Choose a meeting</option>
-        {meetings.map((meeting) => <option key={meeting.meeting_id} value={meeting.meeting_id}>{meeting.title}</option>)}
-      </select></label>
-      <button type="button" className="orca-btn orca-btn-sm" disabled={busy || disabled || !id}
-        onClick={() => void remove()}>Delete audio only</button>
-      {message && <p role="status">{message}</p>}
+  return <details className="orca-organize">
+    <summary>Meeting storage and audio cleanup</summary>
+    <button type="button" className="orca-btn orca-btn-sm" disabled={disabled || busy}
+      onClick={() => void measure()}>{rows ? "Refresh meeting sizes" : "Measure meetings"}</button>
+    {busy && <p role="status">Working with meeting storage…</p>}
+    {rows?.length === 0 && <p>No saved meetings.</p>}
+    {!!rows?.length && <>
+      <p>Largest first. Shared database storage and app caches are excluded. Transcript size is the size of the recovery snapshot.</p>
+      <div className="orca-storage-table">
+        <table>
+          <thead><tr><th>Meeting</th><th>Total</th><th>Native audio</th><th>Playback audio</th><th>Transcript snapshot</th><th>Other files</th><th>Cleanup</th></tr></thead>
+          <tbody>{rows.slice(0,visible).map((row) => {
+            const total = row.native_bytes + row.playback_bytes + row.snapshot_bytes + row.metadata_bytes;
+            return <tr key={row.id}>
+              <th scope="row">{row.title}{row.trashed ? " (Trash)" : ""}</th>
+              {row.error ? <td colSpan={6}>{row.error}</td> : <>
+                {Object.entries({ total, native: row.native_bytes, playback: row.playback_bytes, snapshot: row.snapshot_bytes, metadata: row.metadata_bytes }).map(([column, bytes]) => <td key={column}>{size(bytes)}</td>)}
+                <td>{row.trashed ? "Use Trash" : <button type="button" className="orca-btn orca-btn-sm"
+                  disabled={disabled || busy || row.native_bytes + row.playback_bytes === 0}
+                  onClick={() => void remove(row)}>Delete audio only</button>}</td>
+              </>}
+            </tr>;
+          })}</tbody>
+        </table>
+      </div>
+      {rows.length > visible && <button type="button" onClick={() => setVisible(visible + 20)}>Show more meetings</button>}
     </>}
+    {message && <p role="status">{message}</p>}
   </details>;
 }
