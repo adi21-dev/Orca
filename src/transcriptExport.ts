@@ -1,9 +1,9 @@
-import type { TranscriptDetailDto, TranscriptEvent } from "./api/recorder";
+import type { MeetingSummaryDto, TranscriptDetailDto, TranscriptEvent } from "./api/recorder";
 import { subtitles } from "./subtitles";
 
 export type ExportFormat = "json" | "txt" | "md" | "srt" | "vtt";
 
-interface ExportFile {
+export interface ExportFile {
   content: string;
   mimeType: string;
   extension: string;
@@ -54,6 +54,88 @@ export function buildExportFile(
   };
 }
 
+export interface ExportOptions {
+  original: boolean;
+  timestamps: boolean;
+  speakers: boolean;
+  sources: boolean;
+  metadata: boolean;
+  notes: boolean;
+  markers: boolean;
+}
+
+export const defaultExportOptions: ExportOptions = {
+  original: false, timestamps: true, speakers: true, sources: true,
+  metadata: false, notes: false, markers: false,
+};
+
+function decodeWordTimings(stored: string | null): unknown {
+  if (!stored) return null;
+  try { return JSON.parse(stored) as unknown; }
+  catch { return stored; }
+}
+
+export function buildMeetingExport(
+  format: ExportFormat,
+  meeting: MeetingSummaryDto,
+  detail: TranscriptDetailDto,
+  options: ExportOptions,
+  extras: { notes?: string; markers?: [number, number, string][] } = {},
+): ExportFile {
+  const { microphone_recording, system_recording, ...metadata } = meeting;
+  const audioSources = [microphone_recording && "microphone", system_recording && "system"].filter(Boolean);
+  const segments = detail.segments.map((line) => ({
+    ...line, text: options.original ? line.original_text ?? line.text : line.text,
+    speaker: options.speakers ? line.speaker : "",
+  }));
+  if (format === "json") {
+    const content = {
+      schema_version: 1,
+      meeting_id: meeting.meeting_id,
+      active_version_id: detail.active_version_id,
+      version: detail.selected_version,
+      versions: detail.versions,
+      ...(options.metadata && { meeting: metadata, audio_sources: audioSources }),
+      ...(options.notes && { notes: extras.notes ?? "" }),
+      ...(options.markers && { markers: extras.markers ?? [] }),
+      segments: segments.map((line, i) => ({
+        id: line.id, text: line.text, original_text: line.original_text ?? line.text,
+        edited_text: detail.segments[i].text, is_edited: line.is_edited,
+        ...(options.timestamps && {
+          start_ms: line.start_ms, end_ms: line.end_ms,
+          words: decodeWordTimings(line.words_json),
+        }),
+        ...(options.sources && { source: line.source }),
+        ...(options.speakers && { speaker: line.speaker }),
+      })),
+    };
+    return { content: JSON.stringify(content, null, 2), extension: "json", mimeType: "application/json" };
+  }
+
+  if (format === "srt" || format === "vtt") {
+    const cues = options.sources ? segments.map((line) => ({
+      ...line, text: "(" + line.source + ") " + line.text,
+    })) : segments;
+    return buildExportFile(format, [], cues);
+  }
+
+  const sections: string[] = [];
+  if (options.metadata) sections.push([meeting.title, new Date(meeting.start_time_ms).toISOString(),
+    "Duration " + formatTime(meeting.duration_ms), detail.selected_version?.model_name].filter(Boolean).join("\n"));
+  if (options.notes && extras.notes) sections.push("Notes\n" + extras.notes);
+  if (options.markers && extras.markers?.length) {
+    sections.push("Markers\n" + extras.markers.map(([, time, note]) =>
+      (options.timestamps ? "[" + formatTime(time) + "] " : "") + note).join("\n"));
+  }
+  sections.push(segments.map((line) => {
+    const label = [options.timestamps && "[" + formatTime(line.start_ms) + "]",
+      line.speaker, options.sources && "(" + line.source + ")"].filter(Boolean).join(" ");
+    if (!label) return line.text;
+    return (format === "md" ? "**" + label + "**\n\n" : label + "\n") + line.text;
+  }).join("\n\n"));
+  return { content: sections.join("\n\n"), extension: format, mimeType: format === "md" ? "text/markdown" : "text/plain" };
+}
+
 export function downloadTranscript(
   format: ExportFormat,
   transcripts: readonly TranscriptEvent[],
@@ -61,14 +143,21 @@ export function downloadTranscript(
 ): void {
   if (transcripts.length === 0) return;
 
-  const { content, mimeType, extension } = buildExportFile(format, transcripts, subtitleSegments);
+  downloadExport(buildExportFile(format, transcripts, subtitleSegments));
+}
+
+export function downloadExport({ content, mimeType, extension }: ExportFile, title = "transcript"): void {
   const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `transcript_${new Date().toISOString().slice(0, 19).replace(/:/g, "-")}.${extension}`;
+  a.download = `${safeExportName(title)}_${new Date().toISOString().slice(0, 19).replace(/:/g, "-")}.${extension}`;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+export function safeExportName(title: string): string {
+  return title.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 80) || "transcript";
 }

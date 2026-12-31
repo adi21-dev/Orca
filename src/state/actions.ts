@@ -21,7 +21,7 @@ import {
   type RetranscriptionProgressDto,
   type SearchHitDto,
 } from "../api/recorder";
-import { downloadTranscript, type ExportFormat } from "../transcriptExport";
+import { buildMeetingExport, defaultExportOptions, downloadExport, downloadTranscript, type ExportFormat } from "../transcriptExport";
 import type { AppStores, TranscriptTab } from "./stores";
 import { deriveTranscriptView, findSelectedMeeting } from "./transcriptView";
 
@@ -441,7 +441,12 @@ export function createActions({ recording, meetings, transcript, ui }: AppStores
       transcriptDetail && transcriptDetail.meeting_id === selectedMeetingId()
         ? transcriptDetail.segments
         : null;
-    downloadTranscript(format, transcripts, subtitleSegments);
+    const meeting = findSelectedMeeting(meetings.getState());
+    if (format === "json" && meeting && transcriptDetail?.meeting_id === meeting.meeting_id) {
+      downloadExport(buildMeetingExport(format, meeting, transcriptDetail, { ...defaultExportOptions, metadata: true }), meeting.title);
+    } else {
+      downloadTranscript(format, transcripts, subtitleSegments);
+    }
   };
 
   const startTitleEdit = () => {

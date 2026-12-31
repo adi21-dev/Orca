@@ -143,6 +143,8 @@ pub(crate) struct TranscriptSegmentDto {
     pub end_ms: u64,
     pub text: String,
     pub is_edited: bool,
+    pub original_text: Option<String>,
+    pub words_json: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, TS)]

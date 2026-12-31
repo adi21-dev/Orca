@@ -1,3 +1,4 @@
+import ExportOptions from "../ExportOptions";
 import { useTranscriptView } from "../hooks/useTranscriptView";
 import { useAppContext, useMeetingsState, useRecordingState, useTranscriptState } from "../state/AppStoresContext";
 import { findSelectedMeeting } from "../state/transcriptView";
@@ -93,6 +94,8 @@ export default function TranscriptHeader() {
 
         {showTranscript && transcriptCount > 0 && !isRecording && (
           <>
+            {selectedMeeting && detail?.meeting_id === selectedMeeting.meeting_id &&
+              <ExportOptions meetings={[selectedMeeting]} detail={detail} />}
             <button
               type="button"
               className="orca-btn orca-btn-sm"

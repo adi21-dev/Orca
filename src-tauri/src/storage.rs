@@ -1008,7 +1008,7 @@ impl Database {
 
         let segments = if let Some(version) = &selected_version {
             let mut stmt = self.connection.prepare(
-                "SELECT id, source, speaker_label, start_ms, end_ms, text, is_edited
+                "SELECT id, source, speaker_label, start_ms, end_ms, text, is_edited, original_text, words_json
                  FROM segments
                  WHERE meeting_id=?1 AND version_id=?2
                  ORDER BY start_ms ASC, id ASC",
@@ -1023,6 +1023,8 @@ impl Database {
                         end_ms: row.get::<_, i64>(4)?.max(0) as u64,
                         text: row.get(5)?,
                         is_edited: row.get(6)?,
+                        original_text: row.get(7)?,
+                        words_json: row.get(8)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

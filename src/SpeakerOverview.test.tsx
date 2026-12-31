@@ -3,7 +3,7 @@ import { speakerSummaries } from "./SpeakerOverview";
 
 describe("speakerSummaries", () => {
   it("counts overlapping intervals once and keeps audio sources separate", () => {
-    const base = { id: 1, text: "x", is_edited: false };
+    const base = { id: 1, text: "x", original_text: null, words_json: null, is_edited: false };
     const result = speakerSummaries([
       { ...base, source: "system", speaker: "A", start_ms: 0, end_ms: 2000 },
       { ...base, source: "system", speaker: "A", start_ms: 1000, end_ms: 3000 },

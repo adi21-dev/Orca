@@ -574,6 +574,61 @@ pub(crate) fn recording_playback_path(
     .map_err(|error| CommandError::from_error(ErrorCode::Storage, "recording_playback_path", error))
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct TranscriptExportFile {
+    name: String,
+    content: String,
+}
+
+#[tauri::command]
+pub(crate) async fn save_transcript_exports(
+    app: tauri::AppHandle,
+    files: Vec<TranscriptExportFile>,
+) -> Result<Option<String>, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Option<String>> {
+        use std::io::Write;
+        anyhow::ensure!(!files.is_empty(), "No transcripts to export");
+        for file in &files {
+            let (stem, extension) = file.name.split_once('.').unwrap_or_default();
+            anyhow::ensure!(
+                stem.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && stem.len() <= 100
+                    && stem
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    && matches!(extension, "txt" | "md" | "json" | "srt" | "vtt"),
+                "Invalid export filename"
+            );
+        }
+        let Some(folder) = app
+            .dialog()
+            .file()
+            .set_title("Choose transcript export folder")
+            .blocking_pick_folder()
+        else {
+            return Ok(None);
+        };
+        let folder = folder.into_path()?.join(format!(
+            "Orca-transcripts-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&folder)?;
+        for file in files {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(folder.join(file.name))?
+                .write_all(file.content.as_bytes())?;
+        }
+        Ok(Some(folder.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|error| {
+        CommandError::from_error(ErrorCode::Storage, "save_transcript_exports", error)
+    })?
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "save_transcript_exports", error))
+}
+
 #[tauri::command]
 pub(crate) fn revert_transcript(
     storage: tauri::State<'_, StorageManager>,

@@ -611,7 +611,7 @@ describe("App", () => {
         start_ms: 125_000,
         end_ms: 130_000,
         text: "Discuss the roadmap",
-        is_edited: false,
+        original_text: null, words_json: null, is_edited: false,
       }],
     });
     const setCurrentTime = vi.spyOn(HTMLMediaElement.prototype, "currentTime", "set");
@@ -675,7 +675,7 @@ describe("App", () => {
       active_version_id: 1,
       selected_version: version,
       versions: [version],
-      segments: [{ id: 10, source: "system", speaker: "Remote 1", start_ms: 5_000, end_ms: 10_000, text: "Saved segment text", is_edited: false }],
+      segments: [{ id: 10, source: "system", speaker: "Remote 1", start_ms: 5_000, end_ms: 10_000, text: "Saved segment text", original_text: null, words_json: null, is_edited: false }],
     });
     vi.mocked(recorder.getDefaultDiarizationModel).mockResolvedValue("sortformer");
     vi.mocked(recorder.startDiarization).mockResolvedValue(7);
@@ -728,7 +728,7 @@ describe("App", () => {
       active_version_id: 1,
       selected_version: version,
       versions: [version],
-      segments: [{ id: 11, source: "system", speaker: "Remote", start_ms: 0, end_ms: 4_000, text: "Hello", is_edited: false }],
+      segments: [{ id: 11, source: "system", speaker: "Remote", start_ms: 0, end_ms: 4_000, text: "Hello", original_text: null, words_json: null, is_edited: false }],
     });
     vi.mocked(recorder.getDefaultDiarizationModel).mockResolvedValue(null);
     vi.mocked(recorder.startDiarization).mockClear();
@@ -797,7 +797,7 @@ describe("App", () => {
           start_ms: 5_000,
           end_ms: 10_000,
           text: "Saved segment text",
-          is_edited: false,
+          original_text: null, words_json: null, is_edited: false,
         },
       ],
     });
