@@ -48,6 +48,12 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
   const [flow, setFlow] = useState(false);
+  const [paragraphGap, setParagraphGap] = useState(() => {
+    const saved = Number(localStorage.getItem("orca.paragraphGapMs"));
+    return saved >= 250 && saved <= 10_000 ? String(saved / 1000) : "1.5";
+  });
+  const gapMs = Number(paragraphGap) * 1000;
+  const validGap = gapMs >= 250 && gapMs <= 10_000;
   const bodyRef = useRef<HTMLDivElement>(null);
   const search = useMemo(() => {
     let count = 0;
@@ -123,6 +129,13 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
         <button className="orca-btn orca-btn-sm" type="button" disabled={!search.count} onClick={() => step(1)}>Next match</button>
       </>}
       <button className="orca-btn orca-btn-sm" type="button" aria-pressed={flow} onClick={() => setFlow(!flow)}>Paragraph view</button>
+      {flow && <label>Paragraph break (seconds) <input className="orca-input" type="number"
+        min="0.25" max="10" step="0.25" value={paragraphGap} onChange={(e) => {
+          const value = e.target.value;
+          setParagraphGap(value);
+          const ms = Number(value) * 1000;
+          if (ms >= 250 && ms <= 10_000) localStorage.setItem("orca.paragraphGapMs", String(ms));
+        }} /></label>}
     </div>}
     {segments && <div className="orca-card-controls orca-find" role="group" aria-label="Copy saved transcript">
       <label><input type="checkbox" checked={copyTimes} onChange={(e) => setCopyTimes(e.target.checked)} /> Timestamps</label>
@@ -147,7 +160,7 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
             hits={search.lines[index]}
             current={current}
             flow={Boolean(segments && flow)}
-            continuation={index > 0 && event.source === transcripts[index-1].source && event.speaker === transcripts[index-1].speaker && event.time_ms - transcripts[index-1].end_ms < 2000}
+            continuation={index > 0 && event.source === transcripts[index-1].source && event.speaker === transcripts[index-1].speaker && event.time_ms - transcripts[index-1].end_ms < (validGap ? gapMs : 1500)}
             active={segment?.id === activeId}
             transcript={event}
             segment={segment}
