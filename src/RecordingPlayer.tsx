@@ -1,3 +1,5 @@
+import RecordingWaveforms from "./RecordingWaveforms";
+import type { SearchHitDto, TranscriptSegmentDto } from "./api/recorder";
 import AudioExport from "./AudioExport";
 import { useEffect, useImperativeHandle, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
@@ -5,7 +7,8 @@ import { recordingPlaybackPath, type MeetingSummaryDto } from "./api/recorder";
 
 export interface RecordingPlayerHandle { seek: (source: "microphone" | "system", timeMs: number, play?: boolean) => void; }
 
-export default function RecordingPlayer({ meeting, playerRef, onPosition }: { meeting: MeetingSummaryDto; onPosition?: (source: string, ms: number) => void; playerRef: React.Ref<RecordingPlayerHandle> }) {
+export default function RecordingPlayer({ meeting, playerRef, onPosition, segments = [], searchHit = null }: { meeting: MeetingSummaryDto; segments?: TranscriptSegmentDto[]; searchHit?: SearchHitDto | null; onPosition?: (source: string, ms: number) => void; playerRef: React.Ref<RecordingPlayerHandle> }) {
+  const [position, setPosition] = useState(0);
   const audioRef = useRef<HTMLAudioElement>(null);
   const [speed, setSpeed] = useState(1);
   const pendingPlayRef = useRef(false);
@@ -20,12 +23,12 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition }: { me
   const available = source === "mixed" ? Boolean(meeting.microphone_recording && meeting.system_recording)
     : Boolean(source === "microphone" ? meeting.microphone_recording : meeting.system_recording);
 
-  useImperativeHandle(playerRef, () => ({
-    seek(target, timeMs, play = false) {
+  function seek(target: "microphone" | "system", timeMs: number, play = false) {
       const path = target === "microphone" ? meeting.microphone_recording : meeting.system_recording;
       if (!path) { setError("Audio for this transcript source is unavailable."); return; }
       setError(null);
       const seconds = Math.max(0, timeMs / 1000);
+      setPosition(seconds * 1000);
       if ((target === source || source === "mixed") && audioRef.current && audioRef.current.readyState >= 1) {
         audioRef.current.currentTime = seconds;
         if (play) start(audioRef.current);
@@ -34,8 +37,9 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition }: { me
         pendingPlayRef.current = play;
         if (target !== source && source !== "mixed") { setUrl(null); setLoading(true); setSource(target); }
       }
-    },
-  }), [meeting.microphone_recording, meeting.system_recording, source]);
+  }
+
+  useImperativeHandle(playerRef, () => ({ seek }));
 
   useEffect(() => {
     if (!available) return;
@@ -73,7 +77,7 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition }: { me
         </select>
       </label>
       {loading && <p role="status">Loading recording...</p>}
-      {url && <audio ref={audioRef} controls preload="metadata" src={url} aria-label="Recording audio" onTimeUpdate={(e) => onPosition?.(source, e.currentTarget.currentTime * 1000)}
+      {url && <audio ref={audioRef} controls preload="metadata" src={url} aria-label="Recording audio" onTimeUpdate={(e) => { const ms = e.currentTarget.currentTime * 1000; setPosition(ms); onPosition?.(source, ms); }}
         onSeeked={(e) => onPosition?.(source, e.currentTarget.currentTime * 1000)}
         onEnded={() => onPosition?.(source, -1)}
         onLoadedMetadata={(event) => {
@@ -87,6 +91,7 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition }: { me
           }
         }} onError={() => setError("Unable to play this audio file.")} />}
       {error && <p role="alert">{error}</p>}
+      <RecordingWaveforms meetingId={meeting.meeting_id} position={position} segments={segments} hit={searchHit} seek={seek} />
       <AudioExport meetingId={meeting.meeting_id} />
     </>}
   </section>;

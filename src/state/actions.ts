@@ -112,6 +112,7 @@ export function createActions({ recording, meetings, transcript, ui }: AppStores
     ui.setState({ activeView: "studio", notice: null });
     meetings.setState({
       pendingSearchHit: pending,
+      waveformSearchHit: pending,
       editingTitle: false,
       selectedMeetingId: meetingId,
     });

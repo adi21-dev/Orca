@@ -34,6 +34,7 @@ export interface MeetingsState {
   meetings: MeetingSummaryDto[];
   selectedMeetingId: string | null;
   pendingSearchHit: SearchHitDto | null;
+  waveformSearchHit: SearchHitDto | null;
   editingTitle: boolean;
   titleDraft: string;
   savingTitle: boolean;
@@ -95,6 +96,7 @@ export function createAppStores(): AppStores {
       meetings: [],
       selectedMeetingId: null,
       pendingSearchHit: null,
+      waveformSearchHit: null,
       editingTitle: false,
       titleDraft: "",
       savingTitle: false,

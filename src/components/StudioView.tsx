@@ -20,6 +20,7 @@ interface StudioViewProps {
 
 export default function StudioView({ playerRef }: StudioViewProps) {
   const isRecording = useRecordingState((s) => s.isRecording);
+  const waveformSearchHit = useMeetingsState((s) => s.waveformSearchHit);
   const selectedMeetingId = useMeetingsState((s) => s.selectedMeetingId);
   const selectedMeeting = useMeetingsState(findSelectedMeeting);
   const lines = useTranscriptState((s) => s.transcripts);
@@ -55,7 +56,8 @@ export default function StudioView({ playerRef }: StudioViewProps) {
           <p>Audio and transcript data may be incomplete. Check the recording and transcript below; available audio can be re-transcribed.</p>
         </div>
       )}
-      {isSavedMeeting && <RecordingPlayer key={`player-${selectedMeeting.meeting_id}`} meeting={selectedMeeting} playerRef={playerRef} onPosition={onPosition} />}
+      {isSavedMeeting && <RecordingPlayer key={`player-${selectedMeeting.meeting_id}`} meeting={selectedMeeting} playerRef={playerRef} onPosition={onPosition} segments={detail?.meeting_id === selectedMeetingId ? detail?.segments : undefined}
+        searchHit={waveformSearchHit?.meeting_id === selectedMeetingId ? waveformSearchHit : null} />}
       {isSavedMeeting && <MeetingMarkers key={`markers-${selectedMeeting.meeting_id}`} meetingId={selectedMeeting.meeting_id} onSeek={(timeMs) => seek(selectedMeeting.microphone_recording ? "microphone" : "system", timeMs)} />}
       {isSavedMeeting && detail !== null && detail.meeting_id === selectedMeetingId && showTranscript && <SpeakerOverview segments={detail.segments} onSeek={seek} />}
 

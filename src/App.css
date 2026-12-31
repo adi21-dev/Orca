@@ -1194,3 +1194,12 @@ input:focus-visible {
 
 .orca-version-comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; max-height: 24rem; overflow: auto; }
 .orca-version-comparison section { overflow-wrap: anywhere; }
+
+.orca-recording-waveforms { grid-column: 1 / -1; }
+.orca-recording-waveforms section { margin: .5rem 0; }
+.orca-recording-waveforms svg { display: block; width: 100%; height: 3.5rem; cursor: crosshair; background: var(--bg-surface-subtle); }
+.orca-wave-peaks { stroke: var(--accent); fill: none; stroke-width: 1.5; }
+.orca-wave-marker { stroke: var(--text-muted); stroke-width: 2; }
+.orca-wave-hit { stroke: #f59e0b; stroke-width: 4; }
+.orca-wave-playhead { stroke: var(--text-primary); stroke-width: 2; }
+.orca-recording-waveforms input { width: min(75%, 40rem); }
