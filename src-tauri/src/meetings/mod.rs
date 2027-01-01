@@ -87,9 +87,9 @@ pub(crate) fn initialize(
         status: "recording".to_string(),
     };
 
-    std::fs::write(
-        recording_paths.directory.join("recording_metadata.json"),
-        serde_json::to_string_pretty(&metadata)?,
+    crate::snapshots::write_atomically(
+        &recording_paths.directory.join("recording_metadata.json"),
+        serde_json::to_string_pretty(&metadata)?.as_bytes(),
     )?;
     let database = Database::open(&paths.data_root)?;
     database.upsert_meeting(&metadata)?;
@@ -346,7 +346,8 @@ pub(crate) fn update_status(
 
     match serde_json::to_string_pretty(&metadata) {
         Ok(json) => {
-            if let Err(error) = std::fs::write(&metadata_path, json) {
+            if let Err(error) = crate::snapshots::write_atomically(&metadata_path, json.as_bytes())
+            {
                 tracing::warn!(error = %error, path = %metadata_path.display(), "failed to write meeting metadata");
             }
         }

@@ -1344,6 +1344,29 @@ pub(crate) fn set_auto_diarize(
 }
 
 #[tauri::command]
+pub(crate) fn get_close_to_tray(
+    storage: tauri::State<'_, StorageManager>,
+) -> Result<bool, CommandError> {
+    (|| -> anyhow::Result<bool> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.close_to_tray()
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "get_close_to_tray", error))
+}
+
+#[tauri::command]
+pub(crate) fn set_close_to_tray(
+    storage: tauri::State<'_, StorageManager>,
+    enabled: bool,
+) -> Result<(), CommandError> {
+    (|| -> anyhow::Result<()> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.set_close_to_tray(enabled)
+    })()
+    .map_err(|error| CommandError::from_error(ErrorCode::Storage, "set_close_to_tray", error))
+}
+
+#[tauri::command]
 pub(crate) fn get_meeting_diarization(
     storage: tauri::State<'_, StorageManager>,
     meeting_id: String,

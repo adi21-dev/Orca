@@ -36,6 +36,8 @@ pub(super) struct WorkerRequest {
     pub diarizer: Option<ResolvedModel>,
     pub vad: Option<ResolvedModel>,
     pub num_speakers: Option<u32>,
+    #[serde(default)]
+    pub language: Option<String>,
     pub model_revision: Option<super::retranscribe::ModelRevision>,
 }
 
@@ -275,6 +277,7 @@ fn worker_main() -> Result<()> {
             request.diarizer.as_ref(),
             request.vad.as_ref(),
             request.num_speakers,
+            request.language.clone(),
             request.model_revision.as_ref(),
             &token,
         )

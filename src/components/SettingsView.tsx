@@ -8,6 +8,7 @@ import RecordingHotkeySettings from "../RecordingHotkeySettings";
 import StorageSettingsPanel from "../StorageSettingsPanel";
 import TranscriptionSettings from "../TranscriptionSettings";
 import { useRecordingState } from "../state/AppStoresContext";
+import GeneralSettings from "./settings/GeneralSettings";
 import {
   AboutSettings,
   AppearanceSettings,
@@ -16,7 +17,7 @@ import {
   PrivacySettings,
 } from "./settings/SettingsSections";
 
-const PAGES = ["Storage", "Recording", "Audio", "Transcription", "Export", "Appearance", "Queue", "Privacy", "About"] as const;
+const PAGES = ["General", "Storage", "Recording", "Audio", "Transcription", "Export", "Appearance", "Queue", "Privacy", "About"] as const;
 type SettingsPage = (typeof PAGES)[number];
 
 export default function SettingsView() {
@@ -30,6 +31,7 @@ export default function SettingsView() {
           <button key={name} aria-pressed={page === name} onClick={() => setPage(name)}>{name}</button>
         )}
       </nav>
+      <div hidden={page !== "General"}><GeneralSettings disabled={disabled} /></div>
       <div hidden={page !== "Storage"}>
         <StorageSettingsPanel disabled={disabled} />
         <AudioRetentionSettings disabled={disabled} />

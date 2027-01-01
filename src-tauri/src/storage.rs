@@ -2135,6 +2135,28 @@ impl Database {
         Ok(())
     }
 
+    /// Whether closing the main window hides it to the tray (true) or quits the app when idle (false).
+    /// Closing during an active recording always hides, regardless of this setting.
+    pub(crate) fn close_to_tray(&self) -> Result<bool> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT value='1' FROM settings WHERE key='close_to_tray'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub(crate) fn set_close_to_tray(&self, enabled: bool) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO settings(key,value) VALUES ('close_to_tray',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [if enabled { "1" } else { "0" }],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn automatic_transcription_enabled(&self) -> Result<bool> {
         Ok(self.connection.query_row(
             "SELECT CAST(value AS INTEGER) >= 0 FROM settings WHERE key='automatic_transcription_since'", [], |row| row.get(0),
@@ -2645,6 +2667,14 @@ impl Database {
             ))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub(crate) fn interrupted_meeting_ids(&self) -> Result<Vec<String>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id FROM meetings WHERE status='interrupted' AND deleted_at_ms IS NULL ORDER BY start_time_ms DESC",
+        )?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }
 
     pub(crate) fn recover_interrupted(&self) -> Result<usize> {

@@ -239,6 +239,10 @@ pub(crate) struct RetranscribeRequestDto {
     #[ts(optional)]
     pub vad_model_id: Option<String>,
     pub num_speakers: Option<u32>,
+    /// Overrides the meeting and global language for this run. `None` keeps the existing choice.
+    #[serde(default)]
+    #[ts(optional)]
+    pub language: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, TS)]

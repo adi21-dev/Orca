@@ -3,6 +3,8 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 use crate::state::RecorderState;
+use crate::storage::Database;
+use crate::storage_settings::StorageManager;
 
 const TRAY_ID: &str = "recording-controls";
 
@@ -59,7 +61,8 @@ pub(crate) fn install(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-// Closing the window must not abandon an active recording, so it hides to the tray instead.
+// Closing during an active recording must not abandon it, so it always hides to the tray.
+// When idle, the General setting decides between hiding to the tray and quitting.
 fn guard_main_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
@@ -69,7 +72,7 @@ fn guard_main_window(app: &AppHandle) {
         let WindowEvent::CloseRequested { api, .. } = event else {
             return;
         };
-        if !handle.state::<RecorderState>().is_active() {
+        if !handle.state::<RecorderState>().is_active() && !close_to_tray_enabled(&handle) {
             return;
         }
         api.prevent_close();
@@ -77,6 +80,18 @@ fn guard_main_window(app: &AppHandle) {
             let _ = window.hide();
         }
     });
+}
+
+fn close_to_tray_enabled(app: &AppHandle) -> bool {
+    let storage = app.state::<StorageManager>();
+    let enabled = (|| -> anyhow::Result<bool> {
+        let _guard = storage.begin_recording()?;
+        Database::open(&storage.paths()?.data_root)?.close_to_tray()
+    })();
+    enabled.unwrap_or_else(|error| {
+        tracing::warn!(error = %error, "could not read close behavior; quitting on close");
+        false
+    })
 }
 
 // Stops any active recording and waits for finalization before exiting, so the

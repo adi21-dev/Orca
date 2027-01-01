@@ -5,6 +5,7 @@ import { useEffect, useRef } from "react";
 import RetranscribeModal from "./RetranscribeModal";
 import type { RecordingPlayerHandle } from "./RecordingPlayer";
 import SettingsView from "./components/SettingsView";
+import SearchView from "./components/SearchView";
 import Sidebar from "./components/Sidebar";
 import StatusBanners from "./components/StatusBanners";
 import StudioView from "./components/StudioView";
@@ -52,6 +53,7 @@ function AppShell() {
       <main ref={mainRef} className="orca-main">
         <StatusBanners />
         <div hidden={activeView !== "library"}><LibraryView /></div>
+        <div hidden={activeView !== "search"}><SearchView /></div>
         {activeView === "settings" && <SettingsView />}
         <div hidden={activeView !== "studio"}><StudioView playerRef={playerRef} /></div>
       </main>

@@ -20,13 +20,17 @@ import {
   stopRecording,
   type RetranscriptionProgressDto,
   type SearchHitDto,
+  type SignalWarningKind,
 } from "../api/recorder";
 import { buildMeetingExport, defaultExportOptions, downloadExport, downloadTranscript, type ExportFormat } from "../transcriptExport";
 import type { AppStores, TranscriptTab } from "./stores";
 import { deriveTranscriptView, findSelectedMeeting } from "./transcriptView";
 import { readDefaultDevice, resolveDeviceSelection } from "../preferences";
 
-type SignalWarning = "system_quiet" | "microphone_high" | "system_high";
+type SignalWarning = SignalWarningKind;
+
+export const RECOVERY_NOTICE =
+  "Interrupted recordings were recovered. Open the meeting to review the saved audio.";
 
 export const NO_MODEL_JOB_MESSAGE =
   "No transcription model is installed. Download a model, then re-transcribe this recording.";
@@ -35,6 +39,8 @@ export const NO_DIARIZATION_MODEL_MESSAGE =
   "No speaker identification model is selected. Choose one in Settings, then try again.";
 
 const SIGNAL_WARNING_MESSAGES: Record<SignalWarning, string> = {
+  microphone_quiet:
+    "Microphone has been silent for 30 seconds. Check the selected input if you expected to be recorded.",
   system_quiet:
     "System audio has been quiet for 30 seconds. Check the selected output if you expected sound.",
   microphone_high: "Microphone audio is near full scale and may be clipping.",
@@ -56,7 +62,11 @@ export function signalWarningMessage(warning: SignalWarning): string {
 /** Non-React actions over the app stores. Handlers read the latest state via getState(). */
 export function createActions({ recording, meetings, transcript, ui }: AppStores) {
   const setError = (error: string | null) => ui.setState({ error });
-  const setNotice = (notice: string | null) => ui.setState({ notice });
+  const setNotice = (notice: string | null) => ui.setState({ notice, recoveredMeetingId: null });
+  const reportRecoveredMeetings = (meetingIds: string[]) => {
+    if (meetingIds.length === 0) return;
+    ui.setState({ notice: RECOVERY_NOTICE, recoveredMeetingId: meetingIds[0] });
+  };
   const selectedMeetingId = () => meetings.getState().selectedMeetingId;
   const selectedVersionId = () => transcript.getState().transcriptDetail?.selected_version?.id;
 
@@ -487,6 +497,7 @@ export function createActions({ recording, meetings, transcript, ui }: AppStores
     exportTranscript,
     setError,
     setNotice,
+    reportRecoveredMeetings,
   };
 }
 

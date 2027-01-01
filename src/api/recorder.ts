@@ -240,14 +240,21 @@ export function subscribeToLiveTranscriptionIncomplete(handler: () => void): Pro
   return listen("live-transcription-incomplete", () => handler());
 }
 
-export function subscribeToRecoveredRecordings(handler: () => void): Promise<() => void> {
-  return listen("recordings-recovered", () => handler());
+export function subscribeToRecoveredRecordings(handler: (meetingIds: string[]) => void): Promise<() => void> {
+  return listen<unknown>("recordings-recovered", (event) => {
+    const ids = Array.isArray(event.payload) ? event.payload.filter((id): id is string => typeof id === "string") : [];
+    handler(ids);
+  });
 }
 
-/** Returns true once if recovery found interrupted recordings since the last check. */
-export async function takeRecoveryNotice(): Promise<boolean> {
-  try { return (await invoke("take_recovery_notice")) === true; } catch (error) { return rethrow(error); }
+/** Returns the meeting IDs of interrupted recordings found since the last check; empty when none. */
+export async function takeRecoveryNotice(): Promise<string[]> {
+  try {
+    const result: unknown = await invoke("take_recovery_notice");
+    return Array.isArray(result) ? result.filter((id): id is string => typeof id === "string") : [];
+  } catch (error) { return rethrow(error); }
 }
+
 
 export function subscribeToSleepStop(handler: () => void): Promise<() => void> {
   return listen("recording-sleep-stop", () => handler());
@@ -268,10 +275,12 @@ export function subscribeToRecordingLevels(handler: (levels: [number, number]) =
   });
 }
 
-export function subscribeToSignalWarning(handler: (warning: "system_quiet" | "microphone_high" | "system_high") => void): Promise<() => void> {
+export type SignalWarningKind = "microphone_quiet" | "system_quiet" | "microphone_high" | "system_high";
+
+export function subscribeToSignalWarning(handler: (warning: SignalWarningKind) => void): Promise<() => void> {
   return listen<unknown>("recording-signal-warning", (event) => {
     const warning = event.payload;
-    if (warning === "system_quiet" || warning === "microphone_high" || warning === "system_high") handler(warning);
+    if (warning === "microphone_quiet" || warning === "system_quiet" || warning === "microphone_high" || warning === "system_high") handler(warning);
   });
 }
 
@@ -653,6 +662,18 @@ export async function setLivePreviewEnabled(enabled: boolean): Promise<void> {
 
 export async function setAutoDiarize(enabled: boolean): Promise<void> {
   try { await invoke("set_auto_diarize", { enabled }); } catch (error) { return rethrow(error); }
+}
+
+export async function getCloseToTray(): Promise<boolean> {
+  try {
+    const value: unknown = await invoke("get_close_to_tray");
+    if (typeof value !== "boolean") throw new Error("Invalid close behavior setting.");
+    return value;
+  } catch (error) { return rethrow(error); }
+}
+
+export async function setCloseToTray(enabled: boolean): Promise<void> {
+  try { await invoke("set_close_to_tray", { enabled }); } catch (error) { return rethrow(error); }
 }
 
 export async function startDiarization(request: DiarizeRequestDto): Promise<number> {

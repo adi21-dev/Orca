@@ -822,9 +822,10 @@ mod tests {
             ..Default::default()
         };
         measure_meeting(&paths, &db, &mut row)?;
+        let metadata_bytes = fs::metadata(directory.join("recording_metadata.json"))?.len();
         assert_eq!(
             (row.native_bytes, row.playback_bytes, row.metadata_bytes),
-            (12, 5, 7)
+            (12, 5, 7 + metadata_bytes)
         );
         assert!(row.snapshot_bytes > 0);
         drop(db);

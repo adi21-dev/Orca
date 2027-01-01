@@ -51,6 +51,7 @@ export default function RetranscribeModal({
   const [jobsError, setJobsError] = useState(false);
   const [models, setModels] = useState<ModelInfoDto[] | null>(null);
   const [selectedAsrId, setSelectedAsrId] = useState("");
+  const [selectedLanguage, setSelectedLanguage] = useState("");
   const [selectedVadId, setSelectedVadId] = useState("");
   const [selectedDiarizeId, setSelectedDiarizeId] = useState("");
   const [speakersValue, setSpeakersValue] = useState("auto");
@@ -62,6 +63,7 @@ export default function RetranscribeModal({
   const asrModels = modelList.filter((m) => m.roles.includes("asr"));
   const diarizeModels = modelList.filter((m) => m.roles.includes("diarize"));
   const selectedDiarizer = diarizeModels.find((m) => m.id === selectedDiarizeId) ?? null;
+  const languageOptions = asrModels.find((m) => m.id === selectedAsrId)?.languages ?? [];
 
   const isRunning =
     progress !== null &&
@@ -142,6 +144,9 @@ export default function RetranscribeModal({
           requestedSpeakers === 1 || !selectedDiarizeId ? null : selectedDiarizeId,
         num_speakers: requestedSpeakers,
         ...(selectedVadId ? { vad_model_id: selectedVadId } : {}),
+        ...(selectedLanguage && languageOptions.includes(selectedLanguage)
+          ? { language: selectedLanguage }
+          : {}),
       });
       onStarted(jobId);
     } catch (err) {
@@ -246,7 +251,10 @@ export default function RetranscribeModal({
                   className="orca-select"
                   value={selectedAsrId}
                   disabled={isRunning || asrModels.length === 0}
-                  onChange={(e) => setSelectedAsrId(e.target.value)}
+                  onChange={(e) => {
+                    setSelectedAsrId(e.target.value);
+                    setSelectedLanguage("");
+                  }}
                 >
                   {asrModels.length === 0 ? (
                     <option value="">No ASR models found</option>
@@ -259,6 +267,24 @@ export default function RetranscribeModal({
                   )}
                 </select>
               </div>
+
+              {languageOptions.length > 0 && (
+                <div className="orca-field">
+                  <label htmlFor="retranscribe-language" className="orca-label">Language</label>
+                  <select
+                    id="retranscribe-language"
+                    className="orca-select"
+                    value={selectedLanguage}
+                    disabled={isRunning}
+                    onChange={(e) => setSelectedLanguage(e.target.value)}
+                  >
+                    <option value="">Meeting or default language</option>
+                    {languageOptions.map((code) => (
+                      <option key={code} value={code}>{code}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div className="orca-field">
                 <label htmlFor="retranscribe-vad" className="orca-label">Speech detection model</label>

@@ -14,7 +14,7 @@ interface TranscriptListProps {
 }
 
 export default function TranscriptList({ onSeek, activeId }: TranscriptListProps) {
-  const { actions } = useAppContext();
+  const { stores, actions } = useAppContext();
   const saving = useTranscriptState((s) => s.segmentSaving);
   const [replacement, setReplacement] = useState("");
   const transcripts = useTranscriptState((s) => s.transcripts);
@@ -69,6 +69,12 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
     return { count, lines };
   }, [query, segments]);
   const current = search.count ? cursor % search.count : -1;
+  const findMatchTimes = useMemo(() => segments?.flatMap((line, index) =>
+    search.lines[index]?.length ? [{ source: line.source, ms: line.start_ms }] : []) ?? [], [segments, search]);
+  useEffect(() => {
+    stores.transcript.setState({ findMatchTimes });
+    return () => stores.transcript.setState({ findMatchTimes: [] });
+  }, [stores, findMatchTimes]);
   useEffect(() => {
     if (current >= 0) bodyRef.current?.querySelector("mark[aria-current]")?.scrollIntoView?.({block:"center"});
   }, [current, search, flow]);

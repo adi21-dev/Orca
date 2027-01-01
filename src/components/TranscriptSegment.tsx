@@ -41,6 +41,12 @@ function TranscriptSegmentRow({
   const isMic = transcript.source === "microphone";
   const seekSource = transcript.source === "microphone" || transcript.source === "system" ? transcript.source : null;
 
+  // Clicks that end a text selection are part of copying text, not seeking.
+  function seekFromText() {
+    if (!canSeek || !seekSource || window.getSelection()?.toString()) return;
+    onSeek(seekSource, transcript.time_ms);
+  }
+
   return (
     <article
       style={color ? { borderInlineStartColor: color } : undefined}
@@ -67,7 +73,7 @@ function TranscriptSegmentRow({
             <button type="submit" disabled={segmentSaving || !segmentDraft.trim()}>Save</button>
             <button type="button" disabled={segmentSaving} onClick={() => stores.transcript.setState({ editingSegment: null })}>Cancel</button>
           </form>
-        ) : <p className="orca-segment-text">{hits?.length ? <>
+        ) : <p className="orca-segment-text" style={canSeek && seekSource ? { cursor: "pointer" } : undefined} onClick={seekFromText}>{hits?.length ? <>
           {hits.map((hit, i) => <Fragment key={hit.start}>
             {transcript.text.slice(i ? hits[i - 1].end : 0, hit.start)}
             <mark aria-current={current === hit.index ? "true" : undefined}>{transcript.text.slice(hit.start, hit.end)}</mark>

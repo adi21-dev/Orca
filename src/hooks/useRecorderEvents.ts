@@ -25,8 +25,6 @@ const SLEEP_MESSAGE =
   "Recording stopped after sleep or a prolonged interruption. Captured audio may be incomplete; start a new recording to continue.";
 const LOW_DISK_MESSAGE =
   "Recording stopped because disk space is low. Free space and check the saved WAV files for missing audio before recording again.";
-const RECOVERY_NOTICE =
-  "Interrupted recordings were detected or repaired. Check the saved meetings list for details.";
 const DISK_WARNING_NOTICE =
   "Disk space is running low. Recording will stop automatically at the configured limit.";
 
@@ -49,8 +47,8 @@ export function useRecorderEvents() {
         () => actions.setError("Unable to monitor live transcription status."),
       ),
       listenWhileMounted(() =>
-        subscribeToRecoveredRecordings(() => {
-          actions.setNotice(RECOVERY_NOTICE);
+        subscribeToRecoveredRecordings((meetingIds) => {
+          actions.reportRecoveredMeetings(meetingIds);
           actions.refreshMeetings();
         }).then((stop) => {
           actions.refreshMeetings();
@@ -58,8 +56,8 @@ export function useRecorderEvents() {
         }),
       ),
       listenWhileMounted(() =>
-        takeRecoveryNotice().then((pending) => {
-          if (pending) actions.setNotice(RECOVERY_NOTICE);
+        takeRecoveryNotice().then((meetingIds) => {
+          actions.reportRecoveredMeetings(meetingIds);
           return () => {};
         }),
       ),

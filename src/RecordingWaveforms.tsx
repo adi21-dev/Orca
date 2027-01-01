@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listMeetingMarkers, type MeetingMarker, type SearchHitDto, type TranscriptSegmentDto } from "./api/recorder";
+import { useTranscriptState } from "./state/AppStoresContext";
 import { formatTime } from "./transcriptExport";
 
 type Source = "microphone" | "system";
@@ -20,6 +21,7 @@ export default function RecordingWaveforms({ meetingId, position, segments, prof
   const [peaks, setPeaks] = useState<Waveforms | null>(null);
   const [markers, setMarkers] = useState<MeetingMarker[]>([]);
   const [error, setError] = useState("");
+  const findMatchTimes = useTranscriptState((s) => s.findMatchTimes);
   useEffect(() => {
     if (!open || peaks) return;
     let active = true;
@@ -72,6 +74,8 @@ export default function RecordingWaveforms({ meetingId, position, segments, prof
           })}
           {markers.map(([id, time, note]) => <line key={id} x1={x(time)} x2={x(time)} y1="0" y2="47" className="orca-wave-marker"><title>{note || "Marker"} · {formatTime(time)}</title></line>)}
           {searchTime != null && <line x1={x(searchTime)} x2={x(searchTime)} y1="0" y2="52" className="orca-wave-hit"><title>Search match</title></line>}
+          {findMatchTimes.filter((match) => match.source === source).map((match, index) =>
+            <line key={"find-" + index} x1={x(match.ms)} x2={x(match.ms)} y1="0" y2="52" className="orca-wave-hit"><title>Transcript match · {formatTime(match.ms)}</title></line>)}
           <line x1={x(position)} x2={x(position)} y1="0" y2="52" className="orca-wave-playhead" />
         </svg>
         <label>Seek {label.toLowerCase()} <input type="range" min="0" max={Math.max(1, track.duration_ms)} step="100"

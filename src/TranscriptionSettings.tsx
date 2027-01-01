@@ -1,6 +1,8 @@
 import type { TranscriptionSettingsDto } from "./api/bindings/TranscriptionSettingsDto";
+import type { ModelInfoDto } from "./api/bindings/ModelInfoDto";
 import { useEffect, useState } from "react";
 import { getAutomaticTranscription, setAutomaticTranscription, getAutoDiarize, setAutoDiarize, getIdlePluggedScheduling, setIdlePluggedScheduling, getLivePreviewEnabled, setLivePreviewEnabled, getTranscriptionSettings, setTranscriptionSettings, getDefaultFinalModel, listModels } from "./api/recorder";
+import { choosePresetModel } from "./transcriptionPresetModel";
 
 const MAX_VOCABULARY_TERMS = 200;
 const MAX_TERM_LENGTH = 64;
@@ -24,6 +26,7 @@ export default function TranscriptionSettings() {
   const [language, setLanguage] = useState("");
   const [vocabularyText, setVocabularyText] = useState("");
   const [modelLanguages, setModelLanguages] = useState<string[]>([]);
+  const [installedModels, setInstalledModels] = useState<ModelInfoDto[] | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [settingsSaved, setSettingsSaved] = useState(false);
 
@@ -48,7 +51,8 @@ export default function TranscriptionSettings() {
       if (!active) return;
       const model = models.find((candidate) => candidate.id === modelId);
       setModelLanguages(model?.languages ?? []);
-    }).catch(() => { if (active) setModelLanguages([]); });
+      setInstalledModels(models);
+    }).catch(() => { if (active) { setModelLanguages([]); setInstalledModels(null); } });
     return () => { active = false; };
   }, []);
 
@@ -127,6 +131,12 @@ export default function TranscriptionSettings() {
       </select>
     </label>
     <p>Context applies to final transcription. Live preview uses half the thread limit per source. Speed and accuracy depend on the selected model.</p>
+    {installedModels && (() => {
+      const choice = choosePresetModel(preset, installedModels);
+      return choice.kind === "missing"
+        ? <p role="status">{choice.message}</p>
+        : <p role="status">This preset uses the {choice.model.name} speech model ({(choice.model.size_bytes / 1024 ** 2).toFixed(0)} MiB){choice.onlyModel ? ", the only one installed" : ""}. Automatic scheduling still uses your default final model.</p>;
+    })()}
     <label><input type="checkbox" checked={punctuation === true} disabled={punctuation === null || saving}
       onChange={(event) => setPunctuation(event.target.checked)} /> Automatic punctuation</label>
     <label>Transcription language

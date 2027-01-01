@@ -1,5 +1,5 @@
 import { useAppContext, useMeetingsState, useRecordingState, useUiState } from "../state/AppStoresContext";
-import { IconFolder, IconMic, IconWaveform } from "./Icons";
+import { IconFolder, IconMic, IconSearch, IconWaveform } from "./Icons";
 
 export default function Sidebar() {
   const { stores, actions } = useAppContext();
@@ -20,6 +20,10 @@ export default function Sidebar() {
       <button aria-current={view === "library" ? "page" : undefined}
         onClick={() => stores.ui.setState({ activeView: "library" })}>
         <IconFolder /> Library <small>{meetings.length}</small>
+      </button>
+      <button aria-current={view === "search" ? "page" : undefined}
+        onClick={() => stores.ui.setState({ activeView: "search" })}>
+        <IconSearch /> Search
       </button>
     </nav>
     <section aria-label="Recent meetings">

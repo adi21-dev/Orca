@@ -5,6 +5,7 @@ export default function StatusBanners() {
   const { actions } = useAppContext();
   const previewWarning = useRecordingState((s) => s.previewWarning);
   const notice = useUiState((s) => s.notice);
+  const recoveredMeetingId = useUiState((s) => s.recoveredMeetingId);
   const error = useUiState((s) => s.error);
   const hasModel = useUiState((s) => s.hasTranscriptionModel);
   const noModel = hasModel === false;
@@ -20,6 +21,11 @@ export default function StatusBanners() {
       {notice && (
         <div className="orca-banner orca-banner-info" role="status">
           <span>{notice}</span>
+          {recoveredMeetingId && (
+            <button type="button" className="orca-btn orca-btn-sm" onClick={() => actions.selectMeeting(recoveredMeetingId)}>
+              Open meeting
+            </button>
+          )}
           <button
             type="button"
             className="orca-btn orca-btn-sm orca-btn-icon"

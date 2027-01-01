@@ -1,4 +1,6 @@
 import { Fragment, useEffect, useState } from "react";
+import { loadRecentSearches, recentSearchesKey, rememberSearch } from "./recentSearches";
+import { renderSnippet } from "./searchSnippet";
 import { addMeetingTag, listMeetingTags, removeMeetingTag, rebuildSearchIndex, retryRetranscription, searchMeetingContent, type MeetingSummaryDto, type SearchHitDto } from "./api/recorder";
 import { listTrash, organizeMeetings, type MeetingAction } from "./api/recorder";
 import { dateGroupLabel, libraryStatus, statusLabels, useLibraryFilters, type RelevanceRank } from "./LibraryFilters";
@@ -50,54 +52,9 @@ function highlightMatch(text: string, query: string) {
   return <>{text.slice(0, index)}<mark>{text.slice(index, index + query.length)}</mark>{text.slice(index + query.length)}</>;
 }
 
-function renderSnippet(snippet: string) {
-  const pieces: { text: string; start: number; highlighted: boolean }[] = [];
-  let cursor = 0;
-  while (cursor < snippet.length) {
-    const start = snippet.indexOf("\u0001", cursor);
-    if (start < 0) {
-      pieces.push({ text: snippet.slice(cursor), start: cursor, highlighted: false });
-      break;
-    }
-    if (start > cursor) pieces.push({ text: snippet.slice(cursor, start), start: cursor, highlighted: false });
-    const end = snippet.indexOf("\u0002", start + 1);
-    if (end < 0) {
-      pieces.push({ text: snippet.slice(start + 1), start, highlighted: true });
-      break;
-    }
-    pieces.push({ text: snippet.slice(start + 1, end), start, highlighted: true });
-    cursor = end + 1;
-  }
-  return (
-    <>
-      {pieces.map((piece) => piece.highlighted
-        ? <mark key={piece.start}>{piece.text}</mark>
-        : <Fragment key={piece.start}>{piece.text}</Fragment>)}
-    </>
-  );
-}
-
 function formatTimestamp(ms: number): string {
   const totalSeconds = Math.floor(ms / 1000);
   return `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, "0")}`;
-}
-
-const recentSearchesKey = "orca.recentSearches";
-const maxRecentSearches = 8;
-
-function loadRecentSearches(): string[] {
-  try {
-    const stored: unknown = JSON.parse(localStorage.getItem(recentSearchesKey) ?? "[]");
-    return Array.isArray(stored) ? stored.filter((item): item is string => typeof item === "string").slice(0, maxRecentSearches) : [];
-  } catch {
-    return [];
-  }
-}
-
-function rememberSearch(recent: string[], term: string): string[] {
-  const next = [term, ...recent.filter((item) => item !== term)].slice(0, maxRecentSearches);
-  localStorage.setItem(recentSearchesKey, JSON.stringify(next));
-  return next;
 }
 
 /** Progress is stored as a 0–1 fraction; tolerate percentages for robustness. */

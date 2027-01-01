@@ -1,6 +1,6 @@
 use super::align::{group_words_by_speaker, merge_by_start, speaker_label};
 use super::engine::{CancelToken, Recognize, RecognizedWord, SpeechModel};
-use super::options::identity_json;
+use super::options::{identity_json, validate_language};
 use crate::audio::codec;
 use crate::models::{
     DiarizeRequestDto, NewSegment, RetranscribeRequestDto, RetranscriptionProgressDto,
@@ -190,6 +190,7 @@ pub(crate) fn start_library_batch(
             diarization_model_id: None,
             vad_model_id: db.default_vad_model()?,
             num_speakers: None,
+            language: None,
         },
     )?;
     let mut request: QueuedRequest = serde_json::from_str(&pinned)?;
@@ -214,7 +215,7 @@ pub(crate) fn start_library_batch(
 pub(crate) fn start(
     app: tauri::AppHandle,
     _manager: RetranscriptionManager,
-    request: RetranscribeRequestDto,
+    mut request: RetranscribeRequestDto,
 ) -> Result<i64> {
     let storage = app.state::<StorageManager>();
     let _guard = storage.begin_recording()?;
@@ -226,6 +227,7 @@ pub(crate) fn start(
             || super::audio_inputs::inventory_exists(&paths.recordings, &request.meeting_id)?,
         "no recording audio files found for this meeting"
     );
+    request.language = validate_language(request.language)?;
     let meeting_id = request.meeting_id.clone();
     let job_id = db.enqueue_job(&meeting_id, &pin_request(&app, request)?)?;
     emit_progress(&app, job_id, &meeting_id, "queued", 0.0, None, None, None);
@@ -339,6 +341,7 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
                 diarization_model_id: None,
                 vad_model_id: vad,
                 num_speakers: None,
+                language: None,
             };
             match pin_request(app, request) {
                 Ok(request) => {
@@ -442,8 +445,9 @@ fn scheduler_step(app: &tauri::AppHandle, manager: &RetranscriptionManager) -> R
             asr,
             diarizer,
             vad,
-            model_revision,
             num_speakers: request.num_speakers,
+            language: request.language.clone(),
+            model_revision,
         };
         super::isolated::run_worker(app, &db, work, &token, &manager.stopping)
     })();
@@ -574,6 +578,7 @@ pub(super) fn run_job(
     diarizer_model_resolved: Option<&models_catalog::ResolvedModel>,
     vad_model: Option<&models_catalog::ResolvedModel>,
     num_speakers: Option<u32>,
+    language: Option<String>,
     model_revision: Option<&ModelRevision>,
     cancel_token: &CancelToken,
 ) -> Result<(i64, Option<String>)> {
@@ -581,7 +586,7 @@ pub(super) fn run_job(
     let db = Database::open(data_root)?;
     let mut settings = db.transcription_settings()?;
     let chunk_samples = settings.preset.final_seconds() * SAMPLE_RATE;
-    if let Some(language) = db.meeting_language(meeting_id)? {
+    if let Some(language) = language.or(db.meeting_language(meeting_id)?) {
         settings.language = Some(language);
     }
 
@@ -1668,6 +1673,19 @@ mod tests {
             super::recording_identity(&sources, &model, None, None).expect("changed")
         );
         std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn retranscribe_language_is_optional_in_queued_requests() -> anyhow::Result<()> {
+        let legacy: crate::models::RetranscribeRequestDto = serde_json::from_str(
+            r#"{"meeting_id":"m","asr_model_id":"local:asr.gguf","diarization_model_id":null,"num_speakers":null}"#,
+        )?;
+        assert_eq!(legacy.language, None);
+        let with_language: crate::models::RetranscribeRequestDto = serde_json::from_str(
+            r#"{"meeting_id":"m","asr_model_id":"local:asr.gguf","diarization_model_id":null,"num_speakers":null,"language":"de"}"#,
+        )?;
+        assert_eq!(with_language.language.as_deref(), Some("de"));
+        Ok(())
     }
 
     #[test]

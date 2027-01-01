@@ -25,6 +25,7 @@ mod storage;
 mod storage_settings;
 mod transcription;
 mod tray;
+mod window_state;
 
 use commands::{
     add_meeting_marker, add_meeting_tag, add_recording_marker, cancel_retranscription,
@@ -45,13 +46,18 @@ use storage_settings::StorageManager;
 use tauri::{Emitter, Manager, RunEvent};
 use transcription::retranscribe::RetranscriptionManager;
 
-/// Set when recovery found interrupted recordings, so a UI that mounts late can still show the notice.
+/// Meeting IDs of interrupted recordings found by recovery, kept so a UI that mounts late can still show the notice.
 #[derive(Default)]
-struct PendingRecoveryNotice(std::sync::atomic::AtomicBool);
+struct PendingRecoveryNotice(std::sync::Mutex<Vec<String>>);
 
 #[tauri::command]
-fn take_recovery_notice(pending: tauri::State<'_, PendingRecoveryNotice>) -> bool {
-    pending.0.swap(false, std::sync::atomic::Ordering::SeqCst)
+fn take_recovery_notice(pending: tauri::State<'_, PendingRecoveryNotice>) -> Vec<String> {
+    std::mem::take(
+        &mut *pending
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
 }
 
 fn current_time_ms() -> i64 {
@@ -81,6 +87,8 @@ pub fn run() {
             if let Err(error) = tray::install(app.handle()) {
                 tracing::warn!(%error, "unable to install tray controls");
             }
+            window_state::restore(app.handle());
+            window_state::track(app.handle());
             let config_dir = app.path().app_config_dir()?;
             let data_dir = app.path().app_data_dir()?;
             let config_dir =
@@ -130,19 +138,26 @@ pub fn run() {
             app.manage(PendingRecoveryNotice::default());
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
-                let result = (|| -> anyhow::Result<usize> {
+                let result = (|| -> anyhow::Result<Vec<String>> {
                     let storage = handle.state::<StorageManager>();
                     let _guard = storage.begin_recording()?;
                     let paths = storage.paths()?;
                     let database = storage::Database::open(&paths.data_root)?;
                     let count = meetings::recover_abandoned(&paths, &database, current_time_ms())?;
                     let repaired = meetings::recover_recording_audio(&paths, &database)?;
-                    Ok(count + repaired)
+                    if count + repaired == 0 {
+                        return Ok(Vec::new());
+                    }
+                    Ok(database.interrupted_meeting_ids()?)
                 })();
                 match result {
-                    Ok(count) if count > 0 => {
-                        handle.state::<PendingRecoveryNotice>().0.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let _ = handle.emit("recordings-recovered", ());
+                    Ok(meeting_ids) if !meeting_ids.is_empty() => {
+                        *handle
+                            .state::<PendingRecoveryNotice>()
+                            .0
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = meeting_ids.clone();
+                        let _ = handle.emit("recordings-recovered", meeting_ids);
                     }
                     Err(error) => tracing::debug!(%error, "recording recovery check deferred"),
                     _ => {}
@@ -168,6 +183,8 @@ pub fn run() {
             commands::set_default_diarization_model,
             commands::get_auto_diarize,
             commands::set_auto_diarize,
+            commands::get_close_to_tray,
+            commands::set_close_to_tray,
             commands::start_diarization,
             commands::get_meeting_diarization,
             commands::set_meeting_diarization,
@@ -273,6 +290,7 @@ pub fn run() {
         .map(|app| {
             app.run(|app_handle, event| {
                 if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+                    window_state::save(app_handle);
                     let storage = app_handle.state::<StorageManager>();
                     if let Ok(_guard) = storage.begin_recording() && let Ok(paths) = storage.paths() {
                         match storage::Database::open(&paths.data_root) {

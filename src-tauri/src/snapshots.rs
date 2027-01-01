@@ -565,6 +565,63 @@ fn rows(connection: &Connection, sql: &str, id: Option<&str>) -> Result<Vec<Map<
     Ok(result)
 }
 
+/// Writes `bytes` to a temporary file beside `destination`, then atomically replaces it.
+pub(crate) fn write_atomically(destination: &Path, bytes: &[u8]) -> Result<()> {
+    let directory = destination
+        .parent()
+        .context("destination has no parent directory")?;
+    let temporary = directory.join(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        crate::storage_settings::atomic_replace(&temporary, destination)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Self-describing copy of a published meeting row. Its core fields match `MeetingMetadata`,
+/// so existing readers of `recording_metadata.json` keep working.
+fn recording_metadata(row: &Map<String, Value>, generation: i64) -> Value {
+    let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+    let number = |key: &str| row.get(key).and_then(Value::as_u64).unwrap_or(0);
+    serde_json::json!({
+        "schema": 1,
+        "meeting_id": text("id"),
+        "title": text("title"),
+        "start_time_ms": number("start_time_ms"),
+        "duration_ms": number("duration_ms"),
+        "mic_device": text("mic_device"),
+        "sys_device": text("sys_device"),
+        "status": text("status"),
+        "generation": generation,
+        "published_at_ms": crate::current_time_ms(),
+    })
+}
+
+fn write_recording_metadata(
+    paths: &crate::storage_settings::StoragePaths,
+    meeting_id: &str,
+    metadata: &Value,
+) -> Result<()> {
+    let recording = crate::storage::meeting_recording_paths_at(&paths.recordings, meeting_id)?;
+    if !recording.directory.is_dir() {
+        return Ok(());
+    }
+    write_atomically(
+        &recording.directory.join("recording_metadata.json"),
+        &serde_json::to_vec_pretty(metadata)?,
+    )
+}
+
 pub(crate) fn publish_pending(
     db: &crate::storage::Database,
     paths: &crate::storage_settings::StoragePaths,
@@ -654,26 +711,22 @@ pub(crate) fn publish_pending(
             native_inventory_sha256: inventory_hash(paths, &id)?,
             tables,
         };
+        let metadata = payload
+            .tables
+            .get("meetings")
+            .and_then(|rows| rows.first())
+            .map(|row| recording_metadata(row, generation));
         let checksum = format!("{:x}", Sha256::digest(serde_json::to_vec(&payload)?));
         let bytes = serde_json::to_vec(&Envelope { checksum, payload })?;
         let name = format!("{:x}.json", Sha256::digest(id.as_bytes()));
-        let destination = directory.join(name);
-        let temporary = directory.join(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-        let result = (|| -> Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            crate::storage_settings::atomic_replace(&temporary, &destination)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
+        write_atomically(&directory.join(name), &bytes)?;
+        if let Some(metadata) = metadata {
+            // The published record is the source of truth; a missing or unwritable
+            // recording folder must not block publication.
+            if let Err(error) = write_recording_metadata(paths, &id, &metadata) {
+                tracing::warn!(%error, "failed to write recording metadata");
+            }
         }
-        result?;
         db.connection.execute(
             "UPDATE snapshot_outbox SET published_generation=?2 WHERE meeting_id=?1 AND generation=?2",
             rusqlite::params![id, generation],
@@ -822,6 +875,50 @@ mod tests {
         assert!(second.payload.generation > first.payload.generation);
         assert_eq!(second.payload.tables["meetings"][0]["title"], "Edited");
         drop(reopened);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn publishes_recording_metadata_next_to_audio() {
+        let root =
+            std::env::temp_dir().join(format!("orca-rec-meta-{}", uuid::Uuid::new_v4().simple()));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data");
+        let manager = StorageManager::open(&root.join("config"), &data).expect("settings");
+        let paths = manager.paths().expect("paths");
+        let db = Database::open(&data).expect("database");
+        db.connection.execute_batch("INSERT INTO meetings(id,title,start_time_ms,duration_ms,mic_device,sys_device,status,created_at_ms) VALUES ('m','Original',5,0,'mic','sys','completed',0),('gone','Gone',0,0,'','','completed',0)").expect("meetings");
+        let folder = crate::storage::meeting_recording_paths_at(&paths.recordings, "m")
+            .expect("recording paths")
+            .directory;
+        std::fs::create_dir_all(&folder).expect("recording folder");
+        assert_eq!(publish_pending(&db, &paths).expect("publish"), 2);
+        let metadata_path = folder.join("recording_metadata.json");
+        let first: crate::models::MeetingMetadata =
+            serde_json::from_slice(&std::fs::read(&metadata_path).expect("metadata"))
+                .expect("MeetingMetadata-compatible");
+        assert_eq!(
+            (first.meeting_id.as_str(), first.title.as_str()),
+            ("m", "Original")
+        );
+        assert_eq!((first.mic_device.as_str(), first.start_time_ms), ("mic", 5));
+        db.connection
+            .execute("UPDATE meetings SET title='Edited' WHERE id='m'", [])
+            .expect("edit");
+        assert_eq!(publish_pending(&db, &paths).expect("republish"), 1);
+        let edited: Value =
+            serde_json::from_slice(&std::fs::read(&metadata_path).expect("metadata"))
+                .expect("json");
+        assert_eq!(edited["title"], "Edited");
+        assert!(edited["generation"].as_i64() > Some(0));
+        assert!(std::fs::read_dir(&folder).expect("folder").all(|entry| {
+            !entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+        drop(db);
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 

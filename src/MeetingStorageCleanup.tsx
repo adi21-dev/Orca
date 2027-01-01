@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { openMeetingFolder } from "./api/recorder";
 
 interface Usage {
   id: string;
@@ -44,6 +45,12 @@ export default function MeetingStorageCleanup({ disabled }: { disabled: boolean 
     finally { setBusy(false); }
   }
 
+  async function open(meeting: Usage) {
+    setMessage("");
+    try { await openMeetingFolder(meeting.id); }
+    catch (error) { setMessage(String(error)); }
+  }
+
   return <details className="orca-organize">
     <summary>Meeting storage and audio cleanup</summary>
     <button type="button" className="orca-btn orca-btn-sm" disabled={disabled || busy}
@@ -54,16 +61,20 @@ export default function MeetingStorageCleanup({ disabled }: { disabled: boolean 
       <p>Largest first. Shared database storage and app caches are excluded. Transcript size is the size of the recovery snapshot.</p>
       <div className="orca-storage-table">
         <table>
-          <thead><tr><th>Meeting</th><th>Total</th><th>Native audio</th><th>Playback audio</th><th>Transcript snapshot</th><th>Other files</th><th>Cleanup</th></tr></thead>
+          <thead><tr><th>Meeting</th><th>Total</th><th>Native audio</th><th>Playback audio</th><th>Transcript snapshot</th><th>Other files</th><th>Actions</th></tr></thead>
           <tbody>{rows.slice(0,visible).map((row) => {
             const total = row.native_bytes + row.playback_bytes + row.snapshot_bytes + row.metadata_bytes;
             return <tr key={row.id}>
               <th scope="row">{row.title}{row.trashed ? " (Trash)" : ""}</th>
               {row.error ? <td colSpan={6}>{row.error}</td> : <>
                 {Object.entries({ total, native: row.native_bytes, playback: row.playback_bytes, snapshot: row.snapshot_bytes, metadata: row.metadata_bytes }).map(([column, bytes]) => <td key={column}>{size(bytes)}</td>)}
-                <td>{row.trashed ? "Use Trash" : <button type="button" className="orca-btn orca-btn-sm"
-                  disabled={disabled || busy || row.native_bytes + row.playback_bytes === 0}
-                  onClick={() => void remove(row)}>Delete audio only</button>}</td>
+                <td>
+                  <button type="button" className="orca-btn orca-btn-sm" disabled={busy}
+                    onClick={() => void open(row)}>Open folder</button>{" "}
+                  {row.trashed ? "Use Trash" : <button type="button" className="orca-btn orca-btn-sm"
+                    disabled={disabled || busy || row.native_bytes + row.playback_bytes === 0}
+                    onClick={() => void remove(row)}>Delete audio only</button>}
+                </td>
               </>}
             </tr>;
           })}</tbody>

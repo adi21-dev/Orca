@@ -77,6 +77,10 @@ export function IconPlay({ size = 15, ...props }: IconProps) {
   );
 }
 
+export function IconSearch({ size = 16, ...props }: IconProps) {
+  return <svg {...baseProps(size, props)}><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>;
+}
+
 export function IconRefresh({ size = 14, ...props }: IconProps) {
   return (
     <svg {...baseProps(size, props)}>

@@ -47,12 +47,43 @@ fn join_detail(source: &str, detail: &str) -> String {
 
 #[derive(Default)]
 pub(super) struct SignalWarnings {
-    system_quiet_ms: u64,
-    mic_high_ms: u64,
-    system_high_ms: u64,
-    system_quiet_reported: bool,
-    mic_high_reported: bool,
-    system_high_reported: bool,
+    mic_quiet: SustainedLevel,
+    system_quiet: SustainedLevel,
+    mic_high: SustainedLevel,
+    system_high: SustainedLevel,
+}
+
+/// Tracks how long a level condition has held, reporting once until it clears.
+#[derive(Default)]
+struct SustainedLevel {
+    held_ms: u64,
+    reported: bool,
+}
+
+const QUIET_LEVEL: f32 = 0.0001;
+const CLIP_LEVEL: f32 = 0.999;
+const QUIET_WARNING_MS: u64 = 30_000;
+const CLIP_WARNING_MS: u64 = 500;
+
+impl SustainedLevel {
+    /// Returns true on the observation that first reaches `threshold_ms`.
+    fn observe(&mut self, active: bool, elapsed_ms: u64, threshold_ms: u64) -> bool {
+        if !active {
+            self.held_ms = 0;
+            self.reported = false;
+            return false;
+        }
+        self.held_ms = self.held_ms.saturating_add(elapsed_ms);
+        if self.held_ms >= threshold_ms && !self.reported {
+            self.reported = true;
+            return true;
+        }
+        false
+    }
+
+    fn reset(&mut self) {
+        self.held_ms = 0;
+    }
 }
 
 impl SignalWarnings {
@@ -62,41 +93,39 @@ impl SignalWarnings {
         system: f32,
         elapsed_ms: u64,
     ) -> Vec<&'static str> {
-        self.system_quiet_ms = if system < 0.0001 {
-            self.system_quiet_ms.saturating_add(elapsed_ms)
-        } else {
-            0
-        };
-        self.mic_high_ms = if microphone >= 0.999 {
-            self.mic_high_ms.saturating_add(elapsed_ms)
-        } else {
-            0
-        };
-        self.system_high_ms = if system >= 0.999 {
-            self.system_high_ms.saturating_add(elapsed_ms)
-        } else {
-            0
-        };
         let mut warnings = Vec::new();
-        if self.system_quiet_ms >= 30_000 && !self.system_quiet_reported {
-            self.system_quiet_reported = true;
+        if self
+            .mic_quiet
+            .observe(microphone < QUIET_LEVEL, elapsed_ms, QUIET_WARNING_MS)
+        {
+            warnings.push("microphone_quiet");
+        }
+        if self
+            .system_quiet
+            .observe(system < QUIET_LEVEL, elapsed_ms, QUIET_WARNING_MS)
+        {
             warnings.push("system_quiet");
         }
-        if self.mic_high_ms >= 500 && !self.mic_high_reported {
-            self.mic_high_reported = true;
+        if self
+            .mic_high
+            .observe(microphone >= CLIP_LEVEL, elapsed_ms, CLIP_WARNING_MS)
+        {
             warnings.push("microphone_high");
         }
-        if self.system_high_ms >= 500 && !self.system_high_reported {
-            self.system_high_reported = true;
+        if self
+            .system_high
+            .observe(system >= CLIP_LEVEL, elapsed_ms, CLIP_WARNING_MS)
+        {
             warnings.push("system_high");
         }
         warnings
     }
 
     pub(super) fn pause(&mut self) {
-        self.system_quiet_ms = 0;
-        self.mic_high_ms = 0;
-        self.system_high_ms = 0;
+        self.mic_quiet.reset();
+        self.system_quiet.reset();
+        self.mic_high.reset();
+        self.system_high.reset();
     }
 }
 
@@ -129,5 +158,14 @@ mod tests {
         assert!(monitor.observe(1.0, 0.5, 250).is_empty());
         assert_eq!(monitor.observe(1.0, 0.5, 250), vec!["microphone_high"]);
         assert!(monitor.observe(1.0, 0.5, 500).is_empty());
+    }
+
+    #[test]
+    fn silent_microphone_warns_per_source_and_rearms_after_sound_returns() {
+        let mut monitor = SignalWarnings::default();
+        assert_eq!(monitor.observe(0.0, 0.5, 30_000), vec!["microphone_quiet"]);
+        assert!(monitor.observe(0.0, 0.5, 30_000).is_empty());
+        assert!(monitor.observe(0.2, 0.5, 250).is_empty());
+        assert_eq!(monitor.observe(0.0, 0.5, 30_000), vec!["microphone_quiet"]);
     }
 }

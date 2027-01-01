@@ -8,7 +8,7 @@ import type {
   TranscriptEvent,
 } from "../api/recorder";
 
-export type ActiveView = "studio" | "library" | "settings";
+export type ActiveView = "studio" | "library" | "search" | "settings";
 export type TranscriptTab = "live" | "final";
 export type SpeakerEdit = { source: string; name: string };
 
@@ -56,13 +56,17 @@ export interface TranscriptState {
   speakerEdit: SpeakerEdit | null;
   speakerDraft: string;
   speakerSaving: boolean;
+  /** Start times of every in-transcript find match, shown as waveform markers. */
+  findMatchTimes: { source: string; ms: number }[];
 }
 
 export interface UiState {
   activeView: ActiveView;
   error: string | null;
   notice: string | null;
-  /** Whether a final (ASR) model is installed; null until the first check completes. */
+  /** Meeting to open from the recovery notice; cleared whenever the notice changes. */
+  recoveredMeetingId: string | null;
+  /** Whether a transcription (ASR) model is installed; null until the first check completes. */
   hasTranscriptionModel: boolean | null;
 }
 
@@ -114,11 +118,13 @@ export function createAppStores(): AppStores {
       speakerEdit: null,
       speakerDraft: "",
       speakerSaving: false,
+      findMatchTimes: [],
     })),
     ui: createStore<UiState>()(() => ({
       activeView: "studio",
       error: null,
       notice: null,
+      recoveredMeetingId: null,
       hasTranscriptionModel: null,
     })),
   };
