@@ -45,6 +45,7 @@ afterEach(cleanup);
 it("sends the selected scope, shows hit details, and filters by audio source", async () => {
   renderSearch();
   fireEvent.change(screen.getByRole("searchbox", { name: /search meeting content/i }), { target: { value: "budget" } });
+  fireEvent.click(screen.getByText("Filters"));
   fireEvent.change(screen.getByRole("combobox", { name: "Scope" }), { target: { value: "speaker" } });
   fireEvent.click(screen.getByRole("button", { name: "Search" }));
 
@@ -74,9 +75,8 @@ it("opens the meeting at the clicked hit and remembers the search", async () => 
   expect(screen.getByRole("button", { name: "budget" })).toBeInTheDocument();
 });
 
-it("rebuilds the search index from the search screen", async () => {
+it("keeps index maintenance out of search", async () => {
   renderSearch();
-  fireEvent.click(screen.getByRole("button", { name: /rebuild search index/i }));
-  await waitFor(() => expect(screen.getByText("Search index rebuilt.")).toBeInTheDocument());
-  expect(rebuildSearchIndex).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("button", { name: /rebuild search index/i })).not.toBeInTheDocument();
+  expect(rebuildSearchIndex).not.toHaveBeenCalled();
 });

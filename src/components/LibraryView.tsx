@@ -9,6 +9,12 @@ export default function LibraryView() {
   const selectedMeetingId = useMeetingsState(s => s.selectedMeetingId);
 
   return (
+    <>
+      <div className="library-actions">
+        <button type="button" className="orca-btn orca-btn-primary" onClick={actions.openNewRecording} disabled={isBusy || isRecording}>
+          New recording
+        </button>
+      </div>
       <MeetingsList
         meetings={meetings}
         selectedMeetingId={selectedMeetingId}
@@ -21,5 +27,6 @@ export default function LibraryView() {
         }}
         disabled={isBusy || isRecording}
       />
+    </>
   );
 }

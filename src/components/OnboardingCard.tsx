@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { IconClose } from "./Icons";
 
 export const ONBOARDING_DISMISSED_KEY = "orca.onboardingDismissed";
 
@@ -36,17 +35,11 @@ export default function OnboardingCard() {
   };
 
   return (
-    <section className="orca-card orca-onboarding" aria-label="Welcome to Orca">
-      <div className="orca-card-header">
-        <h2>Welcome to Orca</h2>
-        <button type="button" className="orca-btn orca-btn-sm orca-btn-icon" onClick={dismiss} aria-label="Skip welcome tips">
-          <IconClose size={14} />
-        </button>
-      </div>
+    <section className="orca-onboarding" aria-label="Getting started tips">
       <ul>
         {TIPS.map((tip) => <li key={tip}>{tip}</li>)}
       </ul>
-      <button type="button" className="orca-btn orca-btn-sm" onClick={dismiss}>Got it</button>
+      <button type="button" className="orca-btn orca-btn-sm" onClick={dismiss}>Hide tips</button>
     </section>
   );
 }

@@ -132,6 +132,19 @@ export function createActions({ recording, meetings, transcript, ui }: AppStores
     loadTranscript(meetingId);
   };
 
+  const openNewRecording = () => {
+    if (recording.getState().isBusy) return;
+    if (recording.getState().isRecording) {
+      ui.setState({ activeView: "studio" });
+      return;
+    }
+    if ((transcript.getState().editingSegment !== null || transcript.getState().speakerEdit !== null ||
+        meetings.getState().editingTitle) && !window.confirm("Leave this meeting and discard unsaved edits?")) return;
+    meetings.setState({ selectedMeetingId: null, pendingSearchHit: null, waveformSearchHit: null, editingTitle: false, isRetranscribeOpen: false });
+    transcript.setState({ transcripts: [], transcriptDetail: null, transcriptTab: null, editingSegment: null, speakerEdit: null });
+    ui.setState({ activeView: "studio" });
+  };
+
   const saveTitle = async () => {
     const { titleDraft, selectedMeetingId: meetingId } = meetings.getState();
     const title = titleDraft.trim();
@@ -396,8 +409,7 @@ export function createActions({ recording, meetings, transcript, ui }: AppStores
       .catch(() => ui.setState({ hasTranscriptionModel: null }));
 
   const openModelSettings = () => {
-    ui.setState({ activeView: "settings", error: null });
-    window.setTimeout(() => document.getElementById("installed-models")?.scrollIntoView?.({ block: "start" }), 0);
+    ui.setState({ activeView: "settings", settingsPage: "Transcription", error: null });
   };
 
   const handleRetranscriptionProgress = (progress: RetranscriptionProgressDto) => {
@@ -472,6 +484,7 @@ export function createActions({ recording, meetings, transcript, ui }: AppStores
     refreshMeetings,
     loadTranscript,
     selectMeeting,
+    openNewRecording,
     saveTitle,
     startTitleEdit,
     saveSegment,

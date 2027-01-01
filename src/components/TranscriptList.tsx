@@ -125,27 +125,40 @@ export default function TranscriptList({ onSeek, activeId }: TranscriptListProps
         }} />
       {query.trim() && <>
         <span role="status">{current + 1} of {search.count}</span>
-        <input className="orca-input" aria-label="Replace with" placeholder="Replace with" value={replacement}
-          onChange={(e) => setReplacement(e.target.value)} />
-        <button className="orca-btn orca-btn-sm" type="button" disabled={saving || !search.count}
-          onClick={() => replace(false)}>Replace match</button>
-        <button className="orca-btn orca-btn-sm" type="button" disabled={saving || !search.count}
-          onClick={() => replace(true)}>Replace all matches</button>
         <button className="orca-btn orca-btn-sm" type="button" disabled={!search.count} onClick={() => step(-1)}>Previous match</button>
         <button className="orca-btn orca-btn-sm" type="button" disabled={!search.count} onClick={() => step(1)}>Next match</button>
+        <details className="orca-replace-tools">
+          <summary>Replace options</summary>
+          <div className="orca-card-controls orca-find">
+            <input className="orca-input" aria-label="Replace with" placeholder="Replace with" value={replacement}
+              onChange={(e) => setReplacement(e.target.value)} />
+            <button className="orca-btn orca-btn-sm" type="button" disabled={saving || !search.count}
+              onClick={() => replace(false)}>Replace match</button>
+            <button className="orca-btn orca-btn-sm" type="button" disabled={saving || !search.count}
+              onClick={() => replace(true)}>Replace all matches</button>
+          </div>
+        </details>
       </>}
-      <button className="orca-btn orca-btn-sm" type="button" aria-pressed={flow} onClick={() => setFlow(!flow)}>Paragraph view</button>
-      {flow && <label>Paragraph break (seconds) <input className="orca-input" type="number"
-        min="0.25" max="10" step="0.25" value={paragraphGap} onChange={(e) => {
-          const value = e.target.value;
-          setParagraphGap(value);
-          const ms = Number(value) * 1000;
-          if (ms >= 250 && ms <= 10_000) localStorage.setItem("orca.paragraphGapMs", String(ms));
-        }} /></label>}
+      <details className="orca-paragraph-options">
+        <summary>Paragraph options</summary>
+        <div className="orca-card-controls orca-find">
+          <button className="orca-btn orca-btn-sm" type="button" aria-pressed={flow} onClick={() => setFlow(!flow)}>Paragraph view</button>
+          {flow && <label>Paragraph break (seconds) <input className="orca-input" type="number"
+            min="0.25" max="10" step="0.25" value={paragraphGap} onChange={(e) => {
+              const value = e.target.value;
+              setParagraphGap(value);
+              const ms = Number(value) * 1000;
+              if (ms >= 250 && ms <= 10_000) localStorage.setItem("orca.paragraphGapMs", String(ms));
+            }} /></label>}
+        </div>
+      </details>
     </div>}
     {segments && <div className="orca-card-controls orca-find" role="group" aria-label="Copy saved transcript">
-      <label><input type="checkbox" checked={copyTimes} onChange={(e) => setCopyTimes(e.target.checked)} /> Timestamps</label>
-      <label><input type="checkbox" checked={copySpeakers} onChange={(e) => setCopySpeakers(e.target.checked)} /> Speakers</label>
+      <details className="orca-copy-options">
+        <summary>Copy options</summary>
+        <label><input type="checkbox" checked={copyTimes} onChange={(e) => setCopyTimes(e.target.checked)} /> Timestamps</label>
+        <label><input type="checkbox" checked={copySpeakers} onChange={(e) => setCopySpeakers(e.target.checked)} /> Speakers</label>
+      </details>
       <button className="orca-btn orca-btn-sm" type="button" onClick={() => void copy(transcripts.map((line, index) => formatCopy(line.text, index)).join("\n"))}>Copy transcript</button>
       <button className="orca-btn orca-btn-sm" type="button" onMouseDown={(e) => e.preventDefault()}
         onClick={() => void copy(selectedSpeech(bodyRef.current?.parentElement ?? null, formatCopy))}>Copy text selection</button>

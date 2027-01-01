@@ -20,6 +20,8 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition, segmen
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const showTools = toolsOpen || searchHit !== null;
   const available = source === "mixed" ? Boolean(meeting.microphone_recording && meeting.system_recording)
     : Boolean(source === "microphone" ? meeting.microphone_recording : meeting.system_recording);
 
@@ -27,6 +29,7 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition, segmen
       const path = target === "microphone" ? meeting.microphone_recording : meeting.system_recording;
       if (!path) { setError("Audio for this transcript source is unavailable."); return; }
       setError(null);
+      setToolsOpen(true);
       const seconds = Math.max(0, timeMs / 1000);
       setPosition(seconds * 1000);
       if ((target === source || source === "mixed") && audioRef.current && audioRef.current.readyState >= 1) {
@@ -55,7 +58,7 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition, segmen
 
   return <section className="orca-card orca-recording-player" aria-label="Saved recording playback">
     <h2 className="orca-card-title">Recording playback</h2>
-    {!meeting.microphone_recording && !meeting.system_recording ? <p>No recording audio is available.</p> : <>
+    {!meeting.microphone_recording && !meeting.system_recording ? <p className="orca-player-missing">No recording audio is available.</p> : <>
       <label htmlFor="playback-source">Audio source</label>{" "}
       <select id="playback-source" className="orca-input" value={source} onChange={(event) => {
         pendingPlayRef.current = false; onPosition?.(source, -1);
@@ -91,8 +94,11 @@ export default function RecordingPlayer({ meeting, playerRef, onPosition, segmen
           }
         }} onError={() => setError("Unable to play this audio file.")} />}
       {error && <p role="alert">{error}</p>}
-      <RecordingWaveforms meetingId={meeting.meeting_id} position={position} segments={segments} profiles={profiles} hit={searchHit} seek={seek} />
-      <AudioExport meetingId={meeting.meeting_id} />
+      <details className="orca-player-tools" open={showTools} onToggle={(event) => setToolsOpen(event.currentTarget.open)}>
+        <summary>Waveforms and export</summary>
+        <RecordingWaveforms meetingId={meeting.meeting_id} position={position} segments={segments} profiles={profiles} hit={searchHit} seek={seek} />
+        <AudioExport meetingId={meeting.meeting_id} />
+      </details>
     </>}
   </section>;
 }

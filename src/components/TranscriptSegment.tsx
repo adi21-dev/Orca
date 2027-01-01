@@ -83,11 +83,16 @@ function TranscriptSegmentRow({
         {segment && !flow && (
           <SpeakerControls segment={segment} sourceSpeakers={sourceSpeakers} isFirst={isFirst} />
         )}
-        {segment && !flow && !isEditing && <div>
-          <SplitSegment key={segment.id} segment={segment} />
-          {onCopy && <button type="button" className="orca-btn orca-btn-sm" onClick={onCopy}>Copy segment</button>}
+        {segment && !flow && !isEditing && <div className="orca-segment-actions">
           <button type="button" className="orca-btn orca-btn-sm" disabled={segmentSaving} onClick={() => stores.transcript.setState({ editingSegment: segment.id, segmentDraft: segment.text })}>Edit</button>
+          {onCopy && <button type="button" className="orca-btn orca-btn-sm" onClick={onCopy}>Copy segment</button>}
           {segment.is_edited && <button type="button" className="orca-btn orca-btn-sm" disabled={segmentSaving} onClick={() => void actions.saveSegment(segment.id, null)}>Restore original</button>}
+          <details className="orca-segment-tools">
+            <summary>Segment tools</summary>
+            <div className="orca-segment-tools-body">
+              <SplitSegment key={segment.id} segment={segment} />
+            </div>
+          </details>
         </div>}
       </div>
     </article>

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState } from "react";
 import { loadRecentSearches, recentSearchesKey, rememberSearch } from "./recentSearches";
 import { renderSnippet } from "./searchSnippet";
-import { addMeetingTag, listMeetingTags, removeMeetingTag, rebuildSearchIndex, retryRetranscription, searchMeetingContent, type MeetingSummaryDto, type SearchHitDto } from "./api/recorder";
+import { addMeetingTag, listMeetingTags, removeMeetingTag, retryRetranscription, searchMeetingContent, type MeetingSummaryDto, type SearchHitDto } from "./api/recorder";
 import { listTrash, organizeMeetings, type MeetingAction } from "./api/recorder";
 import { dateGroupLabel, libraryStatus, statusLabels, useLibraryFilters, type RelevanceRank } from "./LibraryFilters";
 import { invoke } from "@tauri-apps/api/core";
@@ -137,8 +137,6 @@ export default function MeetingsList({
   const [searchError, setSearchError] = useState(false);
   const [loading, setLoading] = useState(false);
   const [recentSearches, setRecentSearches] = useState(loadRecentSearches);
-  const [indexRevision, setIndexRevision] = useState(0);
-  const [indexStatus, setIndexStatus] = useState<string | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
   useEffect(() => {
     if (!query) return;
@@ -153,13 +151,13 @@ export default function MeetingsList({
         .catch(() => { if (active) { setSearchError(true); setLoading(false); } });
     }, 200);
     return () => { active = false; clearTimeout(timer); };
-  }, [query, trimmedSearch, meetings, tags, indexRevision]);
+  }, [query, trimmedSearch, meetings, tags]);
   const results = meetings.filter((meeting) => (!tagFilter || tags.some((tag) => tag[0] === meeting.meeting_id && tag[1] === tagFilter)) && ((!scopedMatch && meeting.title.toLocaleLowerCase().includes(query)) || (!!query && matches.some((hit) => hit.meeting_id === meeting.meeting_id)) ));
   // Matches arrive ranked by relevance; a meeting's rank is its first hit's position.
   const relevance: RelevanceRank = new Map();
   matches.forEach((hit, index) => { if (!relevance.has(hit.meeting_id)) relevance.set(hit.meeting_id, index); });
 
-  const { items, controls, compact, grid, columns, group, filters } = useLibraryFilters(meetings, results, () => {
+  const { items, controls, chips, compact, grid, columns, group, filters } = useLibraryFilters(meetings, results, () => {
     setSearch(""); setTagFilter(""); setMatches([]); setLoading(false); setSearchError(false);
   }, { hasQuery: !!query, relevance });
   // With a text query, the source filter keeps only meetings with a hit from that source.
@@ -223,15 +221,6 @@ export default function MeetingsList({
     } catch (error) { setRetryError(String(error)); }
   }
 
-  async function rebuildIndex() {
-    setIndexStatus("Rebuilding search index…");
-    try {
-      await rebuildSearchIndex();
-      setIndexRevision((value) => value + 1);
-      setIndexStatus("Search index rebuilt.");
-    } catch (error) { setIndexStatus(String(error)); }
-  }
-
   return (
     <section className="orca-meetings" aria-label="Saved Meetings">
       <div className="orca-meetings-header">
@@ -263,8 +252,6 @@ export default function MeetingsList({
           onClick={() => { setMatches([]); setSearchError(false); setLoading(true); setSearch(term); }}>{term}</button>)}
         <button type="button" className="orca-btn orca-btn-sm" onClick={() => { localStorage.removeItem(recentSearchesKey); setRecentSearches([]); }}>Clear recent</button>
       </div>}
-      <button type="button" className="orca-btn orca-btn-sm" onClick={() => void rebuildIndex()} disabled={disabled}>Rebuild search index</button>
-      {indexStatus && <div role="status">{indexStatus}</div>}
 
       <label className="orca-label" htmlFor="tag-filter">Filter by tag</label>
       <select id="tag-filter" className="orca-input orca-meetings-search" value={tagFilter} onChange={(event) => setTagFilter(event.target.value)}>
@@ -273,6 +260,7 @@ export default function MeetingsList({
       </select>
       </div>
       {controls}
+      {chips}
       <details className="orca-organize">
         <summary>Organize meetings</summary>
         <label><input type="checkbox" checked={bulk} onChange={(e) => { setChecked([]); setBulk(e.target.checked); }} /> Select multiple</label>
@@ -376,12 +364,15 @@ export default function MeetingsList({
                   <LibraryStatusBadge meeting={meeting} disabled={disabled} onRetry={() => void retryJob(meeting)} />
                   {tagsByMeeting.get(meeting.meeting_id)?.map((tag) => <span className="orca-badge" key={tag}
                     style={{borderColor: tagCatalog.find((item) => item[1] === tag)?.[2] || undefined}}>{tag}</span>)}
+                </div>
+                <details className="orca-meeting-details">
+                  <summary>Details</summary>
                   <span className="orca-badge is-codec">{codecLabel}</span>
                   <span className="orca-badge" title="Playback audio size; native originals are not included">{formatBytes(meeting.total_size_bytes)} playback</span>
                   <span className="orca-badge">
                     {meeting.version_count} v{meeting.version_count === 1 ? "" : "s"}
                   </span>
-                </div>
+                </details>
               </article>
             );
           })}

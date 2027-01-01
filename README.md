@@ -9,7 +9,7 @@ Orca is a Windows-only, local meeting recorder built with Tauri v2, Rust, React,
 - Transcribe five-second audio chunks in a background worker.
 - Label microphone audio as `You` and system audio as `Remote`.
 - Capture separate native-format WAV streams and 16 kHz mono derived streams; derived audio is normally compressed to FLAC.
-- Export transcript text as TXT, Markdown, JSON, SRT, or VTT (subtitle export requires a saved transcript).
+- Export transcript text as TXT, Markdown, JSON, SRT, or VTT from the transcript header's **Export** menu (subtitle export requires a saved transcript). Technical transcript tools (speaker identification, re-transcription, version history, revert all) sit under **Transcript tools**; search index rebuilding lives in **Settings > Advanced**.
 
 The current application also has a saved-meeting list, search and tags, persistent transcript versions and editing, source-specific playback, model import, background retranscription, and an optional diarization path. Search prefix-matches the final term and does not support arbitrary mid-word substring matches. These workflows are incomplete relative to V2 and have not all been validated end to end. See the [P0 verification audit](docs/p0-verification-audit.md) and [V2 roadmap](docs/todo.md).
 

@@ -15,17 +15,22 @@ import { useLiveDrafts } from "../hooks/useLiveDrafts";
 import { useAppContext, useMeetingsState, useRecordingState, useTranscriptState, useUiState } from "../state/AppStoresContext";
 import { findSelectedMeeting } from "../state/transcriptView";
 import FirstRunModels from "./FirstRunModels";
+import OnboardingCard from "./OnboardingCard";
 import StudioToolbar from "./StudioToolbar";
 import TranscriptHeader from "./TranscriptHeader";
 import TranscriptList from "./TranscriptList";
+import { formatTime } from "../transcriptExport";
 
 interface StudioViewProps {
   playerRef: RefObject<RecordingPlayerHandle | null>;
 }
 
 export default function StudioView({ playerRef }: StudioViewProps) {
-  const { actions } = useAppContext();
+  const { actions, stores } = useAppContext();
   const isRecording = useRecordingState((s) => s.isRecording);
+  const editingTitle = useMeetingsState((s) => s.editingTitle);
+  const titleDraft = useMeetingsState((s) => s.titleDraft);
+  const savingTitle = useMeetingsState((s) => s.savingTitle);
   const waveformSearchHit = useMeetingsState((s) => s.waveformSearchHit);
   const selectedMeetingId = useMeetingsState((s) => s.selectedMeetingId);
   const selectedMeeting = useMeetingsState(findSelectedMeeting);
@@ -65,20 +70,30 @@ export default function StudioView({ playerRef }: StudioViewProps) {
   return (
     <>
       <div className="studio-heading">
-        <h1>{isRecording ? "Recording" : selectedMeeting?.title ?? "Recording studio"}</h1>
-        <span>Local workspace</span>
+        <div>
+          {isSavedMeeting && <button type="button" className="back-link" onClick={() => stores.ui.setState({ activeView: "library" })}>Back to library</button>}
+          <h1>{isRecording ? "Recording" : selectedMeeting?.title ?? "New recording"}</h1>
+          <p className="page-description">{isSavedMeeting
+            ? `${new Date(selectedMeeting.start_time_ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })} · ${formatTime(selectedMeeting.duration_ms)} · ${selectedMeeting.status}`
+            : isRecording ? "Capture the conversation. Review it when you’re done." : "Record your microphone and call audio in one place"}</p>
+        </div>
+        {isSavedMeeting && !editingTitle && <button type="button" className="orca-btn" onClick={() => actions.startTitleEdit()}>Rename meeting</button>}
       </div>
-      {idle && <div className="sound-print" aria-hidden="true">
-        <svg viewBox="0 0 960 180" preserveAspectRatio="none">
-          {Array.from({length: 160}, (_, i) => {
-            const envelope = 12 + 63 * Math.sin(i / 14) ** 2;
-            const amplitude = 2 + envelope * (.25 + .75 * Math.sin(i * 2.8 + Math.sin(i / 4)) ** 2);
-            return <path key={i} d={`M${3+i*6} ${90-amplitude}v${amplitude*2}`} />;
-          })}
-        </svg>
-      </div>}
-      <StudioToolbar />
-      {hasModel === false && <FirstRunModels />}
+      {isSavedMeeting && editingTitle && (
+        <form className="orca-meeting-rename" onSubmit={(event) => {
+          event.preventDefault();
+          void actions.saveTitle();
+        }}>
+          <label htmlFor="meeting-title">Meeting title</label>
+          <input id="meeting-title" value={titleDraft} maxLength={200} autoFocus disabled={savingTitle}
+            onChange={(event) => stores.meetings.setState({ titleDraft: event.target.value })} />
+          <button type="submit" className="orca-btn orca-btn-primary" disabled={savingTitle || !titleDraft.trim()}>Save</button>
+          <button type="button" className="orca-btn" disabled={savingTitle} onClick={() => stores.meetings.setState({ editingTitle: false })}>Cancel</button>
+        </form>
+      )}
+      {!isSavedMeeting && <StudioToolbar />}
+      {idle && hasModel === false && <FirstRunModels />}
+      {!isRecording && !isSavedMeeting && <OnboardingCard />}
 
       {isSavedMeeting && (selectedMeeting.status === "interrupted" || selectedMeeting.status === "failed") && (
         <div className="orca-recovery-notice" role="status">
@@ -108,7 +123,7 @@ export default function StudioView({ playerRef }: StudioViewProps) {
         </>,
         files: <MeetingFiles meetingId={selectedMeeting.meeting_id} />,
       }} />}
-      {idle && <p className="idle-tip">Choose your inputs above to record a meeting. Open Library to search saved transcripts.</p>}
+      {idle && <p className="idle-tip">Recordings stay on this computer. No account or API key needed.</p>}
       {!isSavedMeeting && !idle && transcriptWorkspace}
     </>
   );

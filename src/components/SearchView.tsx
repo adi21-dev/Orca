@@ -1,10 +1,9 @@
 import { useMemo, useRef, useState, type FormEvent } from "react";
-import { rebuildSearchIndex, searchMeetingContent, type SearchHitDto } from "../api/recorder";
+import { searchMeetingContent, type SearchHitDto } from "../api/recorder";
 import { loadRecentSearches, rememberSearch } from "../recentSearches";
 import { useAppContext, useMeetingsState } from "../state/AppStoresContext";
 import { formatTime } from "../transcriptExport";
 import { renderSnippet } from "../searchSnippet";
-import { IconRefresh } from "./Icons";
 
 const scopeLabels = {
   all: "All content",
@@ -38,8 +37,6 @@ export default function SearchView() {
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState("");
   const [recent, setRecent] = useState(loadRecentSearches);
-  const [indexStatus, setIndexStatus] = useState("");
-  const [rebuilding, setRebuilding] = useState(false);
   const latestRequest = useRef(0);
 
   async function runSearch(term: string) {
@@ -63,40 +60,28 @@ export default function SearchView() {
     }
   }
 
-  async function rebuildIndex() {
-    setRebuilding(true);
-    setIndexStatus("Rebuilding search index…");
-    try {
-      await rebuildSearchIndex();
-      setIndexStatus("Search index rebuilt.");
-    } catch (err) {
-      setIndexStatus(`Rebuild failed: ${String(err)}`);
-    } finally {
-      setRebuilding(false);
-    }
-  }
-
   const visibleHits = hits ? filterBySource(hits, source) : null;
+  const activeFilters = [scope !== "all" ? scopeLabels[scope] : null, source !== "any" ? (source === "microphone" ? "Microphone" : "System audio") : null]
+    .filter(Boolean).join(" · ");
 
   return <section className="orca-search-view" aria-label="Search meetings">
     <h2>Search</h2>
     <form className="orca-card-controls" role="search" onSubmit={(event: FormEvent) => { event.preventDefault(); void runSearch(draft); }}>
       <input type="search" className="orca-input" aria-label="Search meeting content" placeholder="Search transcripts, speakers, titles, notes…"
         value={draft} onChange={(event) => setDraft(event.target.value)} />
-      <label>Scope <select aria-label="Scope" className="orca-input" value={scope} onChange={(event) => setScope(event.target.value as Scope)}>
-        {Object.entries(scopeLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-      </select></label>
-      <label>Audio <select aria-label="Filter by audio source" className="orca-input" value={source} onChange={(event) => setSource(event.target.value as SourceFilter)}>
-        <option value="any">Any audio</option>
-        <option value="microphone">Microphone</option>
-        <option value="system">System audio</option>
-      </select></label>
       <button type="submit" className="orca-btn" disabled={searching || !draft.trim()}>{searching ? "Searching…" : "Search"}</button>
-      <button type="button" className="orca-btn" disabled={rebuilding} onClick={() => void rebuildIndex()}>
-        <IconRefresh /> Rebuild search index
-      </button>
+      <details className="orca-search-filters">
+        <summary>Filters{activeFilters && <span className="orca-badge"> {activeFilters}</span>}</summary>
+        <label>Scope <select aria-label="Scope" className="orca-input" value={scope} onChange={(event) => setScope(event.target.value as Scope)}>
+          {Object.entries(scopeLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select></label>
+        <label>Audio <select aria-label="Filter by audio source" className="orca-input" value={source} onChange={(event) => setSource(event.target.value as SourceFilter)}>
+          <option value="any">Any audio</option>
+          <option value="microphone">Microphone</option>
+          <option value="system">System audio</option>
+        </select></label>
+      </details>
     </form>
-    {indexStatus && <p role="status">{indexStatus}</p>}
     {error && <p role="alert">{error}</p>}
 
     {recent.length > 0 && <nav aria-label="Recent searches">

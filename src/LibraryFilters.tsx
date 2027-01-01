@@ -133,7 +133,18 @@ export function useLibraryFilters(all: Meeting[], results: Meeting[], clearSearc
     </label>;
   }
   const active = Object.values(filters).filter(Boolean).length;
+  const chipLabels: [string, string][] = [
+    ["Project", filters.project], ["Language", filters.language], ["Speaker", filters.speaker], ["Source", filters.source],
+    ["Status", filters.status ? statusLabels[filters.status as LibraryStatus] ?? filters.status : ""],
+    ["Date", filters.preset ? filters.preset : ""], ["From", filters.from], ["Through", filters.through],
+    ["Min minutes", filters.minutes], ["Max minutes", filters.maximum],
+    ["Starred", filters.starred ? "yes" : ""], ["Has notes", filters.notes ? "yes" : ""],
+  ].filter((entry): entry is [string, string] => Boolean(entry[1]));
+  const chips = chipLabels.length > 0 ? <ul className="orca-filter-chips" aria-label="Active filters">
+    {chipLabels.map(([label, value]) => <li className="orca-badge" key={label}>{label}: {value}</li>)}
+  </ul> : null;
   const controls = <details className="orca-organize">
+
     <summary>Filter and sort{active > 0 ? " (" + active + ")" : ""}</summary>
     <div className="orca-filter-grid">
       <label>Library layout <select className="orca-input" value={grid ? "grid" : "list"} onChange={(e) => {
@@ -182,5 +193,5 @@ export function useLibraryFilters(all: Meeting[], results: Meeting[], clearSearc
     </div>
     <button type="button" className="orca-btn orca-btn-sm" onClick={() => { setFilters(empty); clearSearch(); }}>Clear filters and search</button>
   </details>;
-  return { items, controls, compact, grid, columns, group, filters };
+  return { items, controls, chips, compact, grid, columns, group, filters };
 }

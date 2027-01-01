@@ -9,6 +9,7 @@ import type {
 } from "../api/recorder";
 
 export type ActiveView = "studio" | "library" | "search" | "settings";
+export type SettingsPage = "General" | "Recording" | "Transcription" | "Storage and privacy" | "Export" | "Appearance" | "Advanced";
 export type TranscriptTab = "live" | "final";
 export type SpeakerEdit = { source: string; name: string };
 
@@ -62,6 +63,7 @@ export interface TranscriptState {
 
 export interface UiState {
   activeView: ActiveView;
+  settingsPage: SettingsPage;
   error: string | null;
   notice: string | null;
   /** Meeting to open from the recovery notice; cleared whenever the notice changes. */
@@ -122,6 +124,7 @@ export function createAppStores(): AppStores {
     })),
     ui: createStore<UiState>()(() => ({
       activeView: "studio",
+      settingsPage: "General",
       error: null,
       notice: null,
       recoveredMeetingId: null,

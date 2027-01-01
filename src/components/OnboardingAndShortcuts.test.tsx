@@ -26,15 +26,15 @@ afterEach(() => {
 
 it("shows onboarding once and remembers a skip", () => {
   render(<OnboardingCard />);
-  fireEvent.click(screen.getByRole("button", { name: "Skip welcome tips" }));
-  expect(screen.queryByLabelText("Welcome to Orca")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Hide tips" }));
+  expect(screen.queryByLabelText("Getting started tips")).toBeNull();
   expect(window.localStorage.getItem(ONBOARDING_DISMISSED_KEY)).toBe("true");
 });
 
 it("does not show onboarding when it was already dismissed", () => {
   window.localStorage.setItem(ONBOARDING_DISMISSED_KEY, "true");
   render(<OnboardingCard />);
-  expect(screen.queryByLabelText("Welcome to Orca")).toBeNull();
+  expect(screen.queryByLabelText("Getting started tips")).toBeNull();
 });
 
 it("toggles the shortcut list with ? but not while typing in a field", () => {

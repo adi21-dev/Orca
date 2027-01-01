@@ -5,6 +5,20 @@ import App from "./App";
 import RetranscribeModal from "./RetranscribeModal";
 import TranscriptionSettings from "./TranscriptionSettings";
 import * as recorder from "./api/recorder";
+import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: vi.fn().mockReturnValue({
+    isMaximized: vi.fn().mockResolvedValue(false),
+    isFocused: vi.fn().mockResolvedValue(true),
+    onResized: vi.fn().mockResolvedValue(() => {}),
+    onFocusChanged: vi.fn().mockResolvedValue(() => {}),
+    minimize: vi.fn().mockRejectedValue(new Error("window unavailable")),
+    toggleMaximize: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
+  }),
+}));
 
 vi.mock("./api/recorder", () => ({
   updateActiveRecording: vi.fn().mockResolvedValue(undefined),
@@ -58,6 +72,8 @@ vi.mock("./api/recorder", () => ({
   setAutoDiarize: vi.fn().mockResolvedValue(undefined),
   startDiarization: vi.fn(),
   listDownloadableModels: vi.fn().mockResolvedValue([]),
+  getCloseToTray: vi.fn().mockResolvedValue(true),
+  setCloseToTray: vi.fn().mockResolvedValue(undefined),
   subscribeToModelDownloads: vi.fn().mockResolvedValue(() => undefined),
   setDefaultVadModel: vi.fn().mockResolvedValue(undefined),
   getDefaultLiveModel: vi.fn().mockResolvedValue(null),
@@ -96,6 +112,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => {}),
 }));
 vi.mock("@tauri-apps/api/core", () => ({
+  isTauri: vi.fn().mockReturnValue(false),
   convertFileSrc: vi.fn((path: string) => path),
   invoke: vi.fn().mockResolvedValue([]),
 }));
@@ -136,6 +153,7 @@ const summaryDefaults = {
 
 describe("App", () => {
   beforeEach(() => {
+    vi.mocked(isTauri).mockReturnValue(false);
     vi.mocked(recorder.getAudioDevices).mockReset().mockResolvedValue(devices);
     vi.mocked(recorder.startRecording).mockReset().mockResolvedValue("Recording started");
     vi.mocked(recorder.stopRecording).mockReset().mockResolvedValue("Recording stopped");
@@ -229,6 +247,7 @@ describe("App", () => {
   it("adds a recording marker with an optional note", async () => {
     render(<App />);
     await startRecording();
+    fireEvent.click(screen.getByText("Marker note"));
     fireEvent.change(screen.getByLabelText(/marker note/i), { target: { value: "Decision" } });
     fireEvent.click(screen.getByRole("button", { name: /add marker/i }));
     await waitFor(() => expect(recorder.addRecordingMarker).toHaveBeenCalledWith("Decision"));
@@ -288,6 +307,9 @@ describe("App", () => {
     ]);
     window.localStorage.removeItem("orca.firstRunModelsDismissed");
     const { unmount } = render(<App />);
+    await readyToRecord();
+    expect(screen.queryByText(/Licence:/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Set up transcription"));
     expect(await screen.findByText(/Licence:/)).toHaveTextContent("55 MB");
     expect(screen.getByRole("link", { name: "MIT" })).toHaveAttribute("href", "https://example.com/license");
     fireEvent.click(screen.getByRole("button", { name: "Dismiss model setup" }));
@@ -297,6 +319,32 @@ describe("App", () => {
     await waitFor(() => expect(recorder.listModels).toHaveBeenCalled());
     expect(screen.queryByText("Set up a transcription model")).not.toBeInTheDocument();
     window.localStorage.removeItem("orca.firstRunModelsDismissed");
+  });
+
+  it("retries a failed model catalog and links to model settings from first-run setup", async () => {
+    vi.mocked(recorder.listModels).mockResolvedValue([]);
+    vi.mocked(recorder.listDownloadableModels)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce([]);
+    window.localStorage.removeItem("orca.firstRunModelsDismissed");
+    render(<App />);
+    await readyToRecord();
+    fireEvent.click(screen.getByText("Set up transcription"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Unable to load the model catalog.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry model catalog" }));
+    expect(await screen.findByText("No recommended models are available.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open model settings" }));
+    expect(await screen.findByRole("button", { name: "Transcription", current: "page" })).toBeInTheDocument();
+    window.localStorage.removeItem("orca.firstRunModelsDismissed");
+  });
+
+  it("does not show onboarding tips inside an active recording", async () => {
+    window.localStorage.removeItem("orca.onboardingDismissed");
+    render(<App />);
+    await readyToRecord();
+    expect(screen.getByRole("region", { name: "Getting started tips" })).toBeInTheDocument();
+    await startRecording();
+    expect(screen.queryByRole("region", { name: "Getting started tips" })).not.toBeInTheDocument();
   });
 
   it("does not replace the current transcript when another meeting finishes", async () => {
@@ -515,7 +563,7 @@ describe("App", () => {
   it("shows the studio before live events arrive", async () => {
     render(<App />);
     await readyToRecord();
-    expect(screen.getByRole("heading", { name: "Recording studio" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "New recording" })).toBeInTheDocument();
     expect(screen.queryByText(transcript.text)).not.toBeInTheDocument();
   });
 
@@ -545,6 +593,7 @@ describe("App", () => {
     render(<App />);
     await readyToRecord();
     act(() => onTranscript?.(transcript));
+    fireEvent.click(await screen.findByText("Export"));
     expect(await screen.findByRole("button", { name: "Export TXT" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Export TXT" }));
     fireEvent.click(screen.getByRole("button", { name: "Export JSON" }));
@@ -564,6 +613,80 @@ describe("App", () => {
     render(<App />);
     await readyToRecord();
     expect(screen.queryByRole("button", { name: /export/i })).not.toBeInTheDocument();
+  });
+
+  it("keeps capture controls available when navigating away from recording", async () => {
+    render(<App />);
+    await startRecording();
+    fireEvent.click(screen.getByRole("button", { name: /^Library/ }));
+    expect(screen.getByRole("button", { name: /stop recording/i })).toBeVisible();
+    expect(screen.getByRole("button", { name: /^Pause$/ })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Return to recording" }));
+    expect(screen.getByRole("heading", { name: "Recording" })).toBeVisible();
+  });
+
+  it("opens saved review without capture setup and returns to the library query", async () => {
+    vi.mocked(recorder.listMeetings).mockResolvedValue([{
+      ...summaryDefaults, meeting_id: "m1", title: "Design review",
+      start_time_ms: 1_700_000_000_000, duration_ms: 60_000, status: "completed",
+      microphone_recording: null, system_recording: null, audio_codec: null,
+      total_size_bytes: 0, active_version_id: null, project: null, starred: false,
+      language: null, has_notes: false, speakers: [], version_count: 0,
+    }]);
+    render(<App />);
+    await readyToRecord();
+    fireEvent.click(screen.getByRole("button", { name: /^Library/ }));
+    const query = screen.getByRole("searchbox", { name: /search meetings/i });
+    fireEvent.change(query, { target: { value: "Design" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Design review" }));
+    expect(screen.queryByLabelText("Microphone Input")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /start recording/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Back to library" }));
+    expect(screen.getByRole("searchbox", { name: /search meetings/i })).toHaveValue("Design");
+  });
+
+  it("restores each library scroll position and opens a different meeting at the top", async () => {
+    vi.mocked(recorder.listMeetings).mockResolvedValue([{
+      ...summaryDefaults, meeting_id: "m1", title: "Design review",
+      start_time_ms: 1_700_000_000_000, duration_ms: 60_000, status: "completed",
+      microphone_recording: null, system_recording: null, audio_codec: null,
+      total_size_bytes: 0, active_version_id: null, project: null, starred: false,
+      language: null, has_notes: false, speakers: [], version_count: 0,
+    }]);
+    render(<App />);
+    await readyToRecord();
+    const main = document.querySelector<HTMLElement>("main#workspace");
+    if (!main) throw new Error("workspace missing");
+    let scrollTop = 0;
+    Object.defineProperty(main, "scrollTop", { configurable: true, get: () => scrollTop, set: (value: number) => { scrollTop = value; } });
+    fireEvent.click(screen.getByRole("button", { name: /^Library/ }));
+    scrollTop = 240;
+    fireEvent.scroll(main);
+    fireEvent.click(await screen.findByRole("button", { name: "Design review" }));
+    expect(scrollTop).toBe(0);
+    scrollTop = 90;
+    fireEvent.scroll(main);
+    fireEvent.click(screen.getByRole("button", { name: "Back to library" }));
+    expect(scrollTop).toBe(240);
+  });
+
+  it("opens General settings first and keeps index maintenance out of search", async () => {
+    render(<App />);
+    await readyToRecord();
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(screen.getByRole("button", { name: "General" })).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(screen.queryByRole("button", { name: /rebuild search index/i })).not.toBeInTheDocument();
+    expect(screen.getByText("Filters")).toBeInTheDocument();
+  });
+
+  it("reports native window control failures instead of silently ignoring them", async () => {
+    vi.mocked(isTauri).mockReturnValue(true);
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "Minimize window" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not minimize window");
+    fireEvent.click(screen.getByRole("button", { name: "Close window" }));
+    await waitFor(() => expect(getCurrentWindow().close).toHaveBeenCalled());
   });
 
   it("renders recording and listener errors", async () => {
@@ -728,6 +851,54 @@ describe("App", () => {
         num_speakers: null,
       }),
     );
+  });
+
+  it("keeps technical transcript tools inside a disclosure and export plus undo outside it", async () => {
+    const meeting: recorder.MeetingSummaryDto = {
+      meeting_id: "m-disclosure",
+      ...summaryDefaults,
+      title: "Disclosure",
+      start_time_ms: 1_700_000_000_000,
+      duration_ms: 4_000,
+      status: "completed",
+      microphone_recording: null,
+      system_recording: "C:\\data\\m-disclosure\\sys.flac",
+      audio_codec: "flac",
+      total_size_bytes: 1_048_576,
+      active_version_id: 1,
+      project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 1,
+    };
+
+    const version: recorder.TranscriptVersionDto = {
+      id: 1,
+      meeting_id: "m-disclosure",
+      created_at_ms: meeting.start_time_ms,
+      kind: "retranscribe",
+      reason: "manual",
+      model_id: "asr",
+      model_name: "ASR",
+      diarization_model_id: null,
+      requested_speakers: null,
+      detected_speakers: 3,
+      segment_count: 1,
+    };
+    vi.mocked(recorder.listMeetings).mockResolvedValue([meeting]);
+    vi.mocked(recorder.getMeetingTranscript).mockResolvedValue({
+      meeting_id: "m-disclosure",
+      active_version_id: 1,
+      selected_version: version,
+      versions: [version],
+      segments: [{ id: 11, source: "system", speaker: "Remote 1", start_ms: 0, end_ms: 4_000, text: "Disclosure segment", original_text: null, words_json: null, is_edited: false }],
+    });
+
+    render(<App />);
+    await readyToRecord();
+    fireEvent.click(await within(screen.getByRole("region", { name: "Recent meetings" })).findByText("Disclosure"));
+
+    const identify = await screen.findByRole("button", { name: "Identify speakers" });
+    expect(identify.closest("details")).toHaveClass("orca-transcript-tools");
+    expect(screen.queryByRole("button", { name: "Undo edit" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Export" }).closest("details")).toBeNull();
   });
 
   it("asks for a speaker model before identifying speakers when none is selected", async () => {

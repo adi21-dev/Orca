@@ -38,6 +38,22 @@ it("marks interrupted and failed recordings in the list", () => {
 });
 
 
+it("keeps failure status and Retry visible in compact mode", () => {
+  window.localStorage.setItem("orca.compact", "true");
+  const meeting: MeetingSummaryDto = { meeting_id: "f", title: "Broken", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: null, system_recording: null, audio_codec: "flac", total_size_bytes: 10, active_version_id: null, project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 1, ...newFields, job_id: 3, job_type: "transcribe", job_status: "failed", job_error: "boom" };
+  render(<MeetingsList meetings={[meeting]} selectedMeetingId={null} onSelect={vi.fn()} onRefresh={vi.fn()} />);
+  expect(screen.getByText("Failed", { selector: ".orca-badge" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  window.localStorage.removeItem("orca.compact");
+});
+
+it("shows active filters outside the closed filter panel", () => {
+  const meeting: MeetingSummaryDto = { meeting_id: "s", title: "Status case", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: null, system_recording: null, audio_codec: null, total_size_bytes: 0, active_version_id: null, project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 0, ...newFields };
+  render(<MeetingsList meetings={[meeting]} selectedMeetingId={null} onSelect={vi.fn()} onRefresh={vi.fn()} />);
+  fireEvent.change(screen.getByLabelText("Filter by status"), { target: { value: "failed" } });
+  expect(screen.getByRole("list", { name: "Active filters" })).toHaveTextContent("Status: Failed");
+});
+
 it("sends the query with its boolean operators' casing intact", async () => {
   const meeting: MeetingSummaryDto = { meeting_id: "m", title: "Meeting", start_time_ms: 0, duration_ms: 0, status: "completed", microphone_recording: null, system_recording: null, audio_codec: null, total_size_bytes: 0, active_version_id: null, project: null, starred: false, language: null, has_notes: false, speakers: [], version_count: 0, ...newFields };
   vi.mocked(listMeetingTags).mockResolvedValue([]);

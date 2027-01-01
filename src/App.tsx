@@ -1,7 +1,6 @@
 import LibraryView from "./components/LibraryView";
 import KeyboardShortcuts from "./components/KeyboardShortcuts";
-import OnboardingCard from "./components/OnboardingCard";
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import RetranscribeModal from "./RetranscribeModal";
 import type { RecordingPlayerHandle } from "./RecordingPlayer";
 import SettingsView from "./components/SettingsView";
@@ -12,9 +11,11 @@ import StudioView from "./components/StudioView";
 import { useRecorderEvents } from "./hooks/useRecorderEvents";
 import { useRecordingControls } from "./hooks/useRecordingControls";
 import { useSearchHitNavigation } from "./hooks/useSearchHitNavigation";
-import { AppStoresProvider, useAppContext, useMeetingsState, useUiState } from "./state/AppStoresContext";
+import { AppStoresProvider, useAppContext, useMeetingsState, useRecordingState, useUiState } from "./state/AppStoresContext";
 import { applyThemePreference, readThemePreference } from "./theme";
 import { applyAppearance, readDensity, readFontSize } from "./preferences";
+import TitleBar from "./components/TitleBar";
+import RecordingControls from "./components/RecordingControls";
 
 function AppShell() {
   const { stores, actions } = useAppContext();
@@ -24,10 +25,15 @@ function AppShell() {
   const isRetranscribeOpen = useMeetingsState((s) => s.isRetranscribeOpen);
   const retranscribeProgress = useMeetingsState((s) => s.retranscribeProgress);
   const selectedMeetingId = useMeetingsState((s) => s.selectedMeetingId);
+  const recording = useRecordingState((s) => s.isRecording);
+  const scrollScope = activeView === "studio" ? `studio:${selectedMeetingId ?? ""}` : activeView;
+  const scrollPositionsRef = useRef<Record<string, number>>({});
+  const scrollScopeRef = useRef(scrollScope);
 
-  useEffect(() => {
-    if (mainRef.current) mainRef.current.scrollTop = 0;
-  }, [activeView, selectedMeetingId]);
+  useLayoutEffect(() => {
+    scrollScopeRef.current = scrollScope;
+    if (mainRef.current) mainRef.current.scrollTop = scrollPositionsRef.current[scrollScope] ?? 0;
+  }, [scrollScope]);
 
   useEffect(() => {
     applyThemePreference(readThemePreference());
@@ -46,19 +52,28 @@ function AppShell() {
     void actions.refreshModelAvailability();
   }, [actions, activeView]);
 
+  const [settingsOpened, setSettingsOpened] = useState(activeView === "settings");
+  // Adjusts state during render so the settings tree mounts on first visit and then stays mounted.
+  if (activeView === "settings" && !settingsOpened) setSettingsOpened(true);
+
   return (
     <div className="orca-shell">
+      <a className="skip-link" href="#workspace">Skip to workspace</a>
+      <TitleBar />
       <Sidebar />
 
-      <main ref={mainRef} className="orca-main">
-        <StatusBanners />
+      <div className="workspace">
+        {recording && <RecordingControls />}
+        <div className="workspace-feedback"><StatusBanners /></div>
+      <main id="workspace" tabIndex={-1} ref={mainRef} className="orca-main"
+        onScroll={() => { if (mainRef.current) scrollPositionsRef.current[scrollScopeRef.current] = mainRef.current.scrollTop; }}>
         <div hidden={activeView !== "library"}><LibraryView /></div>
         <div hidden={activeView !== "search"}><SearchView /></div>
-        {activeView === "settings" && <SettingsView />}
+        <div hidden={activeView !== "settings"}>{settingsOpened && <SettingsView />}</div>
         <div hidden={activeView !== "studio"}><StudioView playerRef={playerRef} /></div>
       </main>
+      </div>
 
-      <OnboardingCard />
       <KeyboardShortcuts />
 
       {selectedMeetingId && (
